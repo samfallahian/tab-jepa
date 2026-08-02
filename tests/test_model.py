@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 import torch
 
-from tabjepa.data.adult import adult_schema
+from tabjepa.data.metadata import DatasetMetadata
 from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.model import TabJEPAFlowModel
@@ -25,8 +25,10 @@ def _model_config() -> dict:
     }
 
 
-def test_model_losses_backward_and_sample(adult_frame: pd.DataFrame) -> None:
-    schema = adult_schema()
+def test_model_losses_backward_and_sample(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    schema = adult_metadata.schema
     preprocessor = TabularPreprocessor(schema).fit(adult_frame)
     encoded = preprocessor.transform(adult_frame)
     values = torch.from_numpy(encoded.values[:4])

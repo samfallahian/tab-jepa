@@ -2,7 +2,8 @@ seed: 17
 device: auto
 
 data:
-  directory: data/adult
+  csv_path: data/adults.csv
+  metadata_path: metadata/adult.yaml
   validation_fraction: 0.10
   batch_size: 64
   num_workers: 0
@@ -51,4 +52,3 @@ sampling:
 output:
   directory: artifacts/adult-smoke
   checkpoint_name: checkpoint.pt
-

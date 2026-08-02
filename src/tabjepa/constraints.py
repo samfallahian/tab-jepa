@@ -6,7 +6,6 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from tabjepa.data.adult import EDUCATION_TO_NUM
 from tabjepa.schema import DatasetSchema, FeatureKind
 
 
@@ -41,16 +40,25 @@ class ConstraintEngine:
             repaired[feature.name] = values
             violations[f"{feature.name}_bounds"] = int(violation.sum())
 
-        if self.schema.name == "adult":
-            expected = repaired["education"].map(EDUCATION_TO_NUM).astype("Int64")
-            current = pd.to_numeric(repaired["education-num"], errors="coerce").astype("Int64")
-            mismatch = expected.notna() & (expected != current)
-            violations["education_matches_education_num"] = int(mismatch.sum())
-            repaired.loc[expected.notna(), "education-num"] = expected[expected.notna()]
-
-            never_worked = repaired["workclass"].eq("Never-worked")
-            invalid_occupation = never_worked & repaired["occupation"].notna()
-            violations["never_worked_has_no_occupation"] = int(invalid_occupation.sum())
-            repaired.loc[never_worked, "occupation"] = pd.NA
+        for constraint in self.schema.constraints:
+            if constraint.kind == "derived_mapping":
+                source = str(constraint.parameters["source"])
+                target = str(constraint.parameters["target"])
+                mapping = constraint.parameters["mapping"]
+                expected = repaired[source].map(mapping)
+                current = repaired[target]
+                mismatch = expected.notna() & (expected.astype(str) != current.astype(str))
+                violations[constraint.name] = int(mismatch.sum())
+                if constraint.enforcement == "repair":
+                    repaired.loc[expected.notna(), target] = expected[expected.notna()]
+            elif constraint.kind == "conditional_missing":
+                condition = constraint.parameters["if"]
+                source = str(condition["column"])
+                target = str(constraint.parameters["target"])
+                applies = repaired[source].eq(condition["equals"])
+                violation = applies & repaired[target].notna()
+                violations[constraint.name] = int(violation.sum())
+                if constraint.enforcement == "repair":
+                    repaired.loc[applies, target] = pd.NA
 
         return repaired, ConstraintReport(len(repaired), violations)

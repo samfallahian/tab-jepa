@@ -1,4 +1,4 @@
-"""Train TabJEPA-Flow on the UCI Adult dataset."""
+"""Train TabJEPA-Flow from a CSV file and dataset metadata."""
 
 from __future__ import annotations
 
@@ -14,8 +14,9 @@ from torch.utils.data import DataLoader
 from tabjepa.checkpoint import save_checkpoint
 from tabjepa.config import load_config, project_path
 from tabjepa.constraints import ConstraintEngine
-from tabjepa.data.adult import adult_schema, load_adult
+from tabjepa.data.csv_loader import load_csv_dataset
 from tabjepa.data.dataset import TabularTensorDataset
+from tabjepa.data.metadata import load_metadata
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.device import available_devices, resolve_device, seed_everything
 from tabjepa.masking import MaskingConfig, MaskSampler
@@ -236,8 +237,10 @@ def run(config: dict) -> Path:
     print(f"device={device} availability={available_devices()}")
 
     data_config = config["data"]
-    data_directory = project_path(data_config["directory"])
-    frame = load_adult(data_directory, split="train", download=True)
+    csv_path = project_path(data_config["csv_path"])
+    metadata_path = project_path(data_config["metadata_path"])
+    dataset_metadata = load_metadata(metadata_path)
+    frame = load_csv_dataset(csv_path, dataset_metadata)
     train_indices, validation_indices = _split_indices(
         len(frame), float(data_config["validation_fraction"]), seed
     )
@@ -245,7 +248,7 @@ def run(config: dict) -> Path:
     validation_indices = _limit(validation_indices, data_config.get("max_validation_rows"))
     train_frame = frame.iloc[train_indices].reset_index(drop=True)
     validation_frame = frame.iloc[validation_indices].reset_index(drop=True)
-    schema = adult_schema()
+    schema = dataset_metadata.schema
     preprocessor = TabularPreprocessor(schema).fit(train_frame)
     train_encoded = preprocessor.transform(train_frame)
     validation_encoded = preprocessor.transform(validation_frame)
@@ -253,7 +256,8 @@ def run(config: dict) -> Path:
         train_encoded, schema, top_k=int(data_config["relationship_top_k"])
     )
     print(
-        f"rows train={len(train_frame):,} validation={len(validation_frame):,} "
+        f"dataset={schema.name} rows train={len(train_frame):,} "
+        f"validation={len(validation_frame):,} "
         f"columns={len(schema.features)}"
     )
 
@@ -310,8 +314,17 @@ def run(config: dict) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/adult.yaml")
+    parser.add_argument("--csv-path", help="Override data.csv_path from the configuration")
+    parser.add_argument(
+        "--metadata-path", help="Override data.metadata_path from the configuration"
+    )
     args = parser.parse_args()
-    run(load_config(args.config))
+    config = load_config(args.config)
+    if args.csv_path:
+        config["data"]["csv_path"] = args.csv_path
+    if args.metadata_path:
+        config["data"]["metadata_path"] = args.metadata_path
+    run(config)
 
 
 if __name__ == "__main__":

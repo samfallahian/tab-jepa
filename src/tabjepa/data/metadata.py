@@ -1,0 +1,318 @@
+"""Validated metadata contract for generic CSV ingestion."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from tabjepa.schema import (
+    ConstraintSpec,
+    DatasetSchema,
+    FeatureKind,
+    FeatureRole,
+    FeatureSpec,
+)
+
+SUPPORTED_METADATA_VERSION = 1
+INPUT_ROLES = {"feature", "target", "derived", "identifier", "ignore"}
+MODELED_ROLES = {"feature", "target", "derived"}
+TYPE_ALIASES = {"discrete": "count", "integer": "count", "category": "categorical"}
+SUPPORTED_TRANSFORMS = {
+    "continuous": {"quantile", "log1p_quantile"},
+    "count": {"quantile", "log1p_quantile"},
+    "ordinal": {"ordered_vocabulary"},
+    "categorical": {"vocabulary"},
+    "boolean": {"vocabulary"},
+}
+SUPPORTED_CONSTRAINTS = {"derived_mapping", "conditional_missing"}
+
+
+@dataclass(frozen=True)
+class CsvOptions:
+    delimiter: str = ","
+    encoding: str = "utf-8"
+    header: bool = True
+    quotechar: str = '"'
+    escapechar: str | None = None
+    comment: str | None = None
+    skiprows: int = 0
+    skipinitialspace: bool = False
+    strip_whitespace: bool = True
+    null_values: tuple[str, ...] = ()
+    keep_default_na: bool = True
+    allow_extra_columns: bool = False
+    decimal: str = "."
+    thousands: str | None = None
+
+
+@dataclass(frozen=True)
+class DatasetMetadata:
+    schema: DatasetSchema
+    csv: CsvOptions
+    input_columns: tuple[str, ...]
+    column_roles: dict[str, str]
+    source_path: Path
+
+
+class MetadataError(ValueError):
+    """Raised when dataset metadata is incomplete or inconsistent."""
+
+
+def load_metadata(path: str | Path) -> DatasetMetadata:
+    metadata_path = Path(path).expanduser().resolve()
+    with metadata_path.open("r", encoding="utf-8") as handle:
+        payload = yaml.safe_load(handle) or {}
+    if not isinstance(payload, dict):
+        raise MetadataError("Metadata root must be a YAML mapping")
+    version = payload.get("metadata_version")
+    if version != SUPPORTED_METADATA_VERSION:
+        raise MetadataError(
+            f"metadata_version must be {SUPPORTED_METADATA_VERSION}; received {version!r}"
+        )
+    dataset_payload = _mapping(payload.get("dataset"), "dataset")
+    dataset_name = _required_text(dataset_payload, "name", "dataset.name")
+    csv_options = _parse_csv(_mapping(payload.get("csv", {}), "csv"))
+    columns_payload = payload.get("columns")
+    if not isinstance(columns_payload, list) or not columns_payload:
+        raise MetadataError("columns must be a non-empty YAML list")
+
+    input_columns: list[str] = []
+    roles: dict[str, str] = {}
+    modeled_features: list[FeatureSpec] = []
+    for index, item in enumerate(columns_payload):
+        column = _mapping(item, f"columns[{index}]")
+        name = _required_text(column, "name", f"columns[{index}].name")
+        if name in roles:
+            raise MetadataError(f"Duplicate column metadata for {name!r}")
+        role = str(column.get("role", "feature")).lower()
+        if role not in INPUT_ROLES:
+            raise MetadataError(
+                f"Column {name!r} has invalid role {role!r}; expected one of {sorted(INPUT_ROLES)}"
+            )
+        input_columns.append(name)
+        roles[name] = role
+        if role in MODELED_ROLES:
+            modeled_features.append(_parse_feature(column, role))
+
+    constraints = tuple(
+        _parse_constraint(item, index)
+        for index, item in enumerate(payload.get("constraints", ()) or ())
+    )
+    constraint_names = [constraint.name for constraint in constraints]
+    if len(set(constraint_names)) != len(constraint_names):
+        raise MetadataError("Constraint names must be unique")
+    modeled_names = {feature.name for feature in modeled_features}
+    _validate_constraints(constraints, modeled_names)
+    descriptive_metadata = {
+        key: value for key, value in dataset_payload.items() if key not in {"name"}
+    }
+    descriptive_metadata.update(
+        {
+            "metadata_version": SUPPORTED_METADATA_VERSION,
+            "metadata_path": str(metadata_path),
+            "input_columns": input_columns,
+            "column_roles": roles,
+        }
+    )
+    schema = DatasetSchema(
+        name=dataset_name,
+        features=tuple(modeled_features),
+        constraints=constraints,
+        metadata=descriptive_metadata,
+    )
+    return DatasetMetadata(
+        schema=schema,
+        csv=csv_options,
+        input_columns=tuple(input_columns),
+        column_roles=roles,
+        source_path=metadata_path,
+    )
+
+
+def _parse_csv(payload: dict[str, Any]) -> CsvOptions:
+    delimiter = str(payload.get("delimiter", ","))
+    quotechar = str(payload.get("quotechar", '"'))
+    if len(delimiter) != 1:
+        raise MetadataError("csv.delimiter must be one character")
+    if len(quotechar) != 1:
+        raise MetadataError("csv.quotechar must be one character")
+    null_values = payload.get("null_values") or []
+    if not isinstance(null_values, list):
+        raise MetadataError("csv.null_values must be a YAML list")
+    skiprows = int(payload.get("skiprows", 0))
+    if skiprows < 0:
+        raise MetadataError("csv.skiprows must be nonnegative")
+    return CsvOptions(
+        delimiter=delimiter,
+        encoding=str(payload.get("encoding", "utf-8")),
+        header=bool(payload.get("header", True)),
+        quotechar=quotechar,
+        escapechar=_optional_text(payload.get("escapechar")),
+        comment=_optional_text(payload.get("comment")),
+        skiprows=skiprows,
+        skipinitialspace=bool(payload.get("skipinitialspace", False)),
+        strip_whitespace=bool(payload.get("strip_whitespace", True)),
+        null_values=tuple(str(value) for value in null_values),
+        keep_default_na=bool(payload.get("keep_default_na", True)),
+        allow_extra_columns=bool(payload.get("allow_extra_columns", False)),
+        decimal=str(payload.get("decimal", ".")),
+        thousands=_optional_text(payload.get("thousands")),
+    )
+
+
+def _parse_feature(payload: dict[str, Any], role: str) -> FeatureSpec:
+    name = str(payload["name"])
+    raw_type = _required_text(payload, "type", f"columns[{name}].type").lower()
+    normalized_type = TYPE_ALIASES.get(raw_type, raw_type)
+    try:
+        kind = FeatureKind(normalized_type)
+    except ValueError as error:
+        supported = sorted(SUPPORTED_TRANSFORMS)
+        raise MetadataError(
+            f"Column {name!r} has unsupported modeled type {raw_type!r}; expected one of {supported}"
+        ) from error
+    if normalized_type not in SUPPORTED_TRANSFORMS:
+        raise MetadataError(f"Column {name!r} type {normalized_type!r} is not implemented")
+    defaults = {
+        "continuous": ("quantile", "mixture_logistic"),
+        "count": ("quantile", "mixture_logistic"),
+        "ordinal": ("ordered_vocabulary", "categorical"),
+        "categorical": ("vocabulary", "categorical"),
+        "boolean": ("vocabulary", "categorical"),
+    }
+    default_transform, default_decoder = defaults[normalized_type]
+    transform = str(payload.get("transform", default_transform))
+    if transform not in SUPPORTED_TRANSFORMS[normalized_type]:
+        raise MetadataError(
+            f"Column {name!r} transform {transform!r} is not supported for {normalized_type}"
+        )
+    decoder = str(payload.get("decoder", default_decoder))
+    allowed_decoders = (
+        {"mixture_logistic", "zero_inflated_mixture_logistic"}
+        if kind in {FeatureKind.CONTINUOUS, FeatureKind.COUNT}
+        else {"categorical"}
+    )
+    if decoder not in allowed_decoders:
+        raise MetadataError(
+            f"Column {name!r} decoder {decoder!r} is not supported for {normalized_type}; "
+            f"expected one of {sorted(allowed_decoders)}"
+        )
+    categories_value = payload.get("categories") or []
+    if not isinstance(categories_value, list):
+        raise MetadataError(f"Column {name!r} categories must be a YAML list")
+    categories = tuple(str(value) for value in categories_value)
+    if kind is FeatureKind.ORDINAL and not categories:
+        raise MetadataError(f"Ordinal column {name!r} must declare categories in order")
+    if kind is FeatureKind.BOOLEAN and len(categories) != 2:
+        raise MetadataError(f"Boolean column {name!r} must declare exactly two categories")
+    if len(set(categories)) != len(categories):
+        raise MetadataError(f"Column {name!r} declares duplicate categories")
+    bounds = _mapping(payload.get("bounds", {}), f"columns[{name}].bounds")
+    groups = payload.get("relationship_groups") or []
+    missing_values = payload.get("missing_values") or []
+    if not isinstance(groups, list) or not isinstance(missing_values, list):
+        raise MetadataError(
+            f"Column {name!r} relationship_groups and missing_values must be YAML lists"
+        )
+    lower = _optional_number(bounds.get("lower"), f"columns[{name}].bounds.lower")
+    upper = _optional_number(bounds.get("upper"), f"columns[{name}].bounds.upper")
+    if lower is not None and upper is not None and lower > upper:
+        raise MetadataError(f"Column {name!r} lower bound exceeds upper bound")
+    high_cardinality_threshold = int(payload.get("high_cardinality_threshold", 20_000))
+    if high_cardinality_threshold <= 0:
+        raise MetadataError(f"Column {name!r} high_cardinality_threshold must be positive")
+    return FeatureSpec(
+        name=name,
+        kind=kind,
+        role=FeatureRole(role),
+        nullable=bool(payload.get("nullable", False)),
+        missing_semantics=str(payload.get("missing_semantics", "unknown")),
+        transform=transform,
+        lower=lower,
+        upper=upper,
+        categories=categories,
+        decoder=decoder,
+        relationship_groups=tuple(str(value) for value in groups),
+        generative=bool(payload.get("generative", True)),
+        derived_from=_optional_text(payload.get("derived_from")),
+        high_cardinality_threshold=high_cardinality_threshold,
+        missing_values=tuple(str(value) for value in missing_values),
+    )
+
+
+def _parse_constraint(payload: Any, index: int) -> ConstraintSpec:
+    item = _mapping(payload, f"constraints[{index}]")
+    name = _required_text(item, "name", f"constraints[{index}].name")
+    kind = _required_text(item, "type", f"constraints[{index}].type")
+    if kind not in SUPPORTED_CONSTRAINTS:
+        raise MetadataError(
+            f"Constraint {name!r} has unsupported type {kind!r}; "
+            f"expected one of {sorted(SUPPORTED_CONSTRAINTS)}"
+        )
+    parameters = {
+        key: value
+        for key, value in item.items()
+        if key not in {"name", "type", "severity", "enforcement"}
+    }
+    severity = str(item.get("severity", "hard"))
+    enforcement = str(item.get("enforcement", "repair"))
+    if severity not in {"hard", "soft"}:
+        raise MetadataError(f"Constraint {name!r} severity must be hard or soft")
+    if enforcement not in {"repair", "validate"}:
+        raise MetadataError(f"Constraint {name!r} enforcement must be repair or validate")
+    return ConstraintSpec(name, kind, parameters, severity, enforcement)
+
+
+def _validate_constraints(constraints: tuple[ConstraintSpec, ...], columns: set[str]) -> None:
+    for constraint in constraints:
+        parameters = constraint.parameters
+        if constraint.kind == "derived_mapping":
+            source = parameters.get("source")
+            target = parameters.get("target")
+            mapping = parameters.get("mapping")
+            if source not in columns or target not in columns or not isinstance(mapping, dict):
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} requires modeled source, target, and mapping"
+                )
+        elif constraint.kind == "conditional_missing":
+            condition = parameters.get("if")
+            target = parameters.get("target")
+            if not isinstance(condition, dict) or condition.get("column") not in columns:
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} requires if.column referencing a modeled column"
+                )
+            if "equals" not in condition or target not in columns:
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} requires if.equals and a modeled target"
+                )
+
+
+def _mapping(value: Any, path: str) -> dict[str, Any]:
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise MetadataError(f"{path} must be a YAML mapping")
+    return value
+
+
+def _required_text(payload: dict[str, Any], key: str, path: str) -> str:
+    value = payload.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise MetadataError(f"{path} must be a non-empty string")
+    return value.strip()
+
+
+def _optional_text(value: Any) -> str | None:
+    return None if value is None else str(value)
+
+
+def _optional_number(value: Any, path: str) -> float | None:
+    if value is None:
+        return None
+    try:
+        return float(value)
+    except (TypeError, ValueError) as error:
+        raise MetadataError(f"{path} must be numeric or null") from error

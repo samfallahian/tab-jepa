@@ -13,29 +13,20 @@ YAML paths are resolved relative to the directory from which the command is run,
 
 ## 1. Configuration scope
 
-The YAML file currently controls:
+The training YAML controls:
 
 - random seed and compute device;
-- Adult dataset location and train/validation sizing;
+- input CSV and dataset metadata paths plus train/validation sizing;
 - model dimensions and depth;
 - masking curriculum;
 - representation, flow, and joint training;
 - flow sampling steps;
 - checkpoint and preview locations.
 
-The following are currently defined in the Adult Python schema rather than YAML:
-
-- column names and column types;
-- continuous transforms;
-- ordinal category order;
-- category vocabularies declared by the schema;
-- nullable columns and missing-value semantics;
-- numerical bounds;
-- decoder family selected for each column;
-- relationship groups;
-- logical constraints and deterministic repairs.
-
-See [`src/tabjepa/data/adult.py`](src/tabjepa/data/adult.py) for the Adult schema. A future generic dataset interface can move these definitions into a separate schema YAML without changing the training configuration described here.
+Column semantics, CSV parsing rules, types, transforms, missing-value conventions,
+relationship groups, and logical constraints are defined in a separate dataset
+metadata YAML. See [METADATA_INSTRUCTION.md](METADATA_INSTRUCTION.md) and
+[`metadata/adult.yaml`](metadata/adult.yaml).
 
 ## 2. Fully annotated example
 
@@ -48,10 +39,11 @@ seed: 17
 device: auto
 
 data:
-  # Directory containing or receiving adult.data, adult.test, and adult.zip.
-  directory: data/adult
+  # User-provided CSV and its metadata contract.
+  csv_path: data/adults.csv
+  metadata_path: metadata/adult.yaml
 
-  # Fraction of the official Adult training split held out for validation.
+  # Fraction of the input CSV held out for validation.
   validation_fraction: 0.10
 
   # Rows per optimizer batch.
@@ -170,7 +162,7 @@ output:
 - Required: no; defaults to `17`
 - Recommended: any fixed nonnegative integer
 
-The seed controls the Adult train/validation split, Python randomness, NumPy randomness, PyTorch initialization, batch shuffling, masks, flow noise, and preview sampling. Keeping it fixed makes comparisons more meaningful. Exact results can still differ across CUDA, MPS, and CPU kernels.
+The seed controls the train/validation split, Python randomness, NumPy randomness, PyTorch initialization, batch shuffling, masks, flow noise, and preview sampling. Keeping it fixed makes comparisons more meaningful. Exact results can still differ across CUDA, MPS, and CPU kernels.
 
 ### `device`
 
@@ -190,13 +182,25 @@ Use `cpu` when debugging backend-specific numerical behavior or when determinist
 
 ## 4. `data` parameters
 
-### `data.directory`
+### `data.csv_path`
 
 - Type: path string
 - Required: yes
-- Adult default: `data/adult`
+- Adult example: `data/adults.csv`
 
-The loader expects `adult.data` and `adult.test` in this directory. If they are absent, it downloads and extracts the official UCI archive. Dataset files are ignored by Git.
+Path to the single input CSV. The loader never downloads data. It validates the file against `data.metadata_path`, then retains only columns whose metadata role is `feature`, `target`, or `derived`.
+
+The command-line option `--csv-path` overrides this value, which is convenient for files outside the repository.
+
+### `data.metadata_path`
+
+- Type: path string
+- Required: yes
+- Adult example: `metadata/adult.yaml`
+
+Path to the dataset metadata contract. It defines CSV parsing, modeled and excluded columns, types, missing values, transforms, categories, bounds, relationships, and logical constraints.
+
+The command-line option `--metadata-path` overrides this value. See [METADATA_INSTRUCTION.md](METADATA_INSTRUCTION.md).
 
 ### `data.validation_fraction`
 
@@ -205,9 +209,7 @@ The loader expects `adult.data` and `adult.test` in this directory. If they are 
 - Valid range: strictly greater than `0` and less than `1`
 - Recommended: `0.10`–`0.20`
 
-This fraction is removed from the official Adult training split before fitting preprocessing. Vocabularies, quantile knots, and the relationship graph are fitted only on the remaining training rows.
-
-The official `adult.test` split is downloaded but is not used during training or validation. It is reserved for final evaluation.
+This fraction is removed from the input CSV before fitting preprocessing. Vocabularies, quantile knots, and the relationship graph are fitted only on the remaining training rows.
 
 ### `data.batch_size`
 
@@ -233,16 +235,16 @@ Actual capacity depends heavily on `embedding_dim`, layer counts, and optimizer 
 - Type: nonnegative integer
 - Required: no; defaults to `0`
 
-Controls PyTorch DataLoader worker processes. Adult rows are already held in memory, so `0` is often sufficient and avoids multiprocessing issues. Increase only after profiling shows data loading is a bottleneck.
+Controls PyTorch DataLoader worker processes. CSV rows are already held in memory, so `0` is often sufficient and avoids multiprocessing issues. Increase only after profiling shows data loading is a bottleneck.
 
 ### `data.relationship_top_k`
 
 - Type: nonnegative integer
 - Required: yes
-- Valid range for Adult: `0`–`14`
+- Valid range: `0` through one less than the number of modeled columns
 - Recommended: `3`–`7`
 
-For every column, retain up to this many strongest learned relationships, plus symmetry and schema-group effects. Adult has 15 modeled columns, so values above 14 have no additional effect.
+For every column, retain up to this many strongest learned relationships, plus symmetry and metadata-group effects. The Adult example has 15 modeled columns, so values above 14 have no additional effect.
 
 - `0`: identity-only learned graph; schema group scores are not retained in the sparse result.
 - Small values: stronger sparsity and a more selective prior.
@@ -366,7 +368,7 @@ This is separate from the empirical quantile knots used by the preprocessor.
 - Required: yes
 - Recommended: `3`–`10`
 
-Number of logistic components used by every continuous and count decoder. The Adult `capital-gain` and `capital-loss` decoders additionally use a learned zero-inflation probability.
+Number of logistic components used by every continuous and count decoder. Columns whose metadata decoder is `zero_inflated_mixture_logistic` additionally use a learned zero-inflation probability.
 
 - Too few components can merge distinct modes.
 - Too many components can be poorly identified on small datasets and increase decoder cost.
@@ -431,7 +433,7 @@ Masks exactly one randomly selected column. This provides strong column-conditio
 - Valid range: `0.0`–`1.0`
 - Reference value: `0.15`
 
-Masks one relationship group declared in the schema, such as Adult's employment, education, household, or finance group. It trains difficult multi-column completion rather than only independent missing cells.
+Masks one relationship group declared in dataset metadata. It trains difficult multi-column completion rather than only independent missing cells.
 
 ### `masking.rare_target_probability`
 

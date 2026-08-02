@@ -3,6 +3,13 @@ from __future__ import annotations
 import pandas as pd
 import pytest
 
+from tabjepa.data.metadata import DatasetMetadata, load_metadata
+
+
+@pytest.fixture
+def adult_metadata() -> DatasetMetadata:
+    return load_metadata("metadata/adult.yaml")
+
 
 @pytest.fixture
 def adult_frame() -> pd.DataFrame:

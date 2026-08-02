@@ -3,13 +3,15 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-from tabjepa.data.adult import adult_schema
+from tabjepa.data.metadata import DatasetMetadata
 from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.schema import DatasetSchema, FeatureKind, FeatureSpec, ValueState
 
 
-def test_preprocessing_round_trip_and_serialization(adult_frame: pd.DataFrame) -> None:
-    preprocessor = TabularPreprocessor(adult_schema()).fit(adult_frame)
+def test_preprocessing_round_trip_and_serialization(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
     encoded = preprocessor.transform(adult_frame)
     restored = preprocessor.inverse_transform(encoded)
     assert encoded.values.shape == (len(adult_frame), len(adult_frame.columns))
@@ -23,8 +25,10 @@ def test_preprocessing_round_trip_and_serialization(adult_frame: pd.DataFrame) -
     np.testing.assert_array_equal(encoded.states, reencoded.states)
 
 
-def test_unseen_category_is_unknown_not_missing(adult_frame: pd.DataFrame) -> None:
-    preprocessor = TabularPreprocessor(adult_schema()).fit(adult_frame)
+def test_unseen_category_is_unknown_not_missing(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
     changed = adult_frame.iloc[[0]].copy()
     changed.loc[:, "workclass"] = "A-new-workclass"
     encoded = preprocessor.transform(changed)

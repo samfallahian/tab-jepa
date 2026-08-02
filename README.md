@@ -4,7 +4,7 @@ An experimental deep generative model for mixed-type tabular data. It combines a
 Joint-Embedding Predictive Architecture (JEPA) with a joint conditional residual
 rectified flow and heterogeneous probabilistic decoders.
 
-The current vertical slice targets the UCI Adult dataset and supports:
+The current vertical slice accepts a user-provided CSV plus a dataset metadata YAML and supports:
 
 - continuous/count, ordinal, boolean, and categorical columns;
 - natural missingness distinct from artificial JEPA masking;
@@ -17,6 +17,8 @@ The current vertical slice targets the UCI Adult dataset and supports:
 The complete design is documented in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 Every supported YAML setting is documented in
 [CONFIG_INSTRUCTION.md](CONFIG_INSTRUCTION.md).
+The dataset metadata contract is documented in
+[METADATA_INSTRUCTION.md](METADATA_INSTRUCTION.md).
 
 ## Quick start
 
@@ -28,8 +30,10 @@ uv venv --python 3.12
 source .venv/bin/activate
 uv pip install -e '.[dev]'
 
-tabjepa-download-adult --output-dir data/adult
-tabjepa-train --config configs/adult.yaml
+tabjepa-train \
+  --config configs/adult.yaml \
+  --csv-path /path/to/adults.csv \
+  --metadata-path metadata/adult.yaml
 tabjepa-sample \
   --checkpoint artifacts/adult/checkpoint.pt \
   --rows 100 \
@@ -39,8 +43,15 @@ tabjepa-sample \
 For a quick integration check:
 
 ```bash
-tabjepa-train --config configs/adult-smoke.yaml
+tabjepa-train \
+  --config configs/adult-smoke.yaml \
+  --csv-path /path/to/adults.csv
 ```
+
+For another dataset, copy the Adult metadata example, describe every CSV column,
+and update `data.csv_path` plus `data.metadata_path` in the training configuration.
+Identifier and ignored columns may remain in the input CSV but are excluded from
+the modeled output.
 
 ## Device selection
 

@@ -17,6 +17,12 @@ class FeatureKind(str, Enum):
     IDENTIFIER = "identifier"
 
 
+class FeatureRole(str, Enum):
+    FEATURE = "feature"
+    TARGET = "target"
+    DERIVED = "derived"
+
+
 class ValueState(IntEnum):
     OBSERVED = 0
     NATURAL_MISSING = 1
@@ -29,6 +35,7 @@ class ValueState(IntEnum):
 class FeatureSpec:
     name: str
     kind: FeatureKind
+    role: FeatureRole = FeatureRole.FEATURE
     nullable: bool = False
     missing_semantics: str = "unknown"
     transform: str = "quantile"
@@ -40,6 +47,7 @@ class FeatureSpec:
     generative: bool = True
     derived_from: str | None = None
     high_cardinality_threshold: int = 20_000
+    missing_values: tuple[str, ...] = ()
 
     @property
     def is_numeric(self) -> bool:
@@ -56,25 +64,55 @@ class FeatureSpec:
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
         payload["kind"] = self.kind.value
+        payload["role"] = self.role.value
         payload["categories"] = list(self.categories)
         payload["relationship_groups"] = list(self.relationship_groups)
+        payload["missing_values"] = list(self.missing_values)
         return payload
 
     @classmethod
     def from_dict(cls, payload: dict[str, Any]) -> FeatureSpec:
         data = dict(payload)
         data["kind"] = FeatureKind(data["kind"])
+        data["role"] = FeatureRole(data.get("role", "feature"))
         data["categories"] = tuple(data.get("categories", ()))
         data["relationship_groups"] = tuple(data.get("relationship_groups", ()))
+        data["missing_values"] = tuple(data.get("missing_values", ()))
         return cls(**data)
+
+
+@dataclass(frozen=True)
+class ConstraintSpec:
+    name: str
+    kind: str
+    parameters: dict[str, Any]
+    severity: str = "hard"
+    enforcement: str = "repair"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> ConstraintSpec:
+        return cls(
+            name=str(payload["name"]),
+            kind=str(payload["kind"]),
+            parameters=dict(payload.get("parameters", {})),
+            severity=str(payload.get("severity", "hard")),
+            enforcement=str(payload.get("enforcement", "repair")),
+        )
 
 
 @dataclass(frozen=True)
 class DatasetSchema:
     name: str
     features: tuple[FeatureSpec, ...]
-    constraint_names: tuple[str, ...] = ()
+    constraints: tuple[ConstraintSpec, ...] = ()
     metadata: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def constraint_names(self) -> tuple[str, ...]:
+        return tuple(constraint.name for constraint in self.constraints)
 
     @property
     def column_names(self) -> list[str]:
@@ -90,7 +128,7 @@ class DatasetSchema:
         return {
             "name": self.name,
             "features": [feature.to_dict() for feature in self.features],
-            "constraint_names": list(self.constraint_names),
+            "constraints": [constraint.to_dict() for constraint in self.constraints],
             "metadata": self.metadata,
         }
 
@@ -99,6 +137,8 @@ class DatasetSchema:
         return cls(
             name=payload["name"],
             features=tuple(FeatureSpec.from_dict(item) for item in payload["features"]),
-            constraint_names=tuple(payload.get("constraint_names", ())),
+            constraints=tuple(
+                ConstraintSpec.from_dict(item) for item in payload.get("constraints", ())
+            ),
             metadata=dict(payload.get("metadata", {})),
         )
