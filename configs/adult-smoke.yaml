@@ -1,0 +1,54 @@
+seed: 17
+device: auto
+
+data:
+  directory: data/adult
+  validation_fraction: 0.10
+  batch_size: 64
+  num_workers: 0
+  relationship_top_k: 3
+  max_train_rows: 512
+  max_validation_rows: 128
+
+model:
+  embedding_dim: 64
+  context_layers: 2
+  predictor_layers: 1
+  flow_layers: 2
+  attention_heads: 4
+  feedforward_multiplier: 2
+  dropout: 0.05
+  numerical_rbf_bins: 16
+  continuous_mixture_components: 3
+  relationship_bias_strength: 0.5
+
+masking:
+  all_mask_probability: 0.10
+  single_target_probability: 0.15
+  group_mask_probability: 0.15
+  rare_target_probability: 0.05
+  minimum_random_mask_rate: 0.10
+  maximum_random_mask_rate: 0.90
+
+training:
+  representation_epochs: 1
+  flow_epochs: 1
+  joint_epochs: 0
+  learning_rate: 0.0005
+  joint_learning_rate: 0.00005
+  weight_decay: 0.01
+  gradient_clip_norm: 1.0
+  ema_start: 0.996
+  ema_end: 0.999
+  lambda_jepa: 1.0
+  lambda_decode: 1.0
+  lambda_missing: 0.5
+  lambda_flow: 1.0
+
+sampling:
+  flow_steps: 4
+
+output:
+  directory: artifacts/adult-smoke
+  checkpoint_name: checkpoint.pt
+

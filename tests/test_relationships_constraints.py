@@ -1,0 +1,31 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+
+from tabjepa.constraints import ConstraintEngine
+from tabjepa.data.adult import adult_schema
+from tabjepa.data.preprocessing import TabularPreprocessor
+from tabjepa.relationships import learn_relationship_matrix
+
+
+def test_relationship_matrix_is_symmetric_and_sparse(adult_frame: pd.DataFrame) -> None:
+    schema = adult_schema()
+    encoded = TabularPreprocessor(schema).fit(adult_frame).transform(adult_frame)
+    matrix = learn_relationship_matrix(encoded, schema, top_k=2)
+    assert matrix.shape == (len(schema.features), len(schema.features))
+    np.testing.assert_allclose(matrix, matrix.T)
+    np.testing.assert_allclose(np.diag(matrix), 1.0)
+
+
+def test_adult_constraints_repair_derived_and_conditional_values(
+    adult_frame: pd.DataFrame,
+) -> None:
+    invalid = adult_frame.iloc[[0, 6]].copy()
+    invalid.loc[invalid.index[0], "education-num"] = 1
+    invalid.loc[invalid.index[1], "occupation"] = "Sales"
+    repaired, report = ConstraintEngine(adult_schema()).validate_and_repair(invalid)
+    assert repaired.iloc[0]["education-num"] == 13
+    assert pd.isna(repaired.iloc[1]["occupation"])
+    assert report.violations_before_repair["education_matches_education_num"] == 1
+    assert report.violations_before_repair["never_worked_has_no_occupation"] == 1
