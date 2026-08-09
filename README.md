@@ -7,6 +7,7 @@ rectified flow and heterogeneous probabilistic decoders.
 The current vertical slice accepts a user-provided CSV plus a dataset metadata YAML and supports:
 
 - continuous/count, ordinal, boolean, and categorical columns;
+- metadata-controlled decimal precision independent of continuous/count modeling;
 - natural missingness distinct from artificial JEPA masking;
 - reversible, training-split-only preprocessing;
 - learned column-relationship attention bias;

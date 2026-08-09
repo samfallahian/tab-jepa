@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import pandas as pd
 
-from tabjepa.schema import DatasetSchema, FeatureKind
+from tabjepa.schema import DatasetSchema
 
 
 @dataclass(frozen=True)
@@ -29,14 +29,17 @@ class ConstraintEngine:
                 continue
             values = pd.to_numeric(repaired[feature.name], errors="coerce")
             violation = pd.Series(False, index=repaired.index)
+            decimal_places = feature.effective_decimal_places
+            if decimal_places is not None:
+                values = values.round(decimal_places)
             if feature.lower is not None:
                 violation |= values < feature.lower
                 values = values.clip(lower=feature.lower)
             if feature.upper is not None:
                 violation |= values > feature.upper
                 values = values.clip(upper=feature.upper)
-            if feature.kind is FeatureKind.COUNT:
-                values = values.round().astype("Int64")
+            if decimal_places == 0:
+                values = values.astype("Int64")
             repaired[feature.name] = values
             violations[f"{feature.name}_bounds"] = int(violation.sum())
 

@@ -221,6 +221,18 @@ def _parse_feature(payload: dict[str, Any], role: str) -> FeatureSpec:
     upper = _optional_number(bounds.get("upper"), f"columns[{name}].bounds.upper")
     if lower is not None and upper is not None and lower > upper:
         raise MetadataError(f"Column {name!r} lower bound exceeds upper bound")
+    decimal_places_value = payload.get("decimal_places")
+    if decimal_places_value is not None:
+        if isinstance(decimal_places_value, bool) or not isinstance(decimal_places_value, int):
+            raise MetadataError(f"Column {name!r} decimal_places must be an integer or null")
+        if not 0 <= decimal_places_value <= 12:
+            raise MetadataError(f"Column {name!r} decimal_places must be between 0 and 12")
+        if not kind in {FeatureKind.CONTINUOUS, FeatureKind.COUNT}:
+            raise MetadataError(
+                f"Column {name!r} decimal_places is valid only for continuous or count types"
+            )
+        if kind is FeatureKind.COUNT and decimal_places_value != 0:
+            raise MetadataError(f"Count column {name!r} can only use decimal_places: 0")
     high_cardinality_threshold = int(payload.get("high_cardinality_threshold", 20_000))
     if high_cardinality_threshold <= 0:
         raise MetadataError(f"Column {name!r} high_cardinality_threshold must be positive")
@@ -233,6 +245,7 @@ def _parse_feature(payload: dict[str, Any], role: str) -> FeatureSpec:
         transform=transform,
         lower=lower,
         upper=upper,
+        decimal_places=0 if kind is FeatureKind.COUNT else decimal_places_value,
         categories=categories,
         decoder=decoder,
         relationship_groups=tuple(str(value) for value in groups),

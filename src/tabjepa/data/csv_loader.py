@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 
 from tabjepa.data.metadata import DatasetMetadata, MetadataError
@@ -64,8 +65,17 @@ def load_csv_dataset(path: str | Path, metadata: DatasetMetadata) -> pd.DataFram
                     f"Column {feature.name!r} contains non-numeric values: {examples}"
                 )
             observed = converted.dropna()
-            if feature.kind.value == "count" and not (observed % 1 == 0).all():
-                raise MetadataError(f"Count column {feature.name!r} contains non-integer values")
+            decimal_places = feature.effective_decimal_places
+            if decimal_places is not None:
+                scale = 10**decimal_places
+                scaled = observed.to_numpy(dtype=np.float64) * scale
+                valid_precision = np.isclose(scaled, np.round(scaled), rtol=0.0, atol=1e-7)
+                if not valid_precision.all():
+                    example = float(observed.iloc[int(np.flatnonzero(~valid_precision)[0])])
+                    raise MetadataError(
+                        f"Column {feature.name!r} contains value {example} with more than "
+                        f"{decimal_places} decimal places"
+                    )
             if feature.lower is not None and (observed < feature.lower).any():
                 minimum = float(observed.min())
                 raise MetadataError(

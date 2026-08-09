@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from tabjepa.schema import DatasetSchema, FeatureKind, FeatureSpec, ValueState
+from tabjepa.schema import DatasetSchema, FeatureSpec, ValueState
 
 
 @dataclass
@@ -103,12 +103,18 @@ class TabularPreprocessor:
             states = encoded.states[:, index]
             fitted = self._states[feature.name]
             if isinstance(fitted, _NumericState):
-                output = self._inverse_numeric(values, fitted, feature).astype(object)
+                output = self._inverse_numeric(values, fitted, feature)
+                missing = states != int(ValueState.OBSERVED)
+                output[missing] = np.nan
+                if feature.effective_decimal_places == 0:
+                    data[feature.name] = pd.array(output, dtype="Float64").astype("Int64")
+                else:
+                    data[feature.name] = pd.array(output, dtype="Float64")
             else:
                 output = self._inverse_discrete(values, fitted)
-            missing = states != int(ValueState.OBSERVED)
-            output[missing] = pd.NA
-            data[feature.name] = output
+                missing = states != int(ValueState.OBSERVED)
+                output[missing] = pd.NA
+                data[feature.name] = output
         return pd.DataFrame(data, columns=self.schema.column_names)
 
     def cardinality(self, feature_name: str) -> int:
@@ -231,12 +237,13 @@ class TabularPreprocessor:
         clipped = np.clip(values.astype(np.float64), -1.0, 1.0)
         base = np.interp(clipped, state.q_knots, state.x_knots)
         result = self._base_inverse(base, state.transform)
+        decimal_places = feature.effective_decimal_places
+        if decimal_places is not None:
+            result = np.round(result, decimals=decimal_places)
         if feature.lower is not None:
             result = np.maximum(result, feature.lower)
         if feature.upper is not None:
             result = np.minimum(result, feature.upper)
-        if feature.kind is FeatureKind.COUNT:
-            result = np.rint(result)
         return result
 
     def _transform_discrete(

@@ -50,6 +50,7 @@ columns:
     nullable: false
     transform: log1p_quantile
     decoder: mixture_logistic
+    decimal_places: 0
     bounds:
       lower: 1
     relationship_groups: [survey]
@@ -133,6 +134,7 @@ columns:
     nullable: false
     transform: log1p_quantile
     decoder: zero_inflated_mixture_logistic
+    decimal_places: 0
     bounds:
       lower: 0
     relationship_groups: [finance]
@@ -143,6 +145,7 @@ columns:
     nullable: false
     transform: log1p_quantile
     decoder: zero_inflated_mixture_logistic
+    decimal_places: 0
     bounds:
       lower: 0
     relationship_groups: [finance]

@@ -41,6 +41,7 @@ class FeatureSpec:
     transform: str = "quantile"
     lower: float | None = None
     upper: float | None = None
+    decimal_places: int | None = None
     categories: tuple[str, ...] = ()
     decoder: str | None = None
     relationship_groups: tuple[str, ...] = ()
@@ -60,6 +61,12 @@ class FeatureSpec:
             FeatureKind.CATEGORICAL,
             FeatureKind.BOOLEAN,
         }
+
+    @property
+    def effective_decimal_places(self) -> int | None:
+        """Return output precision; count columns are always integral."""
+
+        return 0 if self.kind is FeatureKind.COUNT else self.decimal_places
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)

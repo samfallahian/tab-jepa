@@ -16,6 +16,9 @@ def test_metadata_loads_complete_adult_contract(adult_metadata: DatasetMetadata)
     assert adult_metadata.column_roles["income"] == "target"
     assert adult_metadata.column_roles["education-num"] == "derived"
     assert adult_metadata.schema.feature("education").categories[0] == "Preschool"
+    assert adult_metadata.schema.feature("fnlwgt").decimal_places == 0
+    assert adult_metadata.schema.feature("capital-gain").decimal_places == 0
+    assert adult_metadata.schema.feature("capital-loss").decimal_places == 0
     assert adult_metadata.schema.constraint_names == (
         "education_matches_education_num",
         "never_worked_has_no_occupation",
@@ -77,6 +80,7 @@ columns:
     type: continuous
     nullable: true
     missing_values: [missing]
+    decimal_places: 2
   - name: label
     role: target
     type: categorical
@@ -96,3 +100,22 @@ columns:
     assert list(frame.columns) == ["measurement", "label"]
     assert pd.isna(frame.loc[0, "measurement"])
     assert frame.loc[1, "measurement"] == 1.5
+
+
+def test_csv_loader_rejects_values_beyond_declared_precision(tmp_path: Path) -> None:
+    metadata_path = tmp_path / "metadata.yaml"
+    metadata_path.write_text(
+        """metadata_version: 1
+dataset:
+  name: precision
+columns:
+  - name: amount
+    type: continuous
+    decimal_places: 2
+""",
+        encoding="utf-8",
+    )
+    csv_path = tmp_path / "precision.csv"
+    csv_path.write_text("amount\n1.234\n", encoding="utf-8")
+    with pytest.raises(MetadataError, match="more than 2 decimal places"):
+        load_csv_dataset(csv_path, load_metadata(metadata_path))

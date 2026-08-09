@@ -4,7 +4,7 @@ import numpy as np
 import pandas as pd
 
 from tabjepa.data.metadata import DatasetMetadata
-from tabjepa.data.preprocessing import TabularPreprocessor
+from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.schema import DatasetSchema, FeatureKind, FeatureSpec, ValueState
 
 
@@ -18,6 +18,9 @@ def test_preprocessing_round_trip_and_serialization(
     assert restored.loc[0, "education"] == "Bachelors"
     assert restored.loc[0, "age"] == 39
     assert pd.isna(restored.loc[4, "workclass"])
+    assert str(restored["fnlwgt"].dtype) == "Int64"
+    assert str(restored["capital-gain"].dtype) == "Int64"
+    assert str(restored["capital-loss"].dtype) == "Int64"
 
     reloaded = TabularPreprocessor.from_state_dict(preprocessor.to_state_dict())
     reencoded = reloaded.transform(adult_frame)
@@ -54,3 +57,32 @@ def test_high_cardinality_vocabulary_is_reversible() -> None:
     encoded = preprocessor.transform(frame)
     restored = preprocessor.inverse_transform(encoded)
     assert restored["merchant"].tolist() == categories
+
+
+def test_continuous_output_precision_is_independent_of_feature_type() -> None:
+    schema = DatasetSchema(
+        "precision-test",
+        (
+            FeatureSpec("whole", FeatureKind.CONTINUOUS, decimal_places=0),
+            FeatureSpec("cents", FeatureKind.CONTINUOUS, decimal_places=2),
+            FeatureSpec("unrestricted", FeatureKind.CONTINUOUS),
+        ),
+    )
+    training = pd.DataFrame(
+        {
+            "whole": [0.0, 10.0],
+            "cents": [0.0, 10.0],
+            "unrestricted": [0.0, 10.0],
+        }
+    )
+    preprocessor = TabularPreprocessor(schema).fit(training)
+    generated = EncodedTable(
+        values=np.asarray([[0.12345, 0.12345, 0.12345]], dtype=np.float32),
+        states=np.full((1, 3), int(ValueState.OBSERVED), dtype=np.int64),
+        columns=tuple(schema.column_names),
+    )
+    restored = preprocessor.inverse_transform(generated)
+    assert str(restored["whole"].dtype) == "Int64"
+    assert restored.loc[0, "whole"] == 6
+    assert restored.loc[0, "cents"] == 5.62
+    assert restored.loc[0, "unrestricted"] != round(restored.loc[0, "unrestricted"], 2)

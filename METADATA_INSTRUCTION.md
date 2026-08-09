@@ -73,6 +73,9 @@ columns:
     missing_semantics: not_collected
     transform: log1p_quantile
     decoder: zero_inflated_mixture_logistic
+    # Use 2 for currency with cents, 0 for integer-valued currency,
+    # or omit for unrestricted continuous output.
+    decimal_places: 2
     bounds:
       lower: 0
     relationship_groups: [finance]
@@ -367,6 +370,42 @@ Supported numerical decoders:
 
 Use zero inflation when exact zero is a genuine point mass rather than simply a small numerical value. Categorical, ordinal, and boolean columns use a categorical probability head.
 
+### `columns[].decimal_places`
+
+- Type: integer from `0` through `12`, or omitted
+- Default for `continuous`: omitted, preserving unrestricted decimals
+- Effective default for `count`: `0`
+- Valid for: `continuous` and `count`
+
+Controls output precision independently of the statistical feature type:
+
+```yaml
+# Continuously modeled, but generated as whole-number values.
+- name: transaction_amount_whole_units
+  type: continuous
+  decimal_places: 0
+
+# Continuously modeled currency with cents.
+- name: transaction_amount
+  type: continuous
+  decimal_places: 2
+
+# Continuously modeled measurement with unrestricted output precision.
+- name: temperature
+  type: continuous
+  # decimal_places omitted
+```
+
+This distinction is useful when interpolation and continuous density modeling make sense, but the stored domain has fixed precision. It does not convert a continuous column into a categorical or count model.
+
+The setting is enforced in three places:
+
+1. ingestion rejects source values with greater precision than declared;
+2. inverse transformation rounds generated values to the declared precision;
+3. constraint repair reapplies precision before CSV output.
+
+`decimal_places: 0` produces nullable integer output rather than strings such as `178047.0`. Count columns are intrinsically integral and may omit the field or explicitly set it to `0`. A count column cannot request nonzero decimal places.
+
 ### `columns[].bounds`
 
 - Type: mapping
@@ -482,7 +521,7 @@ Before training, the loader checks:
 - required and unexpected CSV columns;
 - numerical conversion;
 - integer validity for count columns;
-- declared numerical bounds;
+- declared numerical bounds and decimal precision;
 - non-nullable missing values;
 - ordinal and boolean category declarations;
 - observed values against declared category support;
@@ -522,7 +561,7 @@ Before training a new dataset:
 5. Select semantic types rather than trusting inferred CSV dtypes.
 6. Declare missing tokens and nullability explicitly.
 7. Provide exact ordinal order and boolean categories.
-8. Choose domain bounds and numerical transforms.
+8. Choose domain bounds, decimal precision, and numerical transforms.
 9. Identify genuinely zero-inflated numerical columns.
 10. Add meaningful relationship groups.
 11. Encode deterministic cross-column rules using supported constraints.
