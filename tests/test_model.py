@@ -10,7 +10,13 @@ from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.schema import ValueState
-from tabjepa.synthesis import encode_conditions, encode_imputation, impute, synthesize
+from tabjepa.synthesis import (
+    complete_rows,
+    encode_conditions,
+    encode_imputation,
+    impute,
+    synthesize,
+)
 
 
 def _model_config() -> dict:
@@ -184,3 +190,39 @@ def test_imputation_uses_a_per_cell_context_mask(
     assert np.all(
         batch.encoded.states[:, occupation] == int(ValueState.ARTIFICIAL_MASK)
     )
+
+
+def test_partially_observed_rows_support_multiple_joint_completions_and_uncertainty(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    relationships = torch.eye(len(schema.features))
+    model = TabJEPAFlowModel(schema, preprocessor, relationships, _model_config()).eval()
+    partial = adult_frame.loc[:1, ["age", "sex", "income"]].copy()
+    partial.index = pd.Index(["row-a", "row-b"], name="record")
+    partial.loc["row-b", "income"] = pd.NA
+
+    result = complete_rows(
+        model,
+        preprocessor,
+        partial,
+        flow_steps=2,
+        completions_per_row=3,
+        device=torch.device("cpu"),
+    )
+
+    assert len(result.samples) == 6
+    assert result.samples.index.names == ["source_row", "completion"]
+    assert result.samples.loc["row-a", "age"].tolist() == [39] * 3
+    assert result.samples.loc["row-a", "sex"].tolist() == ["Male"] * 3
+    assert result.samples.loc["row-a", "income"].tolist() == ["<=50K"] * 3
+    assert result.samples.loc["row-b", "income"].notna().all()
+    assert set(result.uncertainty["source_row"]) == {"row-a", "row-b"}
+    assert "occupation" in set(result.uncertainty["column"])
+    income_summary = result.uncertainty[
+        (result.uncertainty["source_row"] == "row-b")
+        & (result.uncertainty["column"] == "income")
+    ].iloc[0]
+    assert income_summary["samples"] == 3
+    assert income_summary["missing_rate"] == 0.0

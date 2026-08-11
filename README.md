@@ -98,6 +98,12 @@ differently from conditional synthesis: every non-null cell is immutable context
 and every null cell is a target to fill. Missing cells may occur in any combination
 of rows and modeled columns.
 
+This also implements **completion of partially observed rows**. In this project,
+completion and imputation share the same model operation: observed cells provide
+context, while null or omitted cells are jointly sampled. “Imputation” requests one
+completed version; “row completion” can request multiple alternatives to expose
+uncertainty in what the unobserved values could be.
+
 ```bash
 tabjepa-impute \
   --checkpoint artifacts/adult/checkpoint.pt \
@@ -131,6 +137,39 @@ imputed, constraint_report = impute(
     incomplete_frame,
     flow_steps=32,
 )
+```
+
+For multiple stochastic completions and a per-cell uncertainty table:
+
+```python
+from tabjepa import complete_rows
+
+result = complete_rows(
+    model,
+    preprocessor,
+    partially_observed_frame,
+    flow_steps=32,
+    completions_per_row=20,
+)
+
+completed_rows = result.samples
+uncertainty = result.uncertainty
+```
+
+`result.samples` uses a `(source_row, completion)` index so every alternative can be
+traced to its input row. `result.uncertainty` reports each unobserved cell's missing
+rate and distinct-value count, plus mean, standard deviation, minimum, and maximum
+for numeric columns or mode and mode probability for discrete columns.
+
+The same workflow is available from the imputation command:
+
+```bash
+tabjepa-impute \
+  --checkpoint artifacts/adult/checkpoint.pt \
+  --input inputs/partially-observed.csv \
+  --completions-per-row 20 \
+  --output outputs/completions.csv \
+  --uncertainty-output outputs/completion-uncertainty.csv
 ```
 
 Observed values and the input index are preserved exactly after schema normalization.

@@ -704,12 +704,33 @@ tabjepa-impute \
 | `--flow-steps` | Optional override of `sampling.flow_steps` |
 | `--seed` | Imputation seed; default `17` |
 | `--na-value` | Additional token interpreted as null; repeat for multiple tokens |
+| `--completions-per-row` | Number of independent joint completions per input row; default `1` |
+| `--uncertainty-output` | Optional CSV path for per-unobserved-cell uncertainty statistics |
 
 Every non-null input cell becomes immutable model context. Every null cell—and every
 cell in an omitted modeled column—becomes an artificial target and receives a sampled
 value. This is a per-cell mask: different rows may have different missing columns.
 Observed values and row order are preserved. Schema constraints can intentionally
 leave a structurally inapplicable nullable cell missing.
+
+Partially observed row completion is the multi-sample form of this same operation.
+For example:
+
+```bash
+tabjepa-impute \
+  --checkpoint artifacts/adult/checkpoint.pt \
+  --input inputs/partial-rows.csv \
+  --completions-per-row 20 \
+  --output outputs/completed-rows.csv \
+  --uncertainty-output outputs/completion-uncertainty.csv
+```
+
+When `--completions-per-row` is greater than one, the output includes `source_row`
+and `completion` index columns. All originally observed cells repeat unchanged across
+alternatives. The uncertainty CSV contains one record per originally unobserved cell:
+missing rate, distinct count, numeric moments/range, or discrete mode probability as
+appropriate. Multiple completions are sampled jointly across missing columns, so
+each alternative represents a coherent row rather than independently filled cells.
 
 ## 11. Recommended configurations
 

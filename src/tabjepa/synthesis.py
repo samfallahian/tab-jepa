@@ -35,6 +35,15 @@ class ImputationBatch:
     index: pd.Index
 
 
+@dataclass(frozen=True)
+class CompletionResult:
+    """Alternative completed rows, per-cell uncertainty, and constraint diagnostics."""
+
+    samples: pd.DataFrame
+    uncertainty: pd.DataFrame
+    report: ConstraintReport
+
+
 def encode_conditions(
     preprocessor: TabularPreprocessor,
     conditions: Mapping[str, Any] | pd.DataFrame | None = None,
@@ -217,6 +226,54 @@ def impute(
     return frame, report
 
 
+@torch.no_grad()
+def complete_rows(
+    model: TabJEPAFlowModel,
+    preprocessor: TabularPreprocessor,
+    partial: pd.DataFrame,
+    *,
+    flow_steps: int,
+    completions_per_row: int = 1,
+    device: torch.device | None = None,
+) -> CompletionResult:
+    """Draw one or more joint completions for every partially observed row.
+
+    This is the multi-sample form of :func:`impute`. Null and omitted cells are
+    completed jointly, and repeated samples expose conditional uncertainty.
+    """
+
+    if completions_per_row <= 0:
+        raise ValueError("completions_per_row must be positive")
+    if partial.index.has_duplicates:
+        raise ValueError("partial dataframe index must be unique for completion tracing")
+    batch = encode_imputation(preprocessor, partial)
+    row_count = len(partial)
+    source_positions = np.repeat(np.arange(row_count), completions_per_row)
+    expanded = batch.frame.iloc[source_positions].reset_index(drop=True)
+    completed, report = impute(
+        model,
+        preprocessor,
+        expanded,
+        flow_steps=flow_steps,
+        device=device,
+    )
+    source_labels = np.repeat(partial.index.to_numpy(), completions_per_row)
+    completion_numbers = np.tile(np.arange(completions_per_row), row_count)
+    source_name = "source_row"
+    completed.index = pd.MultiIndex.from_arrays(
+        (source_labels, completion_numbers), names=(source_name, "completion")
+    )
+    uncertainty = _summarize_completion_uncertainty(
+        completed,
+        batch.mask,
+        preprocessor,
+        partial.index,
+        completions_per_row,
+        source_name,
+    )
+    return CompletionResult(completed, uncertainty, report)
+
+
 def _condition_frame(
     conditions: Mapping[str, Any] | pd.DataFrame | None,
     rows: int | None,
@@ -325,3 +382,53 @@ def _validate_observed_constraints(
             raise ValueError(
                 f"Observed values violate constraint {constraint.name!r} at rows {rows}"
             )
+
+
+def _summarize_completion_uncertainty(
+    samples: pd.DataFrame,
+    observed_mask: np.ndarray,
+    preprocessor: TabularPreprocessor,
+    source_index: pd.Index,
+    completions_per_row: int,
+    source_name: str,
+) -> pd.DataFrame:
+    records: list[dict[str, Any]] = []
+    for row, source_label in enumerate(source_index):
+        row_samples = samples.iloc[
+            row * completions_per_row : (row + 1) * completions_per_row
+        ]
+        for column, feature in enumerate(preprocessor.schema.features):
+            if observed_mask[row, column]:
+                continue
+            values = row_samples[feature.name]
+            observed = values.dropna()
+            record: dict[str, Any] = {
+                source_name: source_label,
+                "column": feature.name,
+                "kind": feature.kind.value,
+                "samples": completions_per_row,
+                "missing_rate": float(values.isna().mean()),
+                "distinct_values": int(observed.nunique()),
+                "mean": np.nan,
+                "std": np.nan,
+                "minimum": np.nan,
+                "maximum": np.nan,
+                "mode": pd.NA,
+                "mode_probability": np.nan,
+            }
+            if feature.is_numeric and not observed.empty:
+                numeric = pd.to_numeric(observed).astype(float)
+                record.update(
+                    {
+                        "mean": float(numeric.mean()),
+                        "std": float(numeric.std(ddof=0)),
+                        "minimum": float(numeric.min()),
+                        "maximum": float(numeric.max()),
+                    }
+                )
+            elif not observed.empty:
+                counts = observed.astype(str).value_counts()
+                record["mode"] = counts.index[0]
+                record["mode_probability"] = float(counts.iloc[0] / len(observed))
+            records.append(record)
+    return pd.DataFrame.from_records(records)
