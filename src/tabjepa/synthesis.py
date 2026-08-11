@@ -3,14 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
 import pandas as pd
 import torch
 
-from tabjepa.constraints import ConstraintEngine, ConstraintReport
+from tabjepa.constraints import (
+    ConstraintEngine,
+    ConstraintReport,
+    ConstraintViolationError,
+    EncodedConstraintSupport,
+)
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.schema import ValueState
@@ -100,11 +105,14 @@ def synthesize(
     conditions: Mapping[str, Any] | pd.DataFrame | None = None,
     rows: int | None = None,
     device: torch.device | None = None,
+    max_rejection_attempts: int = 10,
 ) -> tuple[pd.DataFrame, ConstraintReport]:
     """Generate complete domain-scale rows, optionally conditioned on some columns."""
 
     if model.schema.column_names != preprocessor.schema.column_names:
         raise ValueError("model and preprocessor schemas do not match")
+    if max_rejection_attempts < 0:
+        raise ValueError("max_rejection_attempts must be nonnegative")
     batch = encode_conditions(preprocessor, conditions, rows)
     model_device = next(model.parameters()).device
     if device is None:
@@ -114,18 +122,31 @@ def synthesize(
     values = torch.from_numpy(batch.encoded.values).to(device)
     states = torch.from_numpy(batch.encoded.states).to(device)
     condition_mask = torch.from_numpy(batch.mask).to(device)
-    sampled_values, sampled_states = model.sample_conditional(
-        values, states, condition_mask, flow_steps
-    )
-    sampled = EncodedTable(
-        sampled_values.cpu().numpy().astype(np.float32),
-        sampled_states.cpu().numpy().astype(np.int64),
-        tuple(preprocessor.schema.column_names),
-    )
-    frame = preprocessor.inverse_transform(sampled)
-    frame, report = ConstraintEngine(preprocessor.schema).validate_and_repair(
-        frame, immutable_columns=batch.frame.columns
-    )
+    engine = ConstraintEngine(preprocessor.schema)
+    support = engine.encoded_support(batch.encoded, batch.mask, preprocessor)
+    support_tensors = _support_tensors(support, device)
+    for attempt in range(max_rejection_attempts + 1):
+        sampled_values, sampled_states = model.sample_conditional(
+            values, states, condition_mask, flow_steps, **support_tensors
+        )
+        sampled = EncodedTable(
+            sampled_values.cpu().numpy().astype(np.float32),
+            sampled_states.cpu().numpy().astype(np.int64),
+            tuple(preprocessor.schema.column_names),
+        )
+        frame = preprocessor.inverse_transform(sampled)
+        try:
+            frame, report = engine.validate_and_repair(
+                frame,
+                immutable_columns=batch.frame.columns,
+                reject_unresolved=True,
+            )
+        except ConstraintViolationError:
+            if attempt == max_rejection_attempts:
+                raise
+            continue
+        report = replace(report, rejection_attempts=attempt)
+        break
     # Assignment is deliberately last as a defense against future repair rules that
     # do not yet understand immutable columns.
     for name in batch.frame.columns:
@@ -191,11 +212,14 @@ def impute(
     *,
     flow_steps: int,
     device: torch.device | None = None,
+    max_rejection_attempts: int = 10,
 ) -> tuple[pd.DataFrame, ConstraintReport]:
     """Impute every null or omitted schema cell while preserving observed cells."""
 
     if model.schema.column_names != preprocessor.schema.column_names:
         raise ValueError("model and preprocessor schemas do not match")
+    if max_rejection_attempts < 0:
+        raise ValueError("max_rejection_attempts must be nonnegative")
     batch = encode_imputation(preprocessor, incomplete)
     model_device = next(model.parameters()).device
     if device is None:
@@ -205,22 +229,41 @@ def impute(
     values = torch.from_numpy(batch.encoded.values).to(device)
     states = torch.from_numpy(batch.encoded.states).to(device)
     condition_mask = torch.from_numpy(batch.mask).to(device)
-    sampled_values, sampled_states = model.sample_conditional(
-        values, states, condition_mask, flow_steps
-    )
-    # A decoder always samples a value, even when its missingness head also samples
-    # a natural-missing state. Imputation consumes that value for every requested cell.
-    sampled_states = sampled_states.masked_fill(~condition_mask, int(ValueState.OBSERVED))
-    sampled = EncodedTable(
-        sampled_values.cpu().numpy().astype(np.float32),
-        sampled_states.cpu().numpy().astype(np.int64),
-        tuple(preprocessor.schema.column_names),
-    )
-    frame = preprocessor.inverse_transform(sampled)
+    engine = ConstraintEngine(preprocessor.schema)
+    support = engine.encoded_support(batch.encoded, batch.mask, preprocessor)
+    support_tensors = _support_tensors(support, device)
+    forced_missing = torch.from_numpy(
+        support.mask & (support.states != int(ValueState.OBSERVED))
+    ).to(device)
     immutable_cells = pd.DataFrame(batch.mask, columns=preprocessor.schema.column_names)
-    frame, report = ConstraintEngine(preprocessor.schema).validate_and_repair(
-        frame, immutable_cells=immutable_cells
-    )
+    for attempt in range(max_rejection_attempts + 1):
+        sampled_values, sampled_states = model.sample_conditional(
+            values, states, condition_mask, flow_steps, **support_tensors
+        )
+        # A decoder always samples a value, even when its missingness head also
+        # samples natural missingness. Imputation consumes that sampled value unless
+        # a hard support rule explicitly requires structural missingness.
+        sampled_states = sampled_states.masked_fill(
+            ~condition_mask & ~forced_missing, int(ValueState.OBSERVED)
+        )
+        sampled = EncodedTable(
+            sampled_values.cpu().numpy().astype(np.float32),
+            sampled_states.cpu().numpy().astype(np.int64),
+            tuple(preprocessor.schema.column_names),
+        )
+        frame = preprocessor.inverse_transform(sampled)
+        try:
+            frame, report = engine.validate_and_repair(
+                frame,
+                immutable_cells=immutable_cells,
+                reject_unresolved=True,
+            )
+        except ConstraintViolationError:
+            if attempt == max_rejection_attempts:
+                raise
+            continue
+        report = replace(report, rejection_attempts=attempt)
+        break
     frame = frame.where(~immutable_cells, batch.frame)
     frame.index = batch.index
     return frame, report
@@ -235,6 +278,7 @@ def complete_rows(
     flow_steps: int,
     completions_per_row: int = 1,
     device: torch.device | None = None,
+    max_rejection_attempts: int = 10,
 ) -> CompletionResult:
     """Draw one or more joint completions for every partially observed row.
 
@@ -256,6 +300,7 @@ def complete_rows(
         expanded,
         flow_steps=flow_steps,
         device=device,
+        max_rejection_attempts=max_rejection_attempts,
     )
     source_labels = np.repeat(partial.index.to_numpy(), completions_per_row)
     completion_numbers = np.tile(np.arange(completions_per_row), row_count)
@@ -293,6 +338,20 @@ def _condition_frame(
     if rows is not None and rows != len(conditions):
         raise ValueError("rows must equal the number of rows in the conditions dataframe")
     return conditions.reset_index(drop=True).copy(), len(conditions)
+
+
+def _support_tensors(
+    support: EncodedConstraintSupport, device: torch.device
+) -> dict[str, object]:
+    return {
+        "support_values": torch.from_numpy(support.values).to(device),
+        "support_states": torch.from_numpy(support.states).to(device),
+        "support_mask": torch.from_numpy(support.mask).to(device),
+        "categorical_allowed": {
+            index: torch.from_numpy(allowed).to(device)
+            for index, allowed in support.categorical_allowed.items()
+        },
+    }
 
 
 def _validate_domain_conditions(

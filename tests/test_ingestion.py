@@ -62,6 +62,36 @@ def test_invalid_metadata_version_is_rejected(tmp_path: Path) -> None:
         load_metadata(path)
 
 
+def test_conditional_missing_constraint_requires_nullable_target(tmp_path: Path) -> None:
+    path = tmp_path / "metadata.yaml"
+    path.write_text(
+        """metadata_version: 1
+dataset:
+  name: invalid-constraint
+columns:
+  - name: status
+    type: categorical
+    categories: [active, inactive]
+  - name: detail
+    type: categorical
+    nullable: false
+constraints:
+  - name: inactive_has_no_detail
+    type: conditional_missing
+    severity: hard
+    enforcement: repair
+    if:
+      column: status
+      equals: inactive
+    target: detail
+""",
+        encoding="utf-8",
+    )
+
+    with pytest.raises(MetadataError, match="must be nullable"):
+        load_metadata(path)
+
+
 def test_identifier_and_ignored_columns_are_excluded_and_column_missing_tokens_work(
     tmp_path: Path,
 ) -> None:

@@ -91,6 +91,31 @@ implementation contains no Adult-specific columns, categories, or rules. Mutuall
 inconsistent supplied conditions are rejected when the schema declares the relevant
 relationship.
 
+## Constrained generation
+
+Declared hard constraints are enforced at three stages without changing checkpoint
+weights or unconstrained datasets:
+
+1. **Before decoder sampling**, observed context is converted into deterministic
+   values, missingness requirements, and categorical support masks. For example,
+   `workclass=Never-worked` forces `occupation` to structural missingness; an observed
+   occupation removes `Never-worked` from the valid workclass choices.
+2. **After inverse transformation**, numerical domains and remaining row rules are
+   validated and explicitly repaired where the metadata permits repair. Supplied
+   condition and observation cells remain immutable.
+3. **Fail-closed validation** checks every hard rule again. If a rule remains invalid,
+   the row batch is resampled up to `--max-rejection-attempts`; no invalid result is
+   returned after the limit.
+
+Deterministic mappings are also applied as support restrictions when their source is
+known. Thus conditioning on `education=Bachelors` fixes `education-num=13` before
+post-generation repair in the Adult example. The implementation is schema-driven;
+these names and values come from `metadata/adult.yaml`, not synthesis code.
+
+`ConstraintReport` exposes `violations_before_repair`, `violations_after_repair`,
+`repairs`, `unresolved_hard_violations`, `rejection_attempts`, and `is_valid`.
+Existing checkpoints remain loadable because enforcement adds no model parameters.
+
 ## Arbitrary-column imputation
 
 Imputation uses the same learned arbitrary-mask distributions but interprets state

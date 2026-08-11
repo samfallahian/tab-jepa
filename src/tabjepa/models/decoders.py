@@ -158,8 +158,76 @@ class HeterogeneousDecoder(nn.Module):
             missing=torch.stack(missing_losses).mean() if missing_losses else zero,
         )
 
+    def constraint_penalty(self, hidden: torch.Tensor) -> torch.Tensor:
+        """Differentiable probability mass assigned to declared invalid combinations."""
+
+        penalties: list[torch.Tensor] = []
+        for constraint in self.schema.constraints:
+            weight = float(constraint.parameters.get("weight", 1.0))
+            if constraint.kind == "conditional_missing":
+                condition = constraint.parameters["if"]
+                source_name = str(condition["column"])
+                target_name = str(constraint.parameters["target"])
+                source_index = self.schema.column_names.index(source_name)
+                target_index = self.schema.column_names.index(target_name)
+                if not self.schema.features[source_index].is_discrete:
+                    continue
+                categories = self.preprocessor.categories(source_name)
+                trigger = str(condition["equals"])
+                if trigger not in categories:
+                    continue
+                source_logits = self.value_heads[source_index](hidden[:, source_index]).clone()
+                source_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = -math.inf
+                source_probability = torch.softmax(source_logits, dim=-1)[
+                    :, categories.index(trigger) + TabularPreprocessor.CATEGORY_OFFSET
+                ]
+                target_missing_probability = torch.sigmoid(
+                    self.missing_heads[target_index](hidden[:, target_index]).squeeze(-1)
+                )
+                penalties.append(
+                    weight * (source_probability * (1.0 - target_missing_probability)).mean()
+                )
+            elif constraint.kind == "derived_mapping":
+                source_name = str(constraint.parameters["source"])
+                target_name = str(constraint.parameters["target"])
+                source_index = self.schema.column_names.index(source_name)
+                target_index = self.schema.column_names.index(target_name)
+                if not (
+                    self.schema.features[source_index].is_discrete
+                    and self.schema.features[target_index].is_discrete
+                ):
+                    continue
+                source_logits = self.value_heads[source_index](hidden[:, source_index]).clone()
+                target_logits = self.value_heads[target_index](hidden[:, target_index]).clone()
+                source_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = -math.inf
+                target_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = -math.inf
+                source_probability = torch.softmax(source_logits, dim=-1)
+                target_probability = torch.softmax(target_logits, dim=-1)
+                valid_probability = hidden.new_zeros(hidden.shape[0])
+                source_categories = self.preprocessor.categories(source_name)
+                target_categories = self.preprocessor.categories(target_name)
+                mapping = constraint.parameters["mapping"]
+                for source_offset, source_value in enumerate(source_categories):
+                    mapped = mapping.get(source_value, mapping.get(str(source_value)))
+                    if mapped is None or str(mapped) not in target_categories:
+                        continue
+                    source_id = source_offset + TabularPreprocessor.CATEGORY_OFFSET
+                    target_id = (
+                        target_categories.index(str(mapped))
+                        + TabularPreprocessor.CATEGORY_OFFSET
+                    )
+                    valid_probability = valid_probability + (
+                        source_probability[:, source_id] * target_probability[:, target_id]
+                    )
+                penalties.append(weight * (1.0 - valid_probability).mean())
+        return torch.stack(penalties).mean() if penalties else hidden.sum() * 0.0
+
     @torch.no_grad()
-    def sample(self, hidden: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def sample(
+        self,
+        hidden: torch.Tensor,
+        categorical_allowed: dict[int, torch.Tensor] | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size, column_count, _ = hidden.shape
         values = torch.zeros((batch_size, column_count), device=hidden.device)
         states = torch.full(
@@ -181,5 +249,22 @@ class HeterogeneousDecoder(nn.Module):
             else:
                 logits = head(hidden[:, index]).clone()
                 logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = -math.inf
+                if categorical_allowed is not None and index in categorical_allowed:
+                    allowed = categorical_allowed[index]
+                    if allowed.shape != logits.shape or allowed.dtype is not torch.bool:
+                        raise ValueError(
+                            f"categorical support for {feature.name!r} must be a boolean "
+                            f"tensor with shape {tuple(logits.shape)}"
+                        )
+                    if allowed.device != logits.device:
+                        raise ValueError(
+                            f"categorical support for {feature.name!r} must be on "
+                            f"device {logits.device}"
+                        )
+                    logits.masked_fill_(~allowed, -math.inf)
+                    if not bool(torch.isfinite(logits).any(dim=1).all()):
+                        raise ValueError(
+                            f"categorical support for {feature.name!r} is empty for some rows"
+                        )
                 values[:, index] = torch.distributions.Categorical(logits=logits).sample().float()
         return values, states

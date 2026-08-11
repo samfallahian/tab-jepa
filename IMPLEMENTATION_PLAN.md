@@ -973,6 +973,13 @@ Report parameter counts and sampling time so improvements are not explained only
 
 **Deliverable:** schema-aware constrained generation.
 
+**Current implementation status:** implemented for the first-version constraint
+vocabulary (`derived_mapping`, `conditional_missing`, column domains, and categorical
+supports). Enforcement includes context-derived support restriction, opt-in
+differentiable penalties, immutable-aware validation and repair, after-repair hard
+validation, and bounded rejection sampling. Algebraic, uniqueness, cross-row, and
+relational constraint types remain later extensions as described in Section 7.1.
+
 ### Milestone 6: evaluation and research ablations
 
 - Run baselines and required ablations.

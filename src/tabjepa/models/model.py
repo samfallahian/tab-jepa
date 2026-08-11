@@ -45,6 +45,7 @@ class TabJEPAFlowModel(nn.Module):
             "jepa": self.jepa.jepa_loss(predicted, target, target_mask),
             "decode": decoder_loss.value,
             "missing": decoder_loss.missing,
+            "constraint": self.decoder.constraint_penalty(clean_online[:, 1:]),
         }
 
     def flow_loss(
@@ -100,6 +101,10 @@ class TabJEPAFlowModel(nn.Module):
         states: torch.Tensor,
         condition_mask: torch.Tensor,
         flow_steps: int,
+        support_values: torch.Tensor | None = None,
+        support_states: torch.Tensor | None = None,
+        support_mask: torch.Tensor | None = None,
+        categorical_allowed: dict[int, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Complete rows while preserving the cells selected by ``condition_mask``.
 
@@ -122,6 +127,29 @@ class TabJEPAFlowModel(nn.Module):
             raise ValueError("values, states, and condition_mask must be on the same device")
         if condition_mask.dtype is not torch.bool:
             raise TypeError("condition_mask must have boolean dtype")
+        support_items = (support_values, support_states, support_mask)
+        if any(item is not None for item in support_items):
+            if not all(item is not None for item in support_items):
+                raise ValueError("support_values, support_states, and support_mask are all required")
+            assert support_values is not None
+            assert support_states is not None
+            assert support_mask is not None
+            if (
+                support_values.shape != values.shape
+                or support_states.shape != values.shape
+                or support_mask.shape != values.shape
+            ):
+                raise ValueError("constraint support tensors must match values shape")
+            if support_mask.dtype is not torch.bool:
+                raise TypeError("support_mask must have boolean dtype")
+            if (
+                support_values.device != values.device
+                or support_states.device != values.device
+                or support_mask.device != values.device
+            ):
+                raise ValueError("constraint support tensors must be on the values device")
+            if bool((support_mask & condition_mask).any()):
+                raise ValueError("constraint support cannot overwrite explicit conditions")
         if flow_steps <= 0:
             raise ValueError("flow_steps must be positive")
 
@@ -135,7 +163,13 @@ class TabJEPAFlowModel(nn.Module):
         sampled_embeddings = self.flow.sample(
             predicted, queries, memory, memory_padding, steps=flow_steps
         )
-        sampled_values, sampled_states = self.decoder.sample(sampled_embeddings)
+        sampled_values, sampled_states = self.decoder.sample(
+            sampled_embeddings, categorical_allowed=categorical_allowed
+        )
+        if support_mask is not None:
+            assert support_values is not None and support_states is not None
+            sampled_values = torch.where(support_mask, support_values, sampled_values)
+            sampled_states = torch.where(support_mask, support_states, sampled_states)
         sampled_values = torch.where(condition_mask, values, sampled_values)
         sampled_states = torch.where(condition_mask, states, sampled_states)
         return sampled_values, sampled_states

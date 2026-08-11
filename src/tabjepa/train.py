@@ -13,7 +13,6 @@ from torch.utils.data import DataLoader
 
 from tabjepa.checkpoint import save_checkpoint
 from tabjepa.config import load_config, project_path
-from tabjepa.constraints import ConstraintEngine
 from tabjepa.data.csv_loader import load_csv_dataset
 from tabjepa.data.dataset import TabularTensorDataset
 from tabjepa.data.metadata import load_metadata
@@ -22,6 +21,7 @@ from tabjepa.device import available_devices, resolve_device, seed_everything
 from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.relationships import learn_relationship_matrix
+from tabjepa.synthesis import synthesize
 
 
 def _split_indices(
@@ -58,6 +58,7 @@ def _weighted_representation_loss(losses: dict[str, torch.Tensor], config: dict)
         float(config["lambda_jepa"]) * losses["jepa"]
         + float(config["lambda_decode"]) * losses["decode"]
         + float(config["lambda_missing"]) * losses["missing"]
+        + float(config.get("lambda_constraint", 0.0)) * losses["constraint"]
     )
 
 
@@ -291,23 +292,22 @@ def run(config: dict) -> Path:
     save_checkpoint(checkpoint_path, model, preprocessor, relationship_matrix, config)
 
     model.eval()
-    sampled_values, sampled_states = model.sample_unconditional(
+    sample_frame, report = synthesize(
+        model,
+        preprocessor,
         rows=8,
-        device=device,
         flow_steps=int(config["sampling"]["flow_steps"]),
+        device=device,
     )
-    sample_encoded = EncodedTable(
-        sampled_values.cpu().numpy().astype(np.float32),
-        sampled_states.cpu().numpy().astype(np.int64),
-        tuple(schema.column_names),
-    )
-    sample_frame = preprocessor.inverse_transform(sample_encoded)
-    sample_frame, report = ConstraintEngine(schema).validate_and_repair(sample_frame)
     output_directory.mkdir(parents=True, exist_ok=True)
     preview_path = output_directory / "preview.csv"
     sample_frame.to_csv(preview_path, index=False)
     print(f"checkpoint={checkpoint_path}")
-    print(f"preview={preview_path} constraint_repairs={report.violations_before_repair}")
+    repairs = {name: count for name, count in report.repairs.items() if count}
+    print(
+        f"preview={preview_path} constraint_repairs={repairs} "
+        f"rejection_attempts={report.rejection_attempts}"
+    )
     return checkpoint_path
 
 

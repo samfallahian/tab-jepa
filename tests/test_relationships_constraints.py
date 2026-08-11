@@ -2,11 +2,19 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
-from tabjepa.constraints import ConstraintEngine
+from tabjepa.constraints import ConstraintEngine, ConstraintViolationError
 from tabjepa.data.metadata import DatasetMetadata
-from tabjepa.data.preprocessing import TabularPreprocessor
+from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.relationships import learn_relationship_matrix
+from tabjepa.schema import (
+    ConstraintSpec,
+    DatasetSchema,
+    FeatureKind,
+    FeatureSpec,
+    ValueState,
+)
 
 
 def test_relationship_matrix_is_symmetric_and_sparse(
@@ -32,6 +40,9 @@ def test_adult_constraints_repair_derived_and_conditional_values(
     assert pd.isna(repaired.iloc[1]["occupation"])
     assert report.violations_before_repair["education_matches_education_num"] == 1
     assert report.violations_before_repair["never_worked_has_no_occupation"] == 1
+    assert report.violations_after_repair["education_matches_education_num"] == 0
+    assert report.violations_after_repair["never_worked_has_no_occupation"] == 0
+    assert report.is_valid
 
 
 def test_constraint_repairs_do_not_overwrite_condition_columns(
@@ -64,3 +75,121 @@ def test_constraint_repairs_respect_per_cell_imputation_context(
 
     assert repaired.loc[0, "education-num"] == 1
     assert repaired.loc[1, "education-num"] == 13
+
+
+def test_hard_constraint_validation_fails_closed_when_context_cannot_be_changed(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    invalid = adult_frame.iloc[[0]].copy()
+    invalid.loc[:, "education-num"] = 1
+
+    with pytest.raises(ConstraintViolationError) as captured:
+        ConstraintEngine(adult_metadata.schema).validate_and_repair(
+            invalid,
+            immutable_columns={"education", "education-num"},
+            reject_unresolved=True,
+        )
+
+    assert captured.value.report.unresolved_hard_violations == {
+        "education_matches_education_num": 1
+    }
+
+
+def test_adult_observed_context_is_converted_to_decoder_support_restrictions(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    engine = ConstraintEngine(adult_metadata.schema)
+    # Build per-cell context directly because a null in a condition dataframe is an
+    # explicit natural-missing condition, not an unspecified cell.
+    full = pd.DataFrame(
+        {name: pd.Series([pd.NA] * 3) for name in adult_metadata.schema.column_names}
+    )
+    context_mask = np.zeros((3, len(adult_metadata.schema.features)), dtype=np.bool_)
+    observed = (
+        ("workclass", "Never-worked"),
+        ("occupation", "Adm-clerical"),
+        ("education", "Bachelors"),
+    )
+    for row, (name, value) in enumerate(observed):
+        full.loc[row, name] = value
+        context_mask[row, adult_metadata.schema.column_names.index(name)] = True
+    encoded = preprocessor.transform(full)
+    encoded.values[~context_mask] = 0.0
+    encoded.states[~context_mask] = int(ValueState.ARTIFICIAL_MASK)
+
+    support = engine.encoded_support(encoded, context_mask, preprocessor)
+    occupation = adult_metadata.schema.column_names.index("occupation")
+    workclass = adult_metadata.schema.column_names.index("workclass")
+    never_worked_id = (
+        preprocessor.categories("workclass").index("Never-worked")
+        + preprocessor.CATEGORY_OFFSET
+    )
+
+    assert support.mask[0, occupation]
+    assert support.states[0, occupation] == int(ValueState.NATURAL_MISSING)
+    assert not support.categorical_allowed[workclass][1, never_worked_id]
+    supported = preprocessor.inverse_transform(
+        EncodedTable(support.values, support.states, encoded.columns)
+    )
+    assert supported.loc[2, "education-num"] == 13
+
+
+def test_constraint_support_is_schema_driven_for_a_non_adult_dataset() -> None:
+    schema = DatasetSchema(
+        name="generic-support",
+        features=(
+            FeatureSpec(
+                "status", FeatureKind.CATEGORICAL, categories=("active", "inactive")
+            ),
+            FeatureSpec("detail", FeatureKind.CATEGORICAL, nullable=True),
+            FeatureSpec(
+                "tier", FeatureKind.ORDINAL, categories=("bronze", "gold")
+            ),
+            FeatureSpec("tier_code", FeatureKind.COUNT, lower=1, upper=2),
+        ),
+        constraints=(
+            ConstraintSpec(
+                "inactive_has_no_detail",
+                "conditional_missing",
+                {"if": {"column": "status", "equals": "inactive"}, "target": "detail"},
+            ),
+            ConstraintSpec(
+                "tier_matches_code",
+                "derived_mapping",
+                {"source": "tier", "target": "tier_code", "mapping": {"bronze": 1, "gold": 2}},
+            ),
+        ),
+    )
+    training = pd.DataFrame(
+        {
+            "status": ["active", "inactive"],
+            "detail": ["present", pd.NA],
+            "tier": ["bronze", "gold"],
+            "tier_code": [1, 2],
+        }
+    )
+    preprocessor = TabularPreprocessor(schema).fit(training)
+    partial = pd.DataFrame(
+        {
+            "status": ["inactive", pd.NA],
+            "detail": [pd.NA, pd.NA],
+            "tier": [pd.NA, "gold"],
+            "tier_code": [pd.NA, pd.NA],
+        }
+    )
+    context_mask = partial.notna().to_numpy(dtype=np.bool_)
+    encoded = preprocessor.transform(partial)
+    encoded.values[~context_mask] = 0.0
+    encoded.states[~context_mask] = int(ValueState.ARTIFICIAL_MASK)
+
+    support = ConstraintEngine(schema).encoded_support(
+        encoded, context_mask, preprocessor
+    )
+    completed_support = preprocessor.inverse_transform(
+        EncodedTable(support.values, support.states, encoded.columns)
+    )
+
+    assert pd.isna(completed_support.loc[0, "detail"])
+    assert support.mask[0, schema.column_names.index("detail")]
+    assert completed_support.loc[1, "tier_code"] == 2

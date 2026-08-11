@@ -25,6 +25,7 @@ def main() -> None:
     parser.add_argument("--device", default="auto", choices=("auto", "cuda", "mps", "cpu"))
     parser.add_argument("--flow-steps", type=int)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--max-rejection-attempts", type=int, default=10)
     condition_group = parser.add_mutually_exclusive_group()
     condition_group.add_argument(
         "--conditions",
@@ -37,6 +38,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.rows is not None and args.rows <= 0:
         raise ValueError("--rows must be positive")
+    if args.max_rejection_attempts < 0:
+        raise ValueError("--max-rejection-attempts must be nonnegative")
     seed_everything(args.seed)
     device = resolve_device(args.device)
     model, preprocessor, config = load_checkpoint(args.checkpoint, device)
@@ -55,6 +58,7 @@ def main() -> None:
         conditions=conditions,
         rows=args.rows,
         device=device,
+        max_rejection_attempts=args.max_rejection_attempts,
     )
     output_path = Path(args.output).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -65,10 +69,12 @@ def main() -> None:
         conditioned_columns = list(conditions.columns)
     else:
         conditioned_columns = []
+    repairs = {name: count for name, count in report.repairs.items() if count}
     print(
         f"generated={len(frame):,} conditioned_columns={conditioned_columns} "
         f"device={device} flow_steps={steps} output={output_path} "
-        f"constraint_repairs={report.violations_before_repair}"
+        f"constraint_repairs={repairs} "
+        f"rejection_attempts={report.rejection_attempts}"
     )
 
 

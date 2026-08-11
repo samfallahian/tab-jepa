@@ -44,6 +44,7 @@ training:
   lambda_jepa: 1.0
   lambda_decode: 1.0
   lambda_missing: 0.5
+  lambda_constraint: 0.0
   lambda_flow: 1.0
 
 sampling:

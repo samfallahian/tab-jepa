@@ -47,6 +47,9 @@ def test_model_losses_backward_and_sample(
     mask = MaskSampler(schema, MaskingConfig()).sample(values)
 
     representation = model.representation_losses(values, states, mask)
+    assert set(representation) == {"jepa", "decode", "missing", "constraint"}
+    assert torch.isfinite(representation["constraint"])
+    assert representation["constraint"] >= 0
     representation_total = sum(representation.values())
     assert torch.isfinite(representation_total)
     representation_total.backward()
@@ -86,6 +89,38 @@ def test_adult_partial_column_conditional_synthesis_preserves_conditions(
     assert frame["sex"].tolist() == ["Female"] * 4
     assert frame["age"].tolist() == [39] * 4
     assert list(frame.columns) == schema.column_names
+
+
+def test_adult_hard_context_rules_restrict_generation_before_repair(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    relationships = torch.eye(len(schema.features))
+    model = TabJEPAFlowModel(schema, preprocessor, relationships, _model_config()).eval()
+
+    structurally_missing, report = synthesize(
+        model,
+        preprocessor,
+        flow_steps=2,
+        conditions={"workclass": "Never-worked", "education": "Bachelors"},
+        rows=4,
+        device=torch.device("cpu"),
+    )
+    reverse_restricted, _ = synthesize(
+        model,
+        preprocessor,
+        flow_steps=2,
+        conditions={"occupation": "Adm-clerical"},
+        rows=16,
+        device=torch.device("cpu"),
+    )
+
+    assert structurally_missing["occupation"].isna().all()
+    assert structurally_missing["education-num"].tolist() == [13] * 4
+    assert report.violations_before_repair["never_worked_has_no_occupation"] == 0
+    assert report.violations_before_repair["education_matches_education_num"] == 0
+    assert not reverse_restricted["workclass"].eq("Never-worked").any()
 
 
 def test_adult_row_specific_conditions_are_encoded_as_immutable_context(

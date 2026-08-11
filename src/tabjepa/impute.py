@@ -20,6 +20,7 @@ def main() -> None:
     parser.add_argument("--device", default="auto", choices=("auto", "cuda", "mps", "cpu"))
     parser.add_argument("--flow-steps", type=int)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument("--max-rejection-attempts", type=int, default=10)
     parser.add_argument(
         "--na-value",
         action="append",
@@ -39,6 +40,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.completions_per_row <= 0:
         raise ValueError("--completions-per-row must be positive")
+    if args.max_rejection_attempts < 0:
+        raise ValueError("--max-rejection-attempts must be nonnegative")
     seed_everything(args.seed)
     device = resolve_device(args.device)
     model, preprocessor, config = load_checkpoint(args.checkpoint, device)
@@ -56,6 +59,7 @@ def main() -> None:
             incomplete,
             flow_steps=steps,
             device=device,
+            max_rejection_attempts=args.max_rejection_attempts,
         )
         uncertainty = None
     else:
@@ -66,6 +70,7 @@ def main() -> None:
             flow_steps=steps,
             completions_per_row=args.completions_per_row,
             device=device,
+            max_rejection_attempts=args.max_rejection_attempts,
         )
         frame, report = result.samples, result.report
         uncertainty = result.uncertainty
@@ -79,13 +84,15 @@ def main() -> None:
         assert uncertainty is not None
         uncertainty.to_csv(uncertainty_path, index=False)
     remaining_missing = int(frame.isna().sum().sum())
+    repairs = {name: count for name, count in report.repairs.items() if count}
     print(
         f"input_rows={len(incomplete):,} output_rows={len(frame):,} "
         f"completions_per_row={args.completions_per_row} "
         f"requested_imputations={missing_cells:,} "
         f"remaining_missing={remaining_missing:,} device={device} flow_steps={steps} "
         f"output={output_path} uncertainty_output={uncertainty_path} "
-        f"constraint_repairs={report.violations_before_repair}"
+        f"constraint_repairs={repairs} "
+        f"rejection_attempts={report.rejection_attempts}"
     )
 
 

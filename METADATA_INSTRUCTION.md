@@ -460,16 +460,26 @@ Records the primary source of a derived field. To enforce the relationship, also
 
 ## 6. Constraints
 
-Constraints operate after generated latent values are decoded and inverse-transformed. Numerical bounds are defined directly on columns; cross-column rules appear in the top-level `constraints` list.
+Constraints operate both before decoder sampling and after generated values are
+inverse-transformed. Observed context can imply a deterministic value, structural
+missingness, or a restricted categorical support; those restrictions are applied
+before sampling. Numerical bounds are defined directly on columns, while cross-column
+rules appear in the top-level `constraints` list.
 
 Every constraint has:
 
 - `name`: unique descriptive name;
 - `type`: supported constraint implementation;
 - `severity`: `hard` or `soft`;
-- `enforcement`: `repair` or `validate`.
+- `enforcement`: `repair` or `validate`;
+- `weight`: optional nonnegative multiplier for differentiable penalties; default `1.0`.
 
 `repair` reports the number of violations and modifies generated rows. `validate` reports violations without changing values.
+
+Every hard rule is validated again afterward. Unresolved hard violations trigger
+bounded rejection sampling in high-level synthesis and imputation; exhausting the
+attempt limit raises an error. Immutable user conditions and observed imputation
+cells are never repaired.
 
 ### `derived_mapping`
 
@@ -506,6 +516,16 @@ Requires a target column to be missing when another column equals a particular v
 ```
 
 Both referenced columns must be modeled, and the target should be nullable.
+
+Observed context also restricts decoder support for these rules:
+
+- `derived_mapping`: a known source forces its mapped target; a known target restricts
+  a discrete source to categories that map back to it;
+- `conditional_missing`: a matching known source forces target missingness; a known
+  observed target removes the trigger from a discrete source's support.
+
+Constraint reports include counts before and after repair, performed repairs,
+unresolved hard violations, rejection attempts, and an overall validity property.
 
 Unsupported constraint types are rejected rather than ignored. Additional algebraic, comparison, uniqueness, and relational constraints remain future extensions.
 

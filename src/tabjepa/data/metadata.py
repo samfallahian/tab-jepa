@@ -104,8 +104,8 @@ def load_metadata(path: str | Path) -> DatasetMetadata:
     constraint_names = [constraint.name for constraint in constraints]
     if len(set(constraint_names)) != len(constraint_names):
         raise MetadataError("Constraint names must be unique")
-    modeled_names = {feature.name for feature in modeled_features}
-    _validate_constraints(constraints, modeled_names)
+    modeled_by_name = {feature.name: feature for feature in modeled_features}
+    _validate_constraints(constraints, modeled_by_name)
     descriptive_metadata = {
         key: value for key, value in dataset_payload.items() if key not in {"name"}
     }
@@ -276,10 +276,16 @@ def _parse_constraint(payload: Any, index: int) -> ConstraintSpec:
         raise MetadataError(f"Constraint {name!r} severity must be hard or soft")
     if enforcement not in {"repair", "validate"}:
         raise MetadataError(f"Constraint {name!r} enforcement must be repair or validate")
+    weight = parameters.get("weight", 1.0)
+    if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight < 0:
+        raise MetadataError(f"Constraint {name!r} weight must be a nonnegative number")
     return ConstraintSpec(name, kind, parameters, severity, enforcement)
 
 
-def _validate_constraints(constraints: tuple[ConstraintSpec, ...], columns: set[str]) -> None:
+def _validate_constraints(
+    constraints: tuple[ConstraintSpec, ...], features: dict[str, FeatureSpec]
+) -> None:
+    columns = set(features)
     for constraint in constraints:
         parameters = constraint.parameters
         if constraint.kind == "derived_mapping":
@@ -300,6 +306,17 @@ def _validate_constraints(constraints: tuple[ConstraintSpec, ...], columns: set[
             if "equals" not in condition or target not in columns:
                 raise MetadataError(
                     f"Constraint {constraint.name!r} requires if.equals and a modeled target"
+                )
+            if not features[str(target)].nullable:
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} target {target!r} must be nullable"
+                )
+            source_feature = features[str(condition["column"])]
+            if source_feature.categories and str(condition["equals"]) not in set(
+                source_feature.categories
+            ):
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} if.equals is outside the source categories"
                 )
 
 

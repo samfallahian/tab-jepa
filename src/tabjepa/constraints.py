@@ -3,17 +3,45 @@
 from __future__ import annotations
 
 from collections.abc import Collection
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
+import numpy as np
 import pandas as pd
 
-from tabjepa.schema import DatasetSchema
+from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
+from tabjepa.schema import DatasetSchema, ValueState
 
 
 @dataclass(frozen=True)
 class ConstraintReport:
     rows: int
     violations_before_repair: dict[str, int]
+    violations_after_repair: dict[str, int] = field(default_factory=dict)
+    repairs: dict[str, int] = field(default_factory=dict)
+    unresolved_hard_violations: dict[str, int] = field(default_factory=dict)
+    rejection_attempts: int = 0
+
+    @property
+    def is_valid(self) -> bool:
+        return not any(self.unresolved_hard_violations.values())
+
+
+@dataclass(frozen=True)
+class EncodedConstraintSupport:
+    """Hard restrictions inferred from observed context before decoder sampling."""
+
+    values: np.ndarray
+    states: np.ndarray
+    mask: np.ndarray
+    categorical_allowed: dict[int, np.ndarray]
+
+
+class ConstraintViolationError(ValueError):
+    def __init__(self, report: ConstraintReport):
+        self.report = report
+        super().__init__(
+            f"Unresolved hard constraint violations: {report.unresolved_hard_violations}"
+        )
 
 
 class ConstraintEngine:
@@ -27,6 +55,7 @@ class ConstraintEngine:
         frame: pd.DataFrame,
         immutable_columns: Collection[str] = (),
         immutable_cells: pd.DataFrame | None = None,
+        reject_unresolved: bool = False,
     ) -> tuple[pd.DataFrame, ConstraintReport]:
         """Repair violations without changing immutable condition columns or cells."""
 
@@ -49,27 +78,24 @@ class ConstraintEngine:
             supplied_mask = immutable_cells.reset_index(drop=True).astype(bool)
             supplied_mask.index = repaired.index
             cell_mask |= supplied_mask
-        violations: dict[str, int] = {}
+        before_masks = self.violation_masks(repaired)
+        violations = {name: int(mask.sum()) for name, mask in before_masks.items()}
         for feature in self.schema.features:
             if not feature.is_numeric:
                 continue
             values = pd.to_numeric(repaired[feature.name], errors="coerce")
-            violation = pd.Series(False, index=repaired.index)
             decimal_places = feature.effective_decimal_places
             if decimal_places is not None:
                 values = values.round(decimal_places)
             if feature.lower is not None:
-                violation |= values < feature.lower
                 values = values.clip(lower=feature.lower)
             if feature.upper is not None:
-                violation |= values > feature.upper
                 values = values.clip(upper=feature.upper)
             if decimal_places == 0:
                 values = values.astype("Int64")
             repaired[feature.name] = repaired[feature.name].where(
                 cell_mask[feature.name], values
             )
-            violations[f"{feature.name}_bounds"] = int(violation.sum())
 
         for constraint in self.schema.constraints:
             if constraint.kind == "derived_mapping":
@@ -83,6 +109,14 @@ class ConstraintEngine:
                 if constraint.enforcement == "repair":
                     repairable = expected.notna() & ~cell_mask[target]
                     repaired.loc[repairable, target] = expected[repairable]
+                    still_mismatched = mismatch & cell_mask[target] & ~cell_mask[source]
+                    inverse: dict[str, list[object]] = {}
+                    for source_value, target_value in mapping.items():
+                        inverse.setdefault(str(target_value), []).append(source_value)
+                    for row in repaired.index[still_mismatched]:
+                        candidates = inverse.get(str(repaired.at[row, target]), [])
+                        if len(candidates) == 1:
+                            repaired.at[row, source] = candidates[0]
             elif constraint.kind == "conditional_missing":
                 condition = constraint.parameters["if"]
                 source = str(condition["column"])
@@ -93,4 +127,196 @@ class ConstraintEngine:
                 if constraint.enforcement == "repair":
                     repaired.loc[applies & ~cell_mask[target], target] = pd.NA
 
-        return repaired, ConstraintReport(len(repaired), violations)
+        after_masks = self.violation_masks(repaired)
+        after = {name: int(mask.sum()) for name, mask in after_masks.items()}
+        hard_names = self._hard_constraint_names()
+        unresolved = {name: count for name, count in after.items() if name in hard_names and count}
+        report = ConstraintReport(
+            rows=len(repaired),
+            violations_before_repair=violations,
+            violations_after_repair=after,
+            repairs={
+                name: max(0, violations.get(name, 0) - after.get(name, 0))
+                for name in violations
+            },
+            unresolved_hard_violations=unresolved,
+        )
+        if reject_unresolved and not report.is_valid:
+            raise ConstraintViolationError(report)
+        return repaired, report
+
+    def violation_masks(self, frame: pd.DataFrame) -> dict[str, pd.Series]:
+        """Return a row mask for every declared domain or logical constraint."""
+
+        masks: dict[str, pd.Series] = {}
+        for feature in self.schema.features:
+            values = frame[feature.name]
+            if not feature.nullable:
+                masks[f"{feature.name}_nonnullable"] = values.isna()
+            if feature.is_numeric:
+                numeric = pd.to_numeric(values, errors="coerce")
+                violation = values.notna() & numeric.isna()
+                decimal_places = feature.effective_decimal_places
+                if decimal_places is not None:
+                    violation |= numeric.notna() & ~np.isclose(
+                        numeric.astype(float),
+                        numeric.astype(float).round(decimal_places),
+                        rtol=0.0,
+                        atol=1e-9,
+                    )
+                if feature.lower is not None:
+                    violation |= numeric < feature.lower
+                if feature.upper is not None:
+                    violation |= numeric > feature.upper
+                masks[f"{feature.name}_bounds"] = violation.fillna(False)
+            elif feature.categories:
+                masks[f"{feature.name}_support"] = (
+                    values.notna() & ~values.astype(str).isin(feature.categories)
+                )
+
+        for constraint in self.schema.constraints:
+            if constraint.kind == "derived_mapping":
+                source = str(constraint.parameters["source"])
+                target = str(constraint.parameters["target"])
+                expected = frame[source].map(constraint.parameters["mapping"])
+                masks[constraint.name] = expected.notna() & (
+                    frame[target].isna() | (expected.astype(str) != frame[target].astype(str))
+                )
+            elif constraint.kind == "conditional_missing":
+                condition = constraint.parameters["if"]
+                target = str(constraint.parameters["target"])
+                masks[constraint.name] = frame[str(condition["column"])].eq(
+                    condition["equals"]
+                ) & frame[target].notna()
+        return masks
+
+    def encoded_support(
+        self,
+        encoded: EncodedTable,
+        context_mask: np.ndarray,
+        preprocessor: TabularPreprocessor,
+    ) -> EncodedConstraintSupport:
+        """Infer deterministic values and categorical supports from observed cells."""
+
+        if context_mask.shape != encoded.values.shape:
+            raise ValueError("context_mask must match encoded table shape")
+        row_count = encoded.values.shape[0]
+        domain = preprocessor.inverse_transform(encoded)
+        known = context_mask.copy()
+        forced_mask = np.zeros_like(context_mask, dtype=np.bool_)
+        forced_domain = pd.DataFrame(
+            {name: pd.Series([pd.NA] * row_count) for name in self.schema.column_names}
+        )
+        categorical_allowed: dict[int, np.ndarray] = {}
+
+        def force(row: int, column: str, value: object) -> bool:
+            index = self.schema.column_names.index(column)
+            if known[row, index]:
+                current = domain.iat[row, index]
+                equal = (pd.isna(current) and pd.isna(value)) or str(current) == str(value)
+                if not equal:
+                    raise ValueError(
+                        f"Observed value for {column!r} conflicts with a hard constraint at row {row}"
+                    )
+                return False
+            domain.iat[row, index] = value
+            forced_domain.iat[row, index] = value
+            known[row, index] = True
+            forced_mask[row, index] = True
+            return True
+
+        def restrict_discrete(row: int, column: str, allowed_values: Collection[object]) -> None:
+            index = self.schema.column_names.index(column)
+            feature = self.schema.features[index]
+            if known[row, index] or not feature.is_discrete:
+                return
+            cardinality = preprocessor.cardinality(column)
+            allowed = categorical_allowed.setdefault(
+                index, np.ones((row_count, cardinality), dtype=np.bool_)
+            )
+            row_allowed = np.zeros(cardinality, dtype=np.bool_)
+            categories = preprocessor.categories(column)
+            allowed_text = {str(value) for value in allowed_values}
+            for category_index, category in enumerate(categories):
+                if category in allowed_text:
+                    row_allowed[category_index + preprocessor.CATEGORY_OFFSET] = True
+            allowed[row] &= row_allowed
+            if not allowed[row].any():
+                raise ValueError(
+                    f"Hard constraints leave no valid support for {column!r} at row {row}"
+                )
+
+        for _ in range(max(1, len(self.schema.constraints) + 1)):
+            changed = False
+            for constraint in self.schema.constraints:
+                if constraint.severity != "hard":
+                    continue
+                if constraint.kind == "derived_mapping":
+                    source = str(constraint.parameters["source"])
+                    target = str(constraint.parameters["target"])
+                    mapping = constraint.parameters["mapping"]
+                    source_index = self.schema.column_names.index(source)
+                    target_index = self.schema.column_names.index(target)
+                    for row in range(row_count):
+                        if known[row, source_index] and pd.notna(domain.iat[row, source_index]):
+                            source_value = domain.iat[row, source_index]
+                            expected = mapping.get(source_value, mapping.get(str(source_value)))
+                            if expected is not None:
+                                changed |= force(row, target, expected)
+                        if known[row, target_index] and pd.notna(domain.iat[row, target_index]):
+                            target_value = domain.iat[row, target_index]
+                            inverse = [
+                                key for key, value in mapping.items() if str(value) == str(target_value)
+                            ]
+                            if inverse:
+                                restrict_discrete(row, source, inverse)
+                elif constraint.kind == "conditional_missing":
+                    condition = constraint.parameters["if"]
+                    source = str(condition["column"])
+                    target = str(constraint.parameters["target"])
+                    source_index = self.schema.column_names.index(source)
+                    target_index = self.schema.column_names.index(target)
+                    for row in range(row_count):
+                        if known[row, source_index] and str(domain.iat[row, source_index]) == str(
+                            condition["equals"]
+                        ):
+                            changed |= force(row, target, pd.NA)
+                        if (
+                            known[row, target_index]
+                            and pd.notna(domain.iat[row, target_index])
+                            and self.schema.features[source_index].is_discrete
+                        ):
+                            allowed_values = [
+                                value
+                                for value in preprocessor.categories(source)
+                                if str(value) != str(condition["equals"])
+                            ]
+                            restrict_discrete(row, source, allowed_values)
+            if not changed:
+                break
+
+        forced_encoded = preprocessor.transform(forced_domain)
+        forced_encoded.values[~forced_mask] = 0.0
+        forced_encoded.states[~forced_mask] = int(ValueState.ARTIFICIAL_MASK)
+        return EncodedConstraintSupport(
+            values=forced_encoded.values,
+            states=forced_encoded.states,
+            mask=forced_mask,
+            categorical_allowed=categorical_allowed,
+        )
+
+    def _hard_constraint_names(self) -> set[str]:
+        names: set[str] = set()
+        for feature in self.schema.features:
+            if not feature.nullable:
+                names.add(f"{feature.name}_nonnullable")
+            if feature.is_numeric:
+                names.add(f"{feature.name}_bounds")
+            elif feature.categories:
+                names.add(f"{feature.name}_support")
+        names.update(
+            constraint.name
+            for constraint in self.schema.constraints
+            if constraint.severity == "hard"
+        )
+        return names

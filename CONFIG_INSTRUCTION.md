@@ -138,6 +138,8 @@ training:
   lambda_jepa: 1.0
   lambda_decode: 1.0
   lambda_missing: 0.5
+  # Kept off by default for objective compatibility; enable only after baselining.
+  lambda_constraint: 0.0
 
   # Flow loss weight during joint fine-tuning. The flow-only stage is unscaled.
   lambda_flow: 1.0
@@ -578,6 +580,19 @@ Weight of the average heterogeneous observed-value negative log-likelihood. Nume
 
 Weight of missing-state binary cross-entropy. Increase it when generated conditional missingness is poor; decrease it if missingness overwhelms value reconstruction.
 
+### `training.lambda_constraint`
+
+- Type: nonnegative floating point
+- Required: no; defaults to `0.0`
+- Compatibility reference: `0.0`
+- Suggested experimental range: `0.01`–`0.1`
+
+Weight of differentiable invalid-probability penalties for supported logical rules.
+`conditional_missing` penalizes mass assigned jointly to its trigger category and a
+non-missing target. A `derived_mapping` penalty is also available when both columns
+are discrete. The default is zero so constrained inference does not silently change
+an existing training objective. Compare fidelity as well as violations when tuning it.
+
 ### `training.lambda_flow`
 
 - Type: nonnegative floating point
@@ -672,6 +687,7 @@ omitted from the CSV is synthesized.
 | `--device` | `auto`, `cuda`, `mps`, or `cpu`; default `auto` |
 | `--flow-steps` | Optional override of `sampling.flow_steps` |
 | `--seed` | Sampling seed; default `17` |
+| `--max-rejection-attempts` | Resampling attempts after an unresolved hard violation; default `10` |
 | `--conditions` | JSON object of column/value conditions, broadcast to all requested rows |
 | `--conditions-csv` | Partial condition CSV with one row per generated row; mutually exclusive with `--conditions` |
 
@@ -680,6 +696,12 @@ Condition columns and values are checked against that embedded schema. Unknown
 columns, unseen categories, invalid numeric values, non-nullable missing values, and
 out-of-domain or mutually inconsistent conditions fail before sampling. Supplied
 conditions are immutable during decoding and constraint repair.
+
+Hard rules implied by supplied context are applied before decoder sampling when
+possible: deterministic values and structural missingness are forced, while invalid
+categorical choices are masked. Residual violations are explicitly repaired where
+allowed, validated again, and then handled by bounded rejection sampling. Exhausting
+the attempt limit raises an error instead of returning unresolved hard violations.
 
 ### Arbitrary-column imputation
 
@@ -703,6 +725,7 @@ tabjepa-impute \
 | `--device` | `auto`, `cuda`, `mps`, or `cpu`; default `auto` |
 | `--flow-steps` | Optional override of `sampling.flow_steps` |
 | `--seed` | Imputation seed; default `17` |
+| `--max-rejection-attempts` | Resampling attempts after an unresolved hard violation; default `10` |
 | `--na-value` | Additional token interpreted as null; repeat for multiple tokens |
 | `--completions-per-row` | Number of independent joint completions per input row; default `1` |
 | `--uncertainty-output` | Optional CSV path for per-unobserved-cell uncertainty statistics |
