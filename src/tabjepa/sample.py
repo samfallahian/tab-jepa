@@ -1,46 +1,73 @@
-"""Generate unconditional synthetic rows from a TabJEPA-Flow checkpoint."""
+"""Generate unconditional or partial-column conditional synthetic rows."""
 
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
-import numpy as np
+import pandas as pd
 
 from tabjepa.checkpoint import load_checkpoint
-from tabjepa.constraints import ConstraintEngine
-from tabjepa.data.preprocessing import EncodedTable
 from tabjepa.device import resolve_device, seed_everything
+from tabjepa.synthesis import synthesize
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--checkpoint", required=True)
-    parser.add_argument("--rows", type=int, default=100)
+    parser.add_argument(
+        "--rows",
+        type=int,
+        help="Rows to generate (default: 100; inferred from --conditions-csv)",
+    )
     parser.add_argument("--output", default="outputs/synthetic.csv")
     parser.add_argument("--device", default="auto", choices=("auto", "cuda", "mps", "cpu"))
     parser.add_argument("--flow-steps", type=int)
     parser.add_argument("--seed", type=int, default=17)
+    condition_group = parser.add_mutually_exclusive_group()
+    condition_group.add_argument(
+        "--conditions",
+        help='JSON object broadcast to every row, e.g. \'{"income": ">50K"}\'',
+    )
+    condition_group.add_argument(
+        "--conditions-csv",
+        help="Partial CSV with one condition row per output row",
+    )
     args = parser.parse_args()
-    if args.rows <= 0:
+    if args.rows is not None and args.rows <= 0:
         raise ValueError("--rows must be positive")
     seed_everything(args.seed)
     device = resolve_device(args.device)
     model, preprocessor, config = load_checkpoint(args.checkpoint, device)
     steps = args.flow_steps or int(config["sampling"]["flow_steps"])
-    values, states = model.sample_unconditional(args.rows, device, steps)
-    encoded = EncodedTable(
-        values.cpu().numpy().astype(np.float32),
-        states.cpu().numpy().astype(np.int64),
-        tuple(preprocessor.schema.column_names),
+    conditions = None
+    if args.conditions is not None:
+        conditions = json.loads(args.conditions)
+        if not isinstance(conditions, dict):
+            raise ValueError("--conditions must decode to a JSON object")
+    elif args.conditions_csv is not None:
+        conditions = pd.read_csv(Path(args.conditions_csv).expanduser().resolve())
+    frame, report = synthesize(
+        model,
+        preprocessor,
+        flow_steps=steps,
+        conditions=conditions,
+        rows=args.rows,
+        device=device,
     )
-    frame = preprocessor.inverse_transform(encoded)
-    frame, report = ConstraintEngine(preprocessor.schema).validate_and_repair(frame)
     output_path = Path(args.output).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     frame.to_csv(output_path, index=False)
+    if isinstance(conditions, dict):
+        conditioned_columns = list(conditions)
+    elif conditions is not None:
+        conditioned_columns = list(conditions.columns)
+    else:
+        conditioned_columns = []
     print(
-        f"generated={len(frame):,} device={device} flow_steps={steps} output={output_path} "
+        f"generated={len(frame):,} conditioned_columns={conditioned_columns} "
+        f"device={device} flow_steps={steps} output={output_path} "
         f"constraint_repairs={report.violations_before_repair}"
     )
 

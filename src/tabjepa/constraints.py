@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from dataclasses import dataclass
 
 import pandas as pd
@@ -21,8 +22,33 @@ class ConstraintEngine:
     def __init__(self, schema: DatasetSchema):
         self.schema = schema
 
-    def validate_and_repair(self, frame: pd.DataFrame) -> tuple[pd.DataFrame, ConstraintReport]:
+    def validate_and_repair(
+        self,
+        frame: pd.DataFrame,
+        immutable_columns: Collection[str] = (),
+        immutable_cells: pd.DataFrame | None = None,
+    ) -> tuple[pd.DataFrame, ConstraintReport]:
+        """Repair violations without changing immutable condition columns or cells."""
+
         repaired = frame.copy()
+        immutable = set(immutable_columns)
+        unknown = immutable - set(self.schema.column_names)
+        if unknown:
+            raise ValueError(f"Unknown immutable columns: {sorted(unknown)}")
+        cell_mask = pd.DataFrame(
+            False, index=repaired.index, columns=self.schema.column_names, dtype=bool
+        )
+        for name in immutable:
+            cell_mask[name] = True
+        if immutable_cells is not None:
+            if (
+                list(immutable_cells.columns) != self.schema.column_names
+                or len(immutable_cells) != len(repaired)
+            ):
+                raise ValueError("immutable_cells must match the frame rows and schema columns")
+            supplied_mask = immutable_cells.reset_index(drop=True).astype(bool)
+            supplied_mask.index = repaired.index
+            cell_mask |= supplied_mask
         violations: dict[str, int] = {}
         for feature in self.schema.features:
             if not feature.is_numeric:
@@ -40,7 +66,9 @@ class ConstraintEngine:
                 values = values.clip(upper=feature.upper)
             if decimal_places == 0:
                 values = values.astype("Int64")
-            repaired[feature.name] = values
+            repaired[feature.name] = repaired[feature.name].where(
+                cell_mask[feature.name], values
+            )
             violations[f"{feature.name}_bounds"] = int(violation.sum())
 
         for constraint in self.schema.constraints:
@@ -53,7 +81,8 @@ class ConstraintEngine:
                 mismatch = expected.notna() & (expected.astype(str) != current.astype(str))
                 violations[constraint.name] = int(mismatch.sum())
                 if constraint.enforcement == "repair":
-                    repaired.loc[expected.notna(), target] = expected[expected.notna()]
+                    repairable = expected.notna() & ~cell_mask[target]
+                    repaired.loc[repairable, target] = expected[repairable]
             elif constraint.kind == "conditional_missing":
                 condition = constraint.parameters["if"]
                 source = str(condition["column"])
@@ -62,6 +91,6 @@ class ConstraintEngine:
                 violation = applies & repaired[target].notna()
                 violations[constraint.name] = int(violation.sum())
                 if constraint.enforcement == "repair":
-                    repaired.loc[applies, target] = pd.NA
+                    repaired.loc[applies & ~cell_mask[target], target] = pd.NA
 
         return repaired, ConstraintReport(len(repaired), violations)

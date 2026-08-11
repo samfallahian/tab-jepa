@@ -220,7 +220,11 @@ class TabularPreprocessor:
         )
 
     def _transform_numeric(self, series: pd.Series, state: _NumericState) -> np.ndarray:
-        raw = pd.to_numeric(series, errors="coerce").to_numpy(dtype=np.float64)
+        # ``to_numpy`` may expose the dataframe column's backing memory. The
+        # missing-value placeholder below must never mutate the caller's frame.
+        raw = pd.to_numeric(series, errors="coerce").to_numpy(
+            dtype=np.float64, copy=True
+        )
         missing = np.isnan(raw)
         raw[missing] = 0.0
         base = self._base_forward(raw, state.transform)

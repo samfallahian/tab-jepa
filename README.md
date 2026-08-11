@@ -13,7 +13,8 @@ The current vertical slice accepts a user-provided CSV plus a dataset metadata Y
 - learned column-relationship attention bias;
 - deterministic column repair and domain constraints;
 - automatic device selection in this order: CUDA, Apple MPS, CPU;
-- representation training, residual-flow training, unconditional sampling, and checkpoints.
+- representation training, residual-flow training, unconditional and partial-column
+  conditional sampling, and checkpoints.
 
 The complete design is documented in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 Every supported YAML setting is documented in
@@ -40,6 +41,101 @@ tabjepa-sample \
   --rows 100 \
   --output outputs/adult-synthetic.csv
 ```
+
+Class conditioning and arbitrary feature conditioning use the same generalized
+interface. Supply any modeled columns as a JSON object; they are validated against
+the checkpoint schema, broadcast to every requested row, and never overwritten:
+
+```bash
+tabjepa-sample \
+  --checkpoint artifacts/adult/checkpoint.pt \
+  --rows 100 \
+  --conditions '{"income": ">50K", "sex": "Female", "age": 39}' \
+  --output outputs/adult-conditional.csv
+```
+
+For different conditions per output row, provide a partial CSV. Every column present
+in this file is treated as conditioned, including blank cells (explicit natural
+missingness); omitted schema columns are generated. The output row count is inferred
+from the CSV, so do not pass `--rows`.
+
+```csv
+income,sex,age
+>50K,Female,39
+<=50K,Male,52
+```
+
+```bash
+tabjepa-sample \
+  --checkpoint artifacts/adult/checkpoint.pt \
+  --conditions-csv inputs/conditions.csv \
+  --output outputs/adult-row-conditional.csv
+```
+
+The Python API accepts either a mapping or a partial `pandas.DataFrame`:
+
+```python
+from tabjepa import synthesize
+
+synthetic, constraint_report = synthesize(
+    model,
+    preprocessor,
+    flow_steps=32,
+    conditions={"income": ">50K"},
+    rows=100,
+)
+```
+
+Condition names and values come entirely from the checkpoint schema; the synthesis
+implementation contains no Adult-specific columns, categories, or rules. Mutually
+inconsistent supplied conditions are rejected when the schema declares the relevant
+relationship.
+
+## Arbitrary-column imputation
+
+Imputation uses the same learned arbitrary-mask distributions but interprets state
+differently from conditional synthesis: every non-null cell is immutable context,
+and every null cell is a target to fill. Missing cells may occur in any combination
+of rows and modeled columns.
+
+```bash
+tabjepa-impute \
+  --checkpoint artifacts/adult/checkpoint.pt \
+  --input inputs/adult-with-null-cells.csv \
+  --output outputs/adult-imputed.csv \
+  --flow-steps 32 \
+  --seed 17
+```
+
+The input CSV may contain all modeled columns or a subset. An omitted modeled column
+is treated as null for every row and is imputed. The command rejects unknown columns,
+unseen observed categories, invalid observed numerics, and contradictory observed
+values. Add dataset-specific null tokens with repeatable `--na-value` arguments:
+
+```bash
+tabjepa-impute \
+  --checkpoint artifacts/adult/checkpoint.pt \
+  --input inputs/adult.csv \
+  --na-value '?' \
+  --output outputs/adult-imputed.csv
+```
+
+From Python:
+
+```python
+from tabjepa import impute
+
+imputed, constraint_report = impute(
+    model,
+    preprocessor,
+    incomplete_frame,
+    flow_steps=32,
+)
+```
+
+Observed values and the input index are preserved exactly after schema normalization.
+Imputed cells are forced to observed values before inverse transformation. A cell may
+remain null only when a declared hard constraint requires structural missingness.
 
 For a quick integration check:
 

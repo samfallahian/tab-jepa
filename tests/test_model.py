@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 
 from tabjepa.data.metadata import DatasetMetadata
 from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.model import TabJEPAFlowModel
+from tabjepa.schema import ValueState
+from tabjepa.synthesis import encode_conditions, encode_imputation, impute, synthesize
 
 
 def _model_config() -> dict:
@@ -52,3 +55,132 @@ def test_model_losses_backward_and_sample(
     assert sampled_values.shape == (3, len(schema.features))
     assert sampled_states.shape == sampled_values.shape
     assert np.isfinite(sampled_values.numpy()).all()
+
+
+def test_adult_partial_column_conditional_synthesis_preserves_conditions(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    relationships = torch.eye(len(schema.features))
+    model = TabJEPAFlowModel(schema, preprocessor, relationships, _model_config()).eval()
+    conditions = {"income": ">50K", "sex": "Female", "age": 39}
+
+    frame, _ = synthesize(
+        model,
+        preprocessor,
+        flow_steps=2,
+        conditions=conditions,
+        rows=4,
+        device=torch.device("cpu"),
+    )
+
+    assert len(frame) == 4
+    assert frame["income"].tolist() == [">50K"] * 4
+    assert frame["sex"].tolist() == ["Female"] * 4
+    assert frame["age"].tolist() == [39] * 4
+    assert list(frame.columns) == schema.column_names
+
+
+def test_adult_row_specific_conditions_are_encoded_as_immutable_context(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    conditions = pd.DataFrame(
+        {
+            "income": ["<=50K", ">50K"],
+            "occupation": [pd.NA, "Exec-managerial"],
+        }
+    )
+
+    batch = encode_conditions(preprocessor, conditions)
+    income_index = adult_metadata.schema.column_names.index("income")
+    occupation_index = adult_metadata.schema.column_names.index("occupation")
+    age_index = adult_metadata.schema.column_names.index("age")
+
+    assert batch.mask[:, income_index].all()
+    assert batch.mask[:, occupation_index].all()
+    assert not batch.mask[:, age_index].any()
+    assert batch.encoded.states[0, occupation_index] == int(ValueState.NATURAL_MISSING)
+    assert batch.encoded.states[0, age_index] == int(ValueState.ARTIFICIAL_MASK)
+
+
+def test_conditions_reject_unknown_categories_and_invalid_numeric_values(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+
+    with pytest.raises(ValueError, match="Unknown values.*income"):
+        encode_conditions(preprocessor, {"income": "maybe"}, rows=1)
+    with pytest.raises(ValueError, match="above 100"):
+        encode_conditions(preprocessor, {"age": 101}, rows=1)
+    with pytest.raises(ValueError, match="education_matches_education_num"):
+        encode_conditions(
+            preprocessor,
+            {"education": "Bachelors", "education-num": 1},
+            rows=1,
+        )
+
+
+def test_adult_arbitrary_cell_imputation_preserves_all_observed_values(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    relationships = torch.eye(len(schema.features))
+    model = TabJEPAFlowModel(schema, preprocessor, relationships, _model_config()).eval()
+    incomplete = adult_frame.iloc[:3].copy()
+    incomplete.index = pd.Index([10, 20, 30], name="source_row")
+    incomplete.loc[10, "age"] = np.nan
+    incomplete.loc[20, "income"] = pd.NA
+    incomplete.loc[30, "occupation"] = pd.NA
+    observed = incomplete.notna()
+
+    result, _ = impute(
+        model,
+        preprocessor,
+        incomplete,
+        flow_steps=2,
+        device=torch.device("cpu"),
+    )
+
+    assert result.index.equals(incomplete.index)
+    assert pd.notna(result.loc[10, "age"])
+    assert pd.notna(result.loc[20, "income"])
+    assert pd.notna(result.loc[30, "occupation"])
+    normalized_input = preprocessor.inverse_transform(preprocessor.transform(incomplete))
+    normalized_input.index = incomplete.index
+    for name in schema.column_names:
+        rows = observed[name]
+        pd.testing.assert_series_equal(
+            result.loc[rows, name],
+            normalized_input.loc[rows, name],
+            check_names=False,
+            check_dtype=False,
+        )
+
+
+def test_imputation_uses_a_per_cell_context_mask(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    incomplete = adult_frame.iloc[:2].copy()
+    incomplete.loc[incomplete.index[0], "age"] = np.nan
+    incomplete.loc[incomplete.index[1], "income"] = pd.NA
+    incomplete = incomplete.drop(columns=["occupation"])
+
+    batch = encode_imputation(preprocessor, incomplete)
+    age = adult_metadata.schema.column_names.index("age")
+    income = adult_metadata.schema.column_names.index("income")
+    occupation = adult_metadata.schema.column_names.index("occupation")
+
+    assert not batch.mask[0, age]
+    assert batch.mask[1, age]
+    assert batch.mask[0, income]
+    assert not batch.mask[1, income]
+    assert not batch.mask[:, occupation].any()
+    assert batch.encoded.states[0, age] == int(ValueState.ARTIFICIAL_MASK)
+    assert batch.encoded.states[1, income] == int(ValueState.ARTIFICIAL_MASK)
+    assert np.all(
+        batch.encoded.states[:, occupation] == int(ValueState.ARTIFICIAL_MASK)
+    )

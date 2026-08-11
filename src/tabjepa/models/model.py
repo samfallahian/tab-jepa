@@ -78,6 +78,10 @@ class TabJEPAFlowModel(nn.Module):
         device: torch.device,
         flow_steps: int,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Sample complete rows without any observed context."""
+
+        if rows <= 0:
+            raise ValueError("rows must be positive")
         column_count = len(self.schema.features)
         values = torch.zeros((rows, column_count), device=device)
         states = torch.full(
@@ -86,7 +90,44 @@ class TabJEPAFlowModel(nn.Module):
             dtype=torch.long,
             device=device,
         )
-        target_mask = torch.ones((rows, column_count), dtype=torch.bool, device=device)
+        condition_mask = torch.zeros((rows, column_count), dtype=torch.bool, device=device)
+        return self.sample_conditional(values, states, condition_mask, flow_steps)
+
+    @torch.no_grad()
+    def sample_conditional(
+        self,
+        values: torch.Tensor,
+        states: torch.Tensor,
+        condition_mask: torch.Tensor,
+        flow_steps: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Complete rows while preserving the cells selected by ``condition_mask``.
+
+        ``values`` and ``states`` contain encoded condition values. Unselected cells
+        may contain placeholders; they are hidden from the context encoder. The mask
+        may differ by row, which also makes this the low-level imputation API.
+        """
+
+        column_count = len(self.schema.features)
+        expected_shape = (values.shape[0], column_count) if values.ndim == 2 else None
+        if expected_shape is None or values.shape != expected_shape:
+            raise ValueError(
+                f"values must have shape (rows, {column_count}); got {tuple(values.shape)}"
+            )
+        if states.shape != values.shape or condition_mask.shape != values.shape:
+            raise ValueError("values, states, and condition_mask must have equal shapes")
+        if values.shape[0] == 0:
+            raise ValueError("at least one row is required")
+        if states.device != values.device or condition_mask.device != values.device:
+            raise ValueError("values, states, and condition_mask must be on the same device")
+        if condition_mask.dtype is not torch.bool:
+            raise TypeError("condition_mask must have boolean dtype")
+        if flow_steps <= 0:
+            raise ValueError("flow_steps must be positive")
+
+        target_mask = ~condition_mask
+        if not bool(target_mask.any()):
+            return values.clone(), states.clone()
         memory, memory_padding = self.jepa.encode_online(
             values, states, hidden_features=target_mask
         )
@@ -94,4 +135,7 @@ class TabJEPAFlowModel(nn.Module):
         sampled_embeddings = self.flow.sample(
             predicted, queries, memory, memory_padding, steps=flow_steps
         )
-        return self.decoder.sample(sampled_embeddings)
+        sampled_values, sampled_states = self.decoder.sample(sampled_embeddings)
+        sampled_values = torch.where(condition_mask, values, sampled_values)
+        sampled_states = torch.where(condition_mask, states, sampled_states)
+        return sampled_values, sampled_states

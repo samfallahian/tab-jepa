@@ -32,3 +32,35 @@ def test_adult_constraints_repair_derived_and_conditional_values(
     assert pd.isna(repaired.iloc[1]["occupation"])
     assert report.violations_before_repair["education_matches_education_num"] == 1
     assert report.violations_before_repair["never_worked_has_no_occupation"] == 1
+
+
+def test_constraint_repairs_do_not_overwrite_condition_columns(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    invalid = adult_frame.iloc[[0]].copy()
+    invalid.loc[:, "education-num"] = 1
+
+    repaired, report = ConstraintEngine(adult_metadata.schema).validate_and_repair(
+        invalid, immutable_columns={"education-num"}
+    )
+
+    assert repaired.loc[repaired.index[0], "education-num"] == 1
+    assert report.violations_before_repair["education_matches_education_num"] == 1
+
+
+def test_constraint_repairs_respect_per_cell_imputation_context(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    invalid = adult_frame.iloc[[0, 1]].copy().reset_index(drop=True)
+    invalid.loc[:, "education-num"] = 1
+    immutable_cells = pd.DataFrame(
+        True, index=invalid.index, columns=adult_metadata.schema.column_names
+    )
+    immutable_cells.loc[1, "education-num"] = False
+
+    repaired, _ = ConstraintEngine(adult_metadata.schema).validate_and_repair(
+        invalid, immutable_cells=immutable_cells
+    )
+
+    assert repaired.loc[0, "education-num"] == 1
+    assert repaired.loc[1, "education-num"] == 13

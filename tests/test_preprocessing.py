@@ -40,6 +40,18 @@ def test_unseen_category_is_unknown_not_missing(
     assert encoded.values[0, column] == preprocessor.UNKNOWN_ID
 
 
+def test_transform_does_not_replace_numeric_nulls_in_the_input_frame(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    incomplete = adult_frame.copy()
+    incomplete.loc[incomplete.index[0], "age"] = np.nan
+
+    preprocessor.transform(incomplete)
+
+    assert pd.isna(incomplete.loc[incomplete.index[0], "age"])
+
+
 def test_high_cardinality_vocabulary_is_reversible() -> None:
     categories = [f"merchant-{index}" for index in range(30)]
     schema = DatasetSchema(

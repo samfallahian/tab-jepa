@@ -648,16 +648,68 @@ tabjepa-sample \
   --seed 17
 ```
 
+To condition every generated row on the same class or feature values, pass a JSON
+object. Any subset of modeled columns may be supplied:
+
+```bash
+tabjepa-sample \
+  --checkpoint artifacts/adult/checkpoint.pt \
+  --rows 1000 \
+  --conditions '{"income": ">50K", "hours-per-week": 40}' \
+  --output outputs/adult-conditional.csv
+```
+
+To supply different conditions per row, use a partial CSV whose headers are modeled
+schema columns. Its number of rows determines the output size, and `--rows` must be
+omitted. A blank CSV cell is an explicit missing-value condition, while a column
+omitted from the CSV is synthesized.
+
 | CLI argument | Meaning |
 |---|---|
 | `--checkpoint` | Required trained checkpoint path |
-| `--rows` | Positive number of synthetic rows; default `100` |
+| `--rows` | Positive number of synthetic rows; default `100`, or inferred from `--conditions-csv` |
 | `--output` | Output CSV path; default `outputs/synthetic.csv` |
 | `--device` | `auto`, `cuda`, `mps`, or `cpu`; default `auto` |
 | `--flow-steps` | Optional override of `sampling.flow_steps` |
 | `--seed` | Sampling seed; default `17` |
+| `--conditions` | JSON object of column/value conditions, broadcast to all requested rows |
+| `--conditions-csv` | Partial condition CSV with one row per generated row; mutually exclusive with `--conditions` |
 
 Changing architectural parameters in a YAML file does not change an existing checkpoint. Sampling reconstructs the architecture using the configuration embedded in that checkpoint.
+Condition columns and values are checked against that embedded schema. Unknown
+columns, unseen categories, invalid numeric values, non-nullable missing values, and
+out-of-domain or mutually inconsistent conditions fail before sampling. Supplied
+conditions are immutable during decoding and constraint repair.
+
+### Arbitrary-column imputation
+
+Use `tabjepa-impute` when null cells in an existing table should be completed:
+
+```bash
+tabjepa-impute \
+  --checkpoint artifacts/adult/checkpoint.pt \
+  --input inputs/incomplete.csv \
+  --output outputs/imputed.csv \
+  --device auto \
+  --flow-steps 32 \
+  --seed 17
+```
+
+| CLI argument | Meaning |
+|---|---|
+| `--checkpoint` | Required trained checkpoint path |
+| `--input` | Required CSV containing incomplete modeled rows |
+| `--output` | Output CSV path; default `outputs/imputed.csv` |
+| `--device` | `auto`, `cuda`, `mps`, or `cpu`; default `auto` |
+| `--flow-steps` | Optional override of `sampling.flow_steps` |
+| `--seed` | Imputation seed; default `17` |
+| `--na-value` | Additional token interpreted as null; repeat for multiple tokens |
+
+Every non-null input cell becomes immutable model context. Every null cell—and every
+cell in an omitted modeled column—becomes an artificial target and receives a sampled
+value. This is a per-cell mask: different rows may have different missing columns.
+Observed values and row order are preserved. Schema constraints can intentionally
+leave a structurally inapplicable nullable cell missing.
 
 ## 11. Recommended configurations
 

@@ -26,6 +26,7 @@ dev = [
 [project.scripts]
 tabjepa-train = "tabjepa.train:main"
 tabjepa-sample = "tabjepa.sample:main"
+tabjepa-impute = "tabjepa.impute:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tabjepa"]
