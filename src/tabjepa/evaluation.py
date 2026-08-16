@@ -1,0 +1,784 @@
+"""Schema-aware quality evaluation for synthetic and imputed tabular data.
+
+The metrics deliberately use the project's core dependencies only.  No single
+score can establish that synthetic data is useful or private, so the report keeps
+fidelity, dependence, detection, utility, constraints, and privacy diagnostics
+separate.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass, field
+from typing import Any
+
+import numpy as np
+import pandas as pd
+from sklearn.compose import ColumnTransformer
+from sklearn.impute import SimpleImputer
+from sklearn.linear_model import LogisticRegression, Ridge
+from sklearn.metrics import (
+    balanced_accuracy_score,
+    f1_score,
+    mean_squared_error,
+    r2_score,
+    roc_auc_score,
+)
+from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+from tabjepa.constraints import ConstraintEngine
+from tabjepa.schema import DatasetSchema, FeatureRole, FeatureSpec
+
+
+@dataclass(frozen=True)
+class EvaluationReport:
+    """Structured output from :func:`evaluate_data`."""
+
+    overview: dict[str, Any]
+    aggregate: dict[str, float | int | None]
+    columns: list[dict[str, Any]]
+    associations: dict[str, Any]
+    detection: dict[str, Any]
+    utility: dict[str, Any] | None
+    constraints: dict[str, Any]
+    privacy: dict[str, Any]
+    imputation: dict[str, Any] | None = None
+    warnings: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Return a JSON-serializable representation of the report."""
+
+        return _json_safe(asdict(self))
+
+
+def evaluate_data(
+    real: pd.DataFrame,
+    candidate: pd.DataFrame,
+    schema: DatasetSchema,
+    *,
+    target: str | None = None,
+    incomplete: pd.DataFrame | None = None,
+    seed: int = 17,
+    max_detection_rows: int = 20_000,
+) -> EvaluationReport:
+    """Compare generated or imputed data with real reference data.
+
+    ``incomplete`` is optional.  When supplied, its null cells define the cells
+    that were imputed and all three frames must be row-aligned.
+    """
+
+    if not schema.features:
+        raise ValueError("schema must contain at least one modeled feature")
+    if max_detection_rows < 4:
+        raise ValueError("max_detection_rows must be at least 4")
+    candidate_source = candidate.copy()
+    real = _normalize_frame(real, schema, "real")
+    candidate = _normalize_frame(candidate, schema, "candidate")
+    if real.empty or candidate.empty:
+        raise ValueError("real and candidate data must each contain at least one row")
+
+    warnings: list[str] = []
+    if len(real) < 100 or len(candidate) < 100:
+        warnings.append(
+            "Fewer than 100 rows were supplied in at least one dataset; estimates may be noisy."
+        )
+
+    column_metrics = [
+        _evaluate_column(real[feature.name], candidate[feature.name], feature)
+        for feature in schema.features
+    ]
+    fidelity = float(np.mean([metric["quality_score"] for metric in column_metrics]))
+
+    associations = _evaluate_associations(real, candidate, schema, seed=seed)
+    detection = _evaluate_detection(
+        real,
+        candidate,
+        schema,
+        seed=seed,
+        max_rows=max_detection_rows,
+    )
+    if detection.get("status") != "ok":
+        warnings.append(str(detection["reason"]))
+
+    selected_target = target or _default_target(schema)
+    utility = None
+    if selected_target is not None:
+        if selected_target not in schema.column_names:
+            raise ValueError(f"Unknown target column: {selected_target!r}")
+        utility = _evaluate_utility(real, candidate, schema, selected_target, seed)
+        if utility.get("status") != "ok":
+            warnings.append(str(utility["reason"]))
+
+    constraints = _evaluate_constraints(candidate, candidate_source, schema)
+    privacy = _evaluate_exact_matches(real, candidate)
+    if privacy["exact_match_rate"] > 0:
+        warnings.append(
+            "Some candidate rows exactly match real rows. This is a screening signal, not a "
+            "formal privacy or membership-inference assessment."
+        )
+
+    imputation = None
+    if incomplete is not None:
+        incomplete = _normalize_frame(incomplete, schema, "incomplete")
+        imputation = _evaluate_imputation(real, candidate, incomplete, schema)
+
+    valid_constraint_rate = 1.0 - float(constraints["rows_with_any_violation_rate"])
+    aggregate: dict[str, float | int | None] = {
+        "univariate_fidelity": fidelity,
+        "association_fidelity": associations["quality_score"],
+        "detection_quality": detection.get("quality_score"),
+        "constraint_validity": valid_constraint_rate,
+    }
+    available = [
+        float(value)
+        for value in aggregate.values()
+        if value is not None and isinstance(value, (int, float)) and np.isfinite(value)
+    ]
+    aggregate["overall_quality"] = float(np.mean(available)) if available else None
+
+    return EvaluationReport(
+        overview={
+            "dataset": schema.name,
+            "real_rows": len(real),
+            "candidate_rows": len(candidate),
+            "columns": len(schema.features),
+            "target": selected_target,
+            "seed": seed,
+        },
+        aggregate=aggregate,
+        columns=column_metrics,
+        associations=associations,
+        detection=detection,
+        utility=utility,
+        constraints=constraints,
+        privacy=privacy,
+        imputation=imputation,
+        warnings=warnings,
+    )
+
+
+def _normalize_frame(frame: pd.DataFrame, schema: DatasetSchema, label: str) -> pd.DataFrame:
+    duplicates = frame.columns[frame.columns.duplicated()].astype(str).tolist()
+    if duplicates:
+        raise ValueError(f"{label} data contains duplicate columns: {duplicates}")
+    required = set(schema.column_names)
+    missing = sorted(required - set(frame.columns))
+    if missing:
+        raise ValueError(f"{label} data is missing schema columns: {missing}")
+    normalized = frame.loc[:, schema.column_names].copy().reset_index(drop=True)
+    for feature in schema.features:
+        if feature.is_numeric:
+            normalized[feature.name] = pd.to_numeric(normalized[feature.name], errors="coerce")
+        else:
+            values = normalized[feature.name]
+            normalized[feature.name] = pd.Series(
+                np.where(values.isna(), np.nan, values.astype(str)),
+                index=normalized.index,
+                dtype=object,
+            )
+    return normalized
+
+
+def _evaluate_column(real: pd.Series, candidate: pd.Series, feature: FeatureSpec) -> dict[str, Any]:
+    real_missing = float(real.isna().mean())
+    candidate_missing = float(candidate.isna().mean())
+    missing_similarity = 1.0 - abs(real_missing - candidate_missing)
+    common: dict[str, Any] = {
+        "column": feature.name,
+        "kind": feature.kind.value,
+        "real_missing_rate": real_missing,
+        "candidate_missing_rate": candidate_missing,
+        "missing_rate_difference": candidate_missing - real_missing,
+        "missing_similarity": missing_similarity,
+    }
+    if feature.is_numeric:
+        real_values = real.dropna().to_numpy(dtype=np.float64)
+        candidate_values = candidate.dropna().to_numpy(dtype=np.float64)
+        ks = _ks_statistic(real_values, candidate_values)
+        wasserstein = _normalized_wasserstein(real_values, candidate_values)
+        distribution_quality = 1.0 - ks
+        common.update(
+            {
+                "metric": "kolmogorov_smirnov",
+                "statistic": ks,
+                "normalized_wasserstein": wasserstein,
+                "real_mean": _safe_mean(real_values),
+                "candidate_mean": _safe_mean(candidate_values),
+                "real_std": _safe_std(real_values),
+                "candidate_std": _safe_std(candidate_values),
+                "real_median": _safe_median(real_values),
+                "candidate_median": _safe_median(candidate_values),
+            }
+        )
+    else:
+        tv, js = _categorical_distances(real, candidate)
+        distribution_quality = 1.0 - tv
+        declared = set(feature.categories)
+        observed = candidate.dropna().astype(str)
+        unknown_rate = (
+            float((~observed.isin(declared)).mean()) if declared and len(observed) else 0.0
+        )
+        common.update(
+            {
+                "metric": "total_variation",
+                "statistic": tv,
+                "jensen_shannon_distance": js,
+                "real_distinct": int(real.nunique(dropna=True)),
+                "candidate_distinct": int(candidate.nunique(dropna=True)),
+                "unknown_category_rate": unknown_rate,
+            }
+        )
+    common["distribution_quality"] = distribution_quality
+    common["quality_score"] = 0.8 * distribution_quality + 0.2 * missing_similarity
+    return common
+
+
+def _ks_statistic(left: np.ndarray, right: np.ndarray) -> float:
+    if len(left) == 0 and len(right) == 0:
+        return 0.0
+    if len(left) == 0 or len(right) == 0:
+        return 1.0
+    left = np.sort(left)
+    right = np.sort(right)
+    support = np.sort(np.concatenate((left, right)))
+    left_cdf = np.searchsorted(left, support, side="right") / len(left)
+    right_cdf = np.searchsorted(right, support, side="right") / len(right)
+    return float(np.max(np.abs(left_cdf - right_cdf)))
+
+
+def _normalized_wasserstein(left: np.ndarray, right: np.ndarray) -> float:
+    if len(left) == 0 and len(right) == 0:
+        return 0.0
+    if len(left) == 0 or len(right) == 0:
+        return 1.0
+    quantiles = np.linspace(0.0, 1.0, min(1001, max(len(left), len(right))))
+    distance = float(np.mean(np.abs(np.quantile(left, quantiles) - np.quantile(right, quantiles))))
+    iqr = float(np.subtract(*np.percentile(left, [75, 25])))
+    scale = max(iqr, float(np.std(left)), 1e-12)
+    return distance / scale
+
+
+def _categorical_distances(left: pd.Series, right: pd.Series) -> tuple[float, float]:
+    left_values = left.dropna().astype(str)
+    right_values = right.dropna().astype(str)
+    categories = sorted(set(left_values) | set(right_values))
+    if not categories:
+        return 0.0, 0.0
+    if left_values.empty or right_values.empty:
+        return 1.0, 1.0
+    p = left_values.value_counts(normalize=True).reindex(categories, fill_value=0).to_numpy()
+    q = right_values.value_counts(normalize=True).reindex(categories, fill_value=0).to_numpy()
+    tv = 0.5 * float(np.abs(p - q).sum())
+    midpoint = 0.5 * (p + q)
+    positive_p = p > 0
+    positive_q = q > 0
+    kl_p = np.sum(p[positive_p] * np.log2(p[positive_p] / midpoint[positive_p]))
+    kl_q = np.sum(q[positive_q] * np.log2(q[positive_q] / midpoint[positive_q]))
+    return tv, float(np.sqrt(0.5 * (kl_p + kl_q)))
+
+
+def _evaluate_associations(
+    real: pd.DataFrame,
+    candidate: pd.DataFrame,
+    schema: DatasetSchema,
+    *,
+    seed: int,
+    max_rows: int = 20_000,
+) -> dict[str, Any]:
+    real_sample = real.sample(min(len(real), max_rows), random_state=seed)
+    candidate_sample = candidate.sample(min(len(candidate), max_rows), random_state=seed)
+    real_matrix = _association_matrix(real_sample, schema)
+    candidate_matrix = _association_matrix(candidate_sample, schema)
+    if len(schema.features) < 2:
+        mean_error = 0.0
+        maximum_error = 0.0
+    else:
+        upper = np.triu_indices(len(schema.features), k=1)
+        differences = np.abs(real_matrix[upper] - candidate_matrix[upper])
+        mean_error = float(np.mean(differences))
+        maximum_error = float(np.max(differences))
+    return {
+        "metric": "mixed_type_association_difference",
+        "quality_score": 1.0 - mean_error,
+        "mean_absolute_error": mean_error,
+        "maximum_absolute_error": maximum_error,
+        "real_rows": len(real_sample),
+        "candidate_rows": len(candidate_sample),
+        "column_order": schema.column_names,
+        "real_matrix": real_matrix.tolist(),
+        "candidate_matrix": candidate_matrix.tolist(),
+    }
+
+
+def _association_matrix(frame: pd.DataFrame, schema: DatasetSchema) -> np.ndarray:
+    count = len(schema.features)
+    matrix = np.eye(count, dtype=np.float64)
+    for left_index, left_feature in enumerate(schema.features):
+        for right_index in range(left_index + 1, count):
+            right_feature = schema.features[right_index]
+            left = frame[left_feature.name]
+            right = frame[right_feature.name]
+            if left_feature.is_numeric and right_feature.is_numeric:
+                value = _absolute_pearson(left, right)
+            elif not left_feature.is_numeric and not right_feature.is_numeric:
+                value = _cramers_v(left, right)
+            elif left_feature.is_numeric:
+                value = _correlation_ratio(right, left)
+            else:
+                value = _correlation_ratio(left, right)
+            matrix[left_index, right_index] = value
+            matrix[right_index, left_index] = value
+    return matrix
+
+
+def _absolute_pearson(left: pd.Series, right: pd.Series) -> float:
+    valid = left.notna() & right.notna()
+    if int(valid.sum()) < 2:
+        return 0.0
+    left_values = left[valid].to_numpy(dtype=np.float64)
+    right_values = right[valid].to_numpy(dtype=np.float64)
+    if np.std(left_values) == 0 or np.std(right_values) == 0:
+        return 0.0
+    return float(abs(np.corrcoef(left_values, right_values)[0, 1]))
+
+
+def _cramers_v(left: pd.Series, right: pd.Series) -> float:
+    left = _compress_categories(left)
+    right = _compress_categories(right)
+    table = pd.crosstab(left, right)
+    observed = table.to_numpy(dtype=np.float64)
+    n = observed.sum()
+    rows, columns = observed.shape
+    if n <= 1 or rows < 2 or columns < 2:
+        return 0.0
+    expected = np.outer(observed.sum(axis=1), observed.sum(axis=0)) / n
+    chi_squared = float(np.sum((observed - expected) ** 2 / np.maximum(expected, 1e-12)))
+    phi_squared = chi_squared / n
+    corrected_phi = max(0.0, phi_squared - ((columns - 1) * (rows - 1)) / (n - 1))
+    corrected_rows = rows - ((rows - 1) ** 2) / (n - 1)
+    corrected_columns = columns - ((columns - 1) ** 2) / (n - 1)
+    denominator = min(corrected_rows - 1, corrected_columns - 1)
+    return float(np.sqrt(corrected_phi / denominator)) if denominator > 0 else 0.0
+
+
+def _correlation_ratio(categories: pd.Series, values: pd.Series) -> float:
+    valid = categories.notna() & values.notna()
+    if int(valid.sum()) < 2:
+        return 0.0
+    groups = _compress_categories(categories[valid])
+    numeric = values[valid].astype(float).reset_index(drop=True)
+    groups = groups.reset_index(drop=True)
+    mean = float(np.mean(numeric))
+    denominator = float(np.sum((numeric.to_numpy() - mean) ** 2))
+    if denominator == 0:
+        return 0.0
+    grouped = pd.DataFrame({"category": groups, "value": numeric}).groupby(
+        "category", observed=True
+    )["value"]
+    sizes = grouped.size().to_numpy(dtype=np.float64)
+    means = grouped.mean().to_numpy(dtype=np.float64)
+    numerator = float(np.sum(sizes * (means - mean) ** 2))
+    return float(np.sqrt(numerator / denominator))
+
+
+def _compress_categories(series: pd.Series, max_categories: int = 100) -> pd.Series:
+    values = series.fillna("<MISSING>").astype(str)
+    if values.nunique() <= max_categories:
+        return values
+    retained = set(values.value_counts().nlargest(max_categories - 1).index)
+    return values.where(values.isin(retained), "<OTHER>")
+
+
+def _feature_transformer(
+    schema: DatasetSchema, excluded: set[str] | None = None
+) -> ColumnTransformer:
+    excluded = excluded or set()
+    numeric = [
+        feature.name
+        for feature in schema.features
+        if feature.is_numeric and feature.name not in excluded
+    ]
+    categorical = [
+        feature.name
+        for feature in schema.features
+        if not feature.is_numeric and feature.name not in excluded
+    ]
+    transformers: list[tuple[str, Pipeline, list[str]]] = []
+    if numeric:
+        transformers.append(
+            (
+                "numeric",
+                Pipeline(
+                    [
+                        (
+                            "impute",
+                            SimpleImputer(
+                                strategy="median",
+                                add_indicator=True,
+                                keep_empty_features=True,
+                            ),
+                        ),
+                        ("scale", StandardScaler()),
+                    ]
+                ),
+                numeric,
+            )
+        )
+    if categorical:
+        transformers.append(
+            (
+                "categorical",
+                Pipeline(
+                    [
+                        (
+                            "impute",
+                            SimpleImputer(
+                                strategy="constant",
+                                fill_value="<MISSING>",
+                                keep_empty_features=True,
+                            ),
+                        ),
+                        ("one_hot", OneHotEncoder(handle_unknown="ignore")),
+                    ]
+                ),
+                categorical,
+            )
+        )
+    return ColumnTransformer(transformers)
+
+
+def _evaluate_detection(
+    real: pd.DataFrame,
+    candidate: pd.DataFrame,
+    schema: DatasetSchema,
+    *,
+    seed: int,
+    max_rows: int,
+) -> dict[str, Any]:
+    rows_per_class = min(len(real), len(candidate), max_rows // 2)
+    folds = min(5, rows_per_class)
+    if folds < 2:
+        return {
+            "status": "skipped",
+            "reason": "Detection requires at least two rows from each dataset.",
+        }
+    real_sample = real.sample(rows_per_class, random_state=seed)
+    candidate_sample = candidate.sample(rows_per_class, random_state=seed)
+    features = pd.concat((real_sample, candidate_sample), ignore_index=True)
+    labels = np.concatenate((np.ones(rows_per_class), np.zeros(rows_per_class)))
+    pipeline = Pipeline(
+        [
+            ("preprocess", _feature_transformer(schema)),
+            ("classifier", LogisticRegression(max_iter=1_000, random_state=seed)),
+        ]
+    )
+    splitter = StratifiedKFold(n_splits=folds, shuffle=True, random_state=seed)
+    probabilities = cross_val_predict(
+        pipeline,
+        features,
+        labels,
+        cv=splitter,
+        method="predict_proba",
+        n_jobs=1,
+    )[:, 1]
+    auc = float(roc_auc_score(labels, probabilities))
+    distinguishability = abs(2.0 * auc - 1.0)
+    return {
+        "status": "ok",
+        "model": "cross_validated_logistic_regression",
+        "rows_per_class": rows_per_class,
+        "folds": folds,
+        "roc_auc": auc,
+        "distinguishability": distinguishability,
+        "quality_score": 1.0 - distinguishability,
+        "interpretation": "ROC AUC near 0.5 means the datasets are difficult to distinguish.",
+    }
+
+
+def _default_target(schema: DatasetSchema) -> str | None:
+    return next(
+        (feature.name for feature in schema.features if feature.role is FeatureRole.TARGET),
+        None,
+    )
+
+
+def _evaluate_utility(
+    real: pd.DataFrame,
+    candidate: pd.DataFrame,
+    schema: DatasetSchema,
+    target: str,
+    seed: int,
+) -> dict[str, Any]:
+    feature = schema.feature(target)
+    real_valid = real.loc[real[target].notna()].copy()
+    candidate_valid = candidate.loc[candidate[target].notna()].copy()
+    if len(real_valid) < 10 or len(candidate_valid) < 5:
+        return {
+            "status": "skipped",
+            "target": target,
+            "reason": "Utility requires at least 10 labeled real rows and 5 candidate rows.",
+        }
+    predictor_columns = [name for name in schema.column_names if name != target]
+    if not predictor_columns:
+        return {
+            "status": "skipped",
+            "target": target,
+            "reason": "Utility requires at least one predictor column.",
+        }
+    stratify = real_valid[target] if not feature.is_numeric else None
+    if stratify is not None and stratify.value_counts().min() < 2:
+        return {
+            "status": "skipped",
+            "target": target,
+            "reason": "Every real target class needs at least two rows for utility evaluation.",
+        }
+    test_size: float | int = 0.25
+    if stratify is not None:
+        test_size = max(int(np.ceil(len(real_valid) * 0.25)), stratify.nunique())
+    train_real, test_real = train_test_split(
+        real_valid,
+        test_size=test_size,
+        random_state=seed,
+        stratify=stratify,
+    )
+    transformer = _feature_transformer(schema, excluded={target})
+    if feature.is_numeric:
+        baseline = Pipeline([("preprocess", transformer), ("model", Ridge(alpha=1.0))])
+        synthetic = Pipeline(
+            [("preprocess", _feature_transformer(schema, {target})), ("model", Ridge(alpha=1.0))]
+        )
+        baseline.fit(train_real[predictor_columns], train_real[target].astype(float))
+        synthetic.fit(candidate_valid[predictor_columns], candidate_valid[target].astype(float))
+        truth = test_real[target].astype(float)
+        baseline_prediction = baseline.predict(test_real[predictor_columns])
+        candidate_prediction = synthetic.predict(test_real[predictor_columns])
+        baseline_rmse = float(np.sqrt(mean_squared_error(truth, baseline_prediction)))
+        candidate_rmse = float(np.sqrt(mean_squared_error(truth, candidate_prediction)))
+        return {
+            "status": "ok",
+            "task": "regression",
+            "target": target,
+            "test_rows": len(test_real),
+            "metric": "rmse",
+            "real_train_score": baseline_rmse,
+            "candidate_train_score": candidate_rmse,
+            "relative_score": baseline_rmse / max(candidate_rmse, 1e-12),
+            "real_train_r2": float(r2_score(truth, baseline_prediction)),
+            "candidate_train_r2": float(r2_score(truth, candidate_prediction)),
+        }
+
+    real_classes = set(real_valid[target].astype(str))
+    candidate_classes = set(candidate_valid[target].astype(str))
+    if len(real_classes) < 2 or len(candidate_classes) < 2:
+        return {
+            "status": "skipped",
+            "target": target,
+            "reason": "Classification utility requires at least two target classes in each dataset.",
+        }
+    baseline = Pipeline(
+        [
+            ("preprocess", transformer),
+            (
+                "model",
+                LogisticRegression(max_iter=1_000, class_weight="balanced", random_state=seed),
+            ),
+        ]
+    )
+    synthetic = Pipeline(
+        [
+            ("preprocess", _feature_transformer(schema, {target})),
+            (
+                "model",
+                LogisticRegression(max_iter=1_000, class_weight="balanced", random_state=seed),
+            ),
+        ]
+    )
+    baseline.fit(train_real[predictor_columns], train_real[target].astype(str))
+    synthetic.fit(candidate_valid[predictor_columns], candidate_valid[target].astype(str))
+    truth = test_real[target].astype(str)
+    baseline_prediction = baseline.predict(test_real[predictor_columns])
+    candidate_prediction = synthetic.predict(test_real[predictor_columns])
+    baseline_balanced = float(balanced_accuracy_score(truth, baseline_prediction))
+    candidate_balanced = float(balanced_accuracy_score(truth, candidate_prediction))
+    return {
+        "status": "ok",
+        "task": "classification",
+        "target": target,
+        "test_rows": len(test_real),
+        "metric": "balanced_accuracy",
+        "real_train_score": baseline_balanced,
+        "candidate_train_score": candidate_balanced,
+        "relative_score": candidate_balanced / max(baseline_balanced, 1e-12),
+        "real_train_macro_f1": float(
+            f1_score(truth, baseline_prediction, average="macro", zero_division=0)
+        ),
+        "candidate_train_macro_f1": float(
+            f1_score(truth, candidate_prediction, average="macro", zero_division=0)
+        ),
+    }
+
+
+def _evaluate_constraints(
+    candidate: pd.DataFrame,
+    candidate_source: pd.DataFrame,
+    schema: DatasetSchema,
+) -> dict[str, Any]:
+    masks = ConstraintEngine(schema).violation_masks(candidate)
+    source = candidate_source.loc[:, schema.column_names].reset_index(drop=True)
+    for feature in schema.features:
+        if feature.is_numeric:
+            parsed = pd.to_numeric(source[feature.name], errors="coerce")
+            masks[f"{feature.name}_numeric_parse"] = source[feature.name].notna() & parsed.isna()
+    row_violation = pd.Series(False, index=candidate.index)
+    counts: dict[str, int] = {}
+    rates: dict[str, float] = {}
+    for name, mask in masks.items():
+        normalized = mask.fillna(False).astype(bool)
+        counts[name] = int(normalized.sum())
+        rates[name] = float(normalized.mean())
+        row_violation |= normalized
+    return {
+        "rows_with_any_violation": int(row_violation.sum()),
+        "rows_with_any_violation_rate": float(row_violation.mean()),
+        "violation_counts": counts,
+        "violation_rates": rates,
+    }
+
+
+def _evaluate_exact_matches(real: pd.DataFrame, candidate: pd.DataFrame) -> dict[str, Any]:
+    real_hashes = set(pd.util.hash_pandas_object(real, index=False).astype("uint64"))
+    candidate_hashes = pd.util.hash_pandas_object(candidate, index=False).astype("uint64")
+    matches = candidate_hashes.isin(real_hashes)
+    duplicate_rate = float(candidate.duplicated(keep=False).mean())
+    return {
+        "exact_real_matches": int(matches.sum()),
+        "exact_match_rate": float(matches.mean()),
+        "candidate_duplicate_row_rate": duplicate_rate,
+        "interpretation": (
+            "Exact matches and duplicates are privacy screening signals only; low values do not "
+            "prove privacy."
+        ),
+    }
+
+
+def _evaluate_imputation(
+    real: pd.DataFrame,
+    candidate: pd.DataFrame,
+    incomplete: pd.DataFrame,
+    schema: DatasetSchema,
+) -> dict[str, Any]:
+    if len(real) != len(candidate) or len(real) != len(incomplete):
+        raise ValueError(
+            "Imputation evaluation requires real, candidate, and incomplete data to have "
+            "the same row count and order"
+        )
+    requested = incomplete.isna()
+    column_results: list[dict[str, Any]] = []
+    numeric_scores: list[float] = []
+    discrete_scores: list[float] = []
+    evaluable_cells = 0
+    unfilled_cells = 0
+    for feature in schema.features:
+        mask = requested[feature.name] & real[feature.name].notna()
+        evaluable_cells += int(mask.sum())
+        result: dict[str, Any] = {
+            "column": feature.name,
+            "kind": feature.kind.value,
+            "requested_cells": int(requested[feature.name].sum()),
+            "evaluable_cells": int(mask.sum()),
+        }
+        if mask.any() and feature.is_numeric:
+            truth = real.loc[mask, feature.name].to_numpy(dtype=np.float64)
+            predictions = candidate.loc[mask, feature.name].to_numpy(dtype=np.float64)
+            finite = np.isfinite(truth) & np.isfinite(predictions)
+            result["scored_cells"] = int(finite.sum())
+            result["unfilled_cells"] = int((~finite).sum())
+            unfilled_cells += int((~finite).sum())
+            if finite.any():
+                error = predictions[finite] - truth[finite]
+                rmse = float(np.sqrt(np.mean(error**2)))
+                real_values = real[feature.name].dropna().to_numpy(dtype=np.float64)
+                iqr = float(np.subtract(*np.percentile(real_values, [75, 25])))
+                scale = max(iqr, float(np.std(real_values)), 1e-12)
+                normalized_rmse = rmse / scale
+                result.update(
+                    {
+                        "metric": "normalized_rmse",
+                        "score": normalized_rmse,
+                        "rmse": rmse,
+                        "mae": float(np.mean(np.abs(error))),
+                    }
+                )
+                numeric_scores.append(normalized_rmse)
+        elif mask.any():
+            truth = real.loc[mask, feature.name].astype(str)
+            candidate_values = candidate.loc[mask, feature.name]
+            missing_predictions = int(candidate_values.isna().sum())
+            predictions = candidate_values.astype(str)
+            accuracy = float((truth.to_numpy() == predictions.to_numpy()).mean())
+            result.update(
+                {
+                    "metric": "accuracy",
+                    "score": accuracy,
+                    "scored_cells": int(mask.sum()),
+                    "unfilled_cells": missing_predictions,
+                }
+            )
+            unfilled_cells += missing_predictions
+            discrete_scores.append(accuracy)
+        column_results.append(result)
+
+    observed = ~requested
+    altered = 0
+    observed_count = 0
+    for feature in schema.features:
+        mask = observed[feature.name]
+        observed_count += int(mask.sum())
+        if feature.is_numeric:
+            left = incomplete.loc[mask, feature.name].to_numpy(dtype=np.float64)
+            right = candidate.loc[mask, feature.name].to_numpy(dtype=np.float64)
+            altered += int((~np.isclose(left, right, equal_nan=True)).sum())
+        else:
+            left = incomplete.loc[mask, feature.name].fillna("<MISSING>").astype(str)
+            right = candidate.loc[mask, feature.name].fillna("<MISSING>").astype(str)
+            altered += int((left.to_numpy() != right.to_numpy()).sum())
+    return {
+        "requested_cells": int(requested.to_numpy().sum()),
+        "evaluable_cells": evaluable_cells,
+        "unfilled_evaluable_cells": unfilled_cells,
+        "observed_cells": observed_count,
+        "altered_observed_cells": altered,
+        "altered_observed_cell_rate": altered / observed_count if observed_count else 0.0,
+        "mean_numeric_normalized_rmse": (
+            float(np.mean(numeric_scores)) if numeric_scores else None
+        ),
+        "mean_categorical_accuracy": (float(np.mean(discrete_scores)) if discrete_scores else None),
+        "columns": column_results,
+    }
+
+
+def _safe_mean(values: np.ndarray) -> float | None:
+    return float(np.mean(values)) if len(values) else None
+
+
+def _safe_std(values: np.ndarray) -> float | None:
+    return float(np.std(values)) if len(values) else None
+
+
+def _safe_median(values: np.ndarray) -> float | None:
+    return float(np.median(values)) if len(values) else None
+
+
+def _json_safe(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(key): _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, tuple):
+        return [_json_safe(item) for item in value]
+    if isinstance(value, np.generic):
+        return value.item()
+    if isinstance(value, float) and not np.isfinite(value):
+        return None
+    return value

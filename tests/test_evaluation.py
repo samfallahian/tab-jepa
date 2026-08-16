@@ -1,0 +1,154 @@
+from __future__ import annotations
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from tabjepa.evaluation import evaluate_data
+from tabjepa.schema import DatasetSchema, FeatureKind, FeatureRole, FeatureSpec
+
+
+@pytest.fixture
+def evaluation_schema() -> DatasetSchema:
+    return DatasetSchema(
+        name="evaluation_fixture",
+        features=(
+            FeatureSpec("value", FeatureKind.CONTINUOUS, nullable=True),
+            FeatureSpec(
+                "group",
+                FeatureKind.CATEGORICAL,
+                categories=("a", "b"),
+            ),
+            FeatureSpec(
+                "outcome",
+                FeatureKind.BOOLEAN,
+                role=FeatureRole.TARGET,
+                categories=("no", "yes"),
+            ),
+        ),
+    )
+
+
+@pytest.fixture
+def evaluation_frame() -> pd.DataFrame:
+    rng = np.random.default_rng(12)
+    values = rng.normal(size=160)
+    groups = np.where(values > 0, "a", "b")
+    outcomes = np.where(values + rng.normal(scale=0.4, size=len(values)) > 0, "yes", "no")
+    frame = pd.DataFrame({"value": values, "group": groups, "outcome": outcomes})
+    frame.loc[[3, 19, 77], "value"] = np.nan
+    return frame
+
+
+def test_identical_data_has_perfect_fidelity_and_associations(
+    evaluation_frame: pd.DataFrame,
+    evaluation_schema: DatasetSchema,
+) -> None:
+    report = evaluate_data(evaluation_frame, evaluation_frame.copy(), evaluation_schema)
+
+    assert report.aggregate["univariate_fidelity"] == pytest.approx(1.0)
+    assert report.aggregate["association_fidelity"] == pytest.approx(1.0)
+    assert report.aggregate["constraint_validity"] == pytest.approx(1.0)
+    assert all(column["quality_score"] == pytest.approx(1.0) for column in report.columns)
+    assert report.utility is not None
+    assert report.utility["status"] == "ok"
+    assert report.privacy["exact_match_rate"] == pytest.approx(1.0)
+
+
+def test_shifted_data_reduces_column_and_association_fidelity(
+    evaluation_frame: pd.DataFrame,
+    evaluation_schema: DatasetSchema,
+) -> None:
+    shifted = evaluation_frame.copy()
+    shifted["value"] = shifted["value"] + 8
+    shifted["group"] = "a"
+
+    report = evaluate_data(evaluation_frame, shifted, evaluation_schema)
+    by_column = {item["column"]: item for item in report.columns}
+
+    assert by_column["value"]["quality_score"] < 0.5
+    assert by_column["group"]["quality_score"] < 0.8
+    assert report.aggregate["association_fidelity"] < 1.0
+    assert report.detection["status"] == "ok"
+    assert report.detection["roc_auc"] > 0.8
+
+
+def test_imputation_metrics_only_score_originally_missing_cells(
+    evaluation_frame: pd.DataFrame,
+    evaluation_schema: DatasetSchema,
+) -> None:
+    real = evaluation_frame.iloc[:20].copy().reset_index(drop=True)
+    real["value"] = np.arange(20, dtype=float)
+    incomplete = real.copy()
+    incomplete.loc[[2, 7], "value"] = np.nan
+    incomplete.loc[[5, 8], "group"] = pd.NA
+    completed = real.copy()
+    completed.loc[2, "value"] = 3.0
+    completed.loc[7, "value"] = 10.0
+    completed.loc[5, "group"] = "b" if real.loc[5, "group"] == "a" else "a"
+
+    report = evaluate_data(
+        real,
+        completed,
+        evaluation_schema,
+        incomplete=incomplete,
+    )
+
+    assert report.imputation is not None
+    assert report.imputation["requested_cells"] == 4
+    assert report.imputation["altered_observed_cells"] == 0
+    columns = {item["column"]: item for item in report.imputation["columns"]}
+    assert columns["value"]["rmse"] == pytest.approx(np.sqrt(5.0))
+    assert columns["group"]["score"] == pytest.approx(0.5)
+
+
+def test_evaluation_rejects_missing_schema_columns(
+    evaluation_frame: pd.DataFrame,
+    evaluation_schema: DatasetSchema,
+) -> None:
+    with pytest.raises(ValueError, match="missing schema columns"):
+        evaluate_data(evaluation_frame, evaluation_frame.drop(columns="group"), evaluation_schema)
+
+
+def test_invalid_candidate_numeric_is_reported_as_a_schema_violation(
+    evaluation_frame: pd.DataFrame,
+    evaluation_schema: DatasetSchema,
+) -> None:
+    candidate = evaluation_frame.copy()
+    candidate["value"] = candidate["value"].astype(object)
+    candidate.loc[0, "value"] = "not-a-number"
+
+    report = evaluate_data(evaluation_frame, candidate, evaluation_schema)
+
+    assert report.constraints["violation_counts"]["value_numeric_parse"] == 1
+    assert report.constraints["rows_with_any_violation"] == 1
+
+
+def test_regression_target_runs_train_on_candidate_utility() -> None:
+    schema = DatasetSchema(
+        name="regression_fixture",
+        features=(
+            FeatureSpec("value", FeatureKind.CONTINUOUS),
+            FeatureSpec("group", FeatureKind.CATEGORICAL, categories=("a", "b")),
+            FeatureSpec(
+                "target",
+                FeatureKind.CONTINUOUS,
+                role=FeatureRole.TARGET,
+            ),
+        ),
+    )
+    values = np.linspace(-2, 2, 120)
+    frame = pd.DataFrame(
+        {
+            "value": values,
+            "group": np.where(values > 0, "a", "b"),
+            "target": 3 * values + 1,
+        }
+    )
+
+    report = evaluate_data(frame, frame.copy(), schema)
+
+    assert report.utility is not None
+    assert report.utility["status"] == "ok"
+    assert report.utility["task"] == "regression"
+    assert report.utility["candidate_train_r2"] > 0.99
