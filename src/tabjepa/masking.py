@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import torch
+import torch.nn.functional as F
 
 from tabjepa.schema import DatasetSchema, ValueState
 
@@ -23,6 +24,8 @@ class MaskSampler:
     def __init__(self, schema: DatasetSchema, config: MaskingConfig):
         self.schema = schema
         self.config = config
+        column_count = len(schema.features)
+        self.column_count = column_count
         groups: dict[str, list[int]] = {}
         for index, feature in enumerate(schema.features):
             for group in feature.relationship_groups:
@@ -31,45 +34,96 @@ class MaskSampler:
         self.discrete_indices = tuple(
             index for index, feature in enumerate(schema.features) if feature.is_discrete
         )
+        group_matrix = torch.zeros((len(self.groups), column_count), dtype=torch.bool)
+        for row, indices in enumerate(self.groups):
+            group_matrix[row, list(indices)] = True
+        self._group_matrix = group_matrix
+        self._discrete_columns = torch.as_tensor(list(self.discrete_indices), dtype=torch.long)
+        self._cache: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
 
-    def sample(self, values: torch.Tensor) -> torch.Tensor:
-        """Return a boolean target mask with at least one target per row."""
+    def _lookups(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+        cached = self._cache.get(device)
+        if cached is None:
+            cached = (self._group_matrix.to(device), self._discrete_columns.to(device))
+            self._cache[device] = cached
+        return cached
+
+    def sample(
+        self,
+        values: torch.Tensor,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
+        """Return a boolean target mask with at least one target per row.
+
+        Fully vectorized: the previous per-row Python loop read scalars back from
+        device tensors, forcing one host-device synchronization per row on the
+        training critical path. Pass ``generator`` (created on ``values.device``)
+        for reproducible masks, which is what validation needs to make its metrics
+        comparable across epochs and runs.
+        """
 
         batch_size, column_count = values.shape
+        if column_count != self.column_count:
+            raise ValueError(
+                f"values has {column_count} columns; schema declares {self.column_count}"
+            )
         device = values.device
-        result = torch.zeros((batch_size, column_count), dtype=torch.bool, device=device)
-        mode = torch.rand(batch_size, device=device)
-        all_threshold = self.config.all_mask_probability
-        single_threshold = all_threshold + self.config.single_target_probability
-        group_threshold = single_threshold + self.config.group_mask_probability
-        rare_threshold = group_threshold + self.config.rare_target_probability
+        group_matrix, discrete_columns = self._lookups(device)
 
-        for row in range(batch_size):
-            draw = float(mode[row])
-            if draw < all_threshold:
-                result[row] = True
-            elif draw < single_threshold:
-                index = int(torch.randint(column_count, (1,), device=device))
-                result[row, index] = True
-            elif draw < group_threshold and self.groups:
-                group_index = int(torch.randint(len(self.groups), (1,), device=device))
-                result[row, list(self.groups[group_index])] = True
-            elif draw < rare_threshold and self.discrete_indices:
-                # Prefer a categorical value from the high end of its fitted ID space.
-                # Frequency-aware IDs can replace this heuristic without changing the API.
-                candidates = torch.as_tensor(self.discrete_indices, device=device)
-                candidate_values = values[row, candidates]
-                chosen = int(candidates[torch.argmax(candidate_values)])
-                result[row, chosen] = True
-            else:
-                low = self.config.minimum_random_mask_rate
-                high = self.config.maximum_random_mask_rate
-                rate = low + (high - low) * float(torch.rand((), device=device))
-                result[row] = torch.rand(column_count, device=device) < rate
-                if not bool(result[row].any()):
-                    index = int(torch.randint(column_count, (1,), device=device))
-                    result[row, index] = True
-        return result
+        def random_uniform(*shape: int) -> torch.Tensor:
+            return torch.rand(*shape, device=device, generator=generator)
+
+        def random_columns() -> torch.Tensor:
+            indices = torch.randint(
+                column_count, (batch_size,), device=device, generator=generator
+            )
+            return F.one_hot(indices, column_count).bool()
+
+        config = self.config
+        all_threshold = config.all_mask_probability
+        single_threshold = all_threshold + config.single_target_probability
+        group_threshold = single_threshold + config.group_mask_probability
+        rare_threshold = group_threshold + config.rare_target_probability
+
+        mode = random_uniform(batch_size)
+        use_all = mode < all_threshold
+        use_single = ~use_all & (mode < single_threshold)
+        remaining = ~use_all & ~use_single
+        # An empty group or discrete set makes that branch fall through to the
+        # next one, matching the short-circuit behaviour of the original chain.
+        if self.groups:
+            use_group = remaining & (mode < group_threshold)
+        else:
+            use_group = torch.zeros_like(remaining)
+        remaining = remaining & ~use_group
+        if self.discrete_indices:
+            use_rare = remaining & (mode < rare_threshold)
+        else:
+            use_rare = torch.zeros_like(remaining)
+
+        # The random-rate branch is the default; the others overwrite it.
+        rate = config.minimum_random_mask_rate + (
+            config.maximum_random_mask_rate - config.minimum_random_mask_rate
+        ) * random_uniform(batch_size, 1)
+        result = random_uniform(batch_size, column_count) < rate
+
+        result = torch.where(use_single.unsqueeze(1), random_columns(), result)
+        if self.groups:
+            chosen_groups = torch.randint(
+                len(self.groups), (batch_size,), device=device, generator=generator
+            )
+            result = torch.where(use_group.unsqueeze(1), group_matrix[chosen_groups], result)
+        if self.discrete_indices:
+            # Prefer a categorical value from the high end of its fitted ID space.
+            # Frequency-aware IDs can replace this heuristic without changing the API.
+            rarest = discrete_columns[values[:, discrete_columns].argmax(dim=1)]
+            result = torch.where(
+                use_rare.unsqueeze(1), F.one_hot(rarest, column_count).bool(), result
+            )
+        result = result | use_all.unsqueeze(1)
+
+        empty = ~result.any(dim=1)
+        return torch.where(empty.unsqueeze(1), random_columns(), result)
 
 
 def corrupt_for_context(

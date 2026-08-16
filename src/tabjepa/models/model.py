@@ -33,19 +33,31 @@ class TabJEPAFlowModel(nn.Module):
         states: torch.Tensor,
         target_mask: torch.Tensor,
     ) -> dict[str, torch.Tensor]:
+        """Losses for the representation stage.
+
+        The decoder is supervised on exactly the embeddings it consumes at
+        sampling time. Decoding a clean full-visibility pass instead would be a
+        near-identity task -- each column token carries its own value embedding
+        straight through the pre-LN residual stream -- and would leave the
+        decoder untrained on the predictor/target space the flow generates into.
+        Both decode terms are therefore restricted to masked positions.
+        """
+
         corrupted_values, corrupted_states = corrupt_for_context(values, states, target_mask)
         memory, memory_padding = self.jepa.encode_online(
             corrupted_values, corrupted_states, hidden_features=target_mask
         )
         predicted, _ = self.jepa.predict_targets(memory, memory_padding)
         target = self.jepa.encode_target(values, states)
-        clean_online, _ = self.jepa.encode_online(values, states, hidden_features=None)
-        decoder_loss = self.decoder.loss(clean_online[:, 1:], values, states)
+        # ``target`` is produced under ``no_grad``; this trains the decoder heads
+        # to read the target-encoder space without touching the EMA branch.
+        predicted_loss = self.decoder.loss(predicted, values, states, selection=target_mask)
+        target_loss = self.decoder.loss(target, values, states, selection=target_mask)
         return {
             "jepa": self.jepa.jepa_loss(predicted, target, target_mask),
-            "decode": decoder_loss.value,
-            "missing": decoder_loss.missing,
-            "constraint": self.decoder.constraint_penalty(clean_online[:, 1:]),
+            "decode": predicted_loss.value + target_loss.value,
+            "missing": predicted_loss.missing + target_loss.missing,
+            "constraint": self.decoder.constraint_penalty(predicted),
         }
 
     def flow_loss(

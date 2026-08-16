@@ -9,6 +9,20 @@ from torch import nn
 
 
 class TimeEmbedding(nn.Module):
+    """Sinusoidal features for the flow time variable.
+
+    ``time`` lives in ``[0, 1]`` while the frequency band spans ``[1e-4, 1]``, so
+    without rescaling no angle ever exceeds one radian: every sinusoid stays on
+    its near-linear segment and the embedding is close to constant across the
+    whole interval (measured ``cos(emb(0), emb(1)) = 0.972``). That leaves the
+    velocity network with an effectively time-independent conditioning signal.
+    ``TIME_SCALE`` maps the unit interval across the band the way DDPM-style
+    embeddings do, restoring temporal resolution near ``t -> 1`` where sample
+    fidelity is decided.
+    """
+
+    TIME_SCALE = 1000.0
+
     def __init__(self, embedding_dim: int):
         super().__init__()
         self.embedding_dim = embedding_dim
@@ -21,7 +35,7 @@ class TimeEmbedding(nn.Module):
     def forward(self, time: torch.Tensor) -> torch.Tensor:
         half = self.embedding_dim // 2
         frequencies = torch.exp(torch.linspace(0, -math.log(10_000), half, device=time.device))
-        angles = time.unsqueeze(-1) * frequencies.unsqueeze(0)
+        angles = (time * self.TIME_SCALE).unsqueeze(-1) * frequencies.unsqueeze(0)
         embedding = torch.cat((torch.sin(angles), torch.cos(angles)), dim=-1)
         if embedding.shape[-1] < self.embedding_dim:
             embedding = torch.nn.functional.pad(embedding, (0, 1))
