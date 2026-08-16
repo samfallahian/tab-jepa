@@ -12,27 +12,52 @@ from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.models.model import TabJEPAFlowModel
 
 
+SUPPORTED_FORMATS = (1, 2)
+
+
 def save_checkpoint(
     path: str | Path,
     model: TabJEPAFlowModel,
     preprocessor: TabularPreprocessor,
     relationship_matrix: np.ndarray,
     config: dict[str, Any],
+    split: dict[str, Any] | None = None,
 ) -> Path:
+    """Persist everything needed to reconstruct the model and reproduce its split.
+
+    ``split`` records the exact row indices the model was trained and validated on.
+    Without it there is no way to tell, after the fact, which rows a checkpoint has
+    already seen -- and evaluating synthetic data against rows the generator was
+    trained on inflates every fidelity metric.
+    """
+
     checkpoint_path = Path(path).expanduser().resolve()
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     clean_config = {key: value for key, value in config.items() if not key.startswith("_")}
-    torch.save(
-        {
-            "format_version": 1,
-            "model_state": model.state_dict(),
-            "preprocessor": preprocessor.to_state_dict(),
-            "relationship_matrix": relationship_matrix.tolist(),
-            "config": clean_config,
-        },
-        checkpoint_path,
-    )
+    payload: dict[str, Any] = {
+        "format_version": 2,
+        "model_state": model.state_dict(),
+        "preprocessor": preprocessor.to_state_dict(),
+        "relationship_matrix": relationship_matrix.tolist(),
+        "config": clean_config,
+    }
+    if split is not None:
+        payload["split"] = split
+    torch.save(payload, checkpoint_path)
     return checkpoint_path
+
+
+def load_split(path: str | Path) -> dict[str, Any] | None:
+    """Return the persisted train/validation split, or ``None`` if absent.
+
+    Version 1 checkpoints predate split persistence and always return ``None``.
+    """
+
+    payload = torch.load(
+        Path(path).expanduser().resolve(), map_location="cpu", weights_only=False
+    )
+    split = payload.get("split")
+    return dict(split) if split is not None else None
 
 
 def load_checkpoint(
@@ -41,7 +66,7 @@ def load_checkpoint(
 ) -> tuple[TabJEPAFlowModel, TabularPreprocessor, dict[str, Any]]:
     checkpoint_path = Path(path).expanduser().resolve()
     payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    if payload.get("format_version") != 1:
+    if payload.get("format_version") not in SUPPORTED_FORMATS:
         raise ValueError(f"Unsupported checkpoint format: {payload.get('format_version')}")
     preprocessor = TabularPreprocessor.from_state_dict(payload["preprocessor"])
     relationship = torch.as_tensor(payload["relationship_matrix"], dtype=torch.float32)

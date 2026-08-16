@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import math
 import time
+from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeVar
 
 import numpy as np
 import torch
@@ -22,6 +24,8 @@ from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.relationships import learn_relationship_matrix
 from tabjepa.synthesis import synthesize
+
+_Loss = TypeVar("_Loss", torch.Tensor, float)
 
 
 def _split_indices(
@@ -53,7 +57,103 @@ def _loader(
     )
 
 
-def _weighted_representation_loss(losses: dict[str, torch.Tensor], config: dict) -> torch.Tensor:
+@dataclass(frozen=True)
+class ValidationSet:
+    """A validation loader paired with the fixed masks it is always scored with.
+
+    Drawing fresh random masks on every call makes the validation number
+    incomparable between epochs and between runs, which defeats both early
+    stopping and best-checkpoint selection.
+    """
+
+    loader: DataLoader
+    masks: tuple[torch.Tensor, ...]
+
+
+def _fixed_validation_masks(
+    loader: DataLoader,
+    mask_sampler: MaskSampler,
+    seed: int,
+) -> tuple[torch.Tensor, ...]:
+    """Draw the validation masks once, from a dedicated generator.
+
+    Masks are drawn on CPU and moved to the training device by ``validate``.
+    A CPU generator behaves identically on every backend, which a CUDA or MPS
+    generator is not guaranteed to do.
+    """
+
+    generator = torch.Generator()
+    generator.manual_seed(seed)
+    return tuple(mask_sampler.sample(values, generator=generator) for values, _ in loader)
+
+
+def _build_schedule(
+    optimizer: torch.optim.Optimizer,
+    total_steps: int,
+    config: dict,
+) -> torch.optim.lr_scheduler.LambdaLR:
+    """Linear warmup into cosine decay, floored at ``min_lr_fraction``.
+
+    A pre-LN transformer stack started at full learning rate spends its first few
+    hundred steps poorly conditioned, and a constant rate never lets the flow
+    settle near ``t -> 1`` where sample fidelity is decided.
+    """
+
+    warmup = max(1, int(total_steps * float(config.get("warmup_fraction", 0.03))))
+    floor = float(config.get("min_lr_fraction", 0.05))
+
+    def factor(step: int) -> float:
+        if step < warmup:
+            return (step + 1) / warmup
+        progress = (step - warmup) / max(1, total_steps - warmup)
+        cosine = 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+        return floor + (1.0 - floor) * cosine
+
+    return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
+class _BestWeights:
+    """Track the best validation score for one stage and hold its weights.
+
+    Weights are snapshotted to CPU so a long run does not accumulate a second
+    copy of the model in device memory.
+    """
+
+    def __init__(self, model: TabJEPAFlowModel, patience: int):
+        self.model = model
+        self.patience = patience
+        self.best_score = math.inf
+        self.best_epoch = 0
+        self._state: dict[str, torch.Tensor] | None = None
+        self._stale_epochs = 0
+
+    def update(self, score: float, epoch: int) -> bool:
+        """Record a score; return ``True`` when the stage should stop early."""
+
+        if score < self.best_score:
+            self.best_score = score
+            self.best_epoch = epoch
+            self._state = {
+                name: tensor.detach().cpu().clone()
+                for name, tensor in self.model.state_dict().items()
+            }
+            self._stale_epochs = 0
+            return False
+        self._stale_epochs += 1
+        return self.patience > 0 and self._stale_epochs >= self.patience
+
+    def restore(self) -> None:
+        if self._state is not None:
+            self.model.load_state_dict(self._state)
+
+
+def _weighted_representation_loss(losses: dict[str, _Loss], config: dict) -> _Loss:
+    """The representation objective, over either loss tensors or float metrics.
+
+    Training backpropagates through the tensor form; validation reuses the same
+    weighting to pick the best epoch, so the two can never drift apart.
+    """
+
     return (
         float(config["lambda_jepa"]) * losses["jepa"]
         + float(config["lambda_decode"]) * losses["decode"]
@@ -72,12 +172,29 @@ def _average(metrics: list[dict[str, float]]) -> dict[str, float]:
     return {key: float(np.mean([item[key] for item in metrics])) for key in metrics[0]}
 
 
+def _report_epoch(
+    stage: str,
+    epoch: int,
+    epochs: int,
+    started: float,
+    training: dict[str, float],
+    validation: dict[str, float],
+) -> None:
+    print(
+        f"{stage} epoch={epoch}/{epochs} seconds={time.monotonic() - started:.1f} "
+        + _format_metrics(training)
+        + " | validation "
+        + _format_metrics(validation)
+    )
+
+
 def train_representation(
     model: TabJEPAFlowModel,
     loader: DataLoader,
     mask_sampler: MaskSampler,
     device: torch.device,
     config: dict,
+    validation: ValidationSet,
 ) -> None:
     epochs = int(config["representation_epochs"])
     if epochs <= 0:
@@ -94,6 +211,8 @@ def train_representation(
         weight_decay=float(config["weight_decay"]),
     )
     total_steps = max(1, epochs * len(loader))
+    schedule = _build_schedule(optimizer, total_steps, config)
+    best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
     completed_steps = 0
     for epoch in range(1, epochs + 1):
         model.train()
@@ -108,6 +227,7 @@ def train_representation(
             total.backward()
             torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
             optimizer.step()
+            schedule.step()
             progress = completed_steps / total_steps
             cosine = 0.5 - 0.5 * math.cos(math.pi * progress)
             momentum = (
@@ -119,10 +239,16 @@ def train_representation(
             epoch_metrics.append(
                 {name: float(value.detach().cpu()) for name, value in losses.items()}
             )
-        print(
-            f"representation epoch={epoch}/{epochs} seconds={time.monotonic() - started:.1f} "
-            + _format_metrics(_average(epoch_metrics))
+        metrics = validate(model, validation, device)
+        exhausted = best.update(_weighted_representation_loss(metrics, config), epoch)
+        _report_epoch(
+            "representation", epoch, epochs, started, _average(epoch_metrics), metrics
         )
+        if exhausted:
+            print(f"representation early stop epoch={epoch} best_epoch={best.best_epoch}")
+            break
+    best.restore()
+    print(f"representation best_epoch={best.best_epoch} score={best.best_score:.4f}")
 
 
 def train_flow(
@@ -131,6 +257,7 @@ def train_flow(
     mask_sampler: MaskSampler,
     device: torch.device,
     config: dict,
+    validation: ValidationSet,
 ) -> None:
     epochs = int(config["flow_epochs"])
     if epochs <= 0:
@@ -143,7 +270,11 @@ def train_flow(
         lr=float(config["learning_rate"]),
         weight_decay=float(config["weight_decay"]),
     )
+    schedule = _build_schedule(optimizer, max(1, epochs * len(loader)), config)
+    best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
     for epoch in range(1, epochs + 1):
+        # ``validate`` puts the whole model in eval mode; only the flow returns to
+        # training mode, so the backbone stays deterministic across every epoch.
         model.flow.train()
         losses: list[float] = []
         started = time.monotonic()
@@ -155,11 +286,18 @@ def train_flow(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
             optimizer.step()
+            schedule.step()
             losses.append(float(loss.detach().cpu()))
-        print(
-            f"flow epoch={epoch}/{epochs} seconds={time.monotonic() - started:.1f} "
-            f"flow={np.mean(losses):.4f}"
+        metrics = validate(model, validation, device)
+        exhausted = best.update(metrics["flow"], epoch)
+        _report_epoch(
+            "flow", epoch, epochs, started, {"flow": float(np.mean(losses))}, metrics
         )
+        if exhausted:
+            print(f"flow early stop epoch={epoch} best_epoch={best.best_epoch}")
+            break
+    best.restore()
+    print(f"flow best_epoch={best.best_epoch} score={best.best_score:.4f}")
 
 
 def train_joint(
@@ -168,6 +306,7 @@ def train_joint(
     mask_sampler: MaskSampler,
     device: torch.device,
     config: dict,
+    validation: ValidationSet,
 ) -> None:
     epochs = int(config.get("joint_epochs", 0))
     if epochs <= 0:
@@ -178,6 +317,8 @@ def train_joint(
         lr=float(config["joint_learning_rate"]),
         weight_decay=float(config["weight_decay"]),
     )
+    schedule = _build_schedule(optimizer, max(1, epochs * len(loader)), config)
+    best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
     for epoch in range(1, epochs + 1):
         model.train()
         metrics: list[dict[str, float]] = []
@@ -195,6 +336,7 @@ def train_joint(
             total.backward()
             torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
             optimizer.step()
+            schedule.step()
             model.jepa.update_target(float(config["ema_end"]))
             metrics.append(
                 {
@@ -202,24 +344,30 @@ def train_joint(
                     "flow": float(flow.detach().cpu()),
                 }
             )
-        print(
-            f"joint epoch={epoch}/{epochs} seconds={time.monotonic() - started:.1f} "
-            + _format_metrics(_average(metrics))
-        )
+        validation_metrics = validate(model, validation, device)
+        score = _weighted_representation_loss(validation_metrics, config) + float(
+            config["lambda_flow"]
+        ) * validation_metrics["flow"]
+        exhausted = best.update(score, epoch)
+        _report_epoch("joint", epoch, epochs, started, _average(metrics), validation_metrics)
+        if exhausted:
+            print(f"joint early stop epoch={epoch} best_epoch={best.best_epoch}")
+            break
+    best.restore()
+    print(f"joint best_epoch={best.best_epoch} score={best.best_score:.4f}")
 
 
 @torch.no_grad()
 def validate(
     model: TabJEPAFlowModel,
-    loader: DataLoader,
-    mask_sampler: MaskSampler,
+    validation: ValidationSet,
     device: torch.device,
 ) -> dict[str, float]:
     model.eval()
     metrics: list[dict[str, float]] = []
-    for values, states in loader:
+    for (values, states), mask in zip(validation.loader, validation.masks, strict=True):
         values, states = values.to(device), states.to(device)
-        target_mask = mask_sampler.sample(values)
+        target_mask = mask.to(device)
         representation = model.representation_losses(values, states, target_mask)
         flow = model.flow_loss(values, states, target_mask, backbone_grad=False)
         metrics.append(
@@ -280,16 +428,40 @@ def run(config: dict) -> Path:
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     print(f"parameters={parameter_count:,}")
 
-    train_representation(model, train_loader, mask_sampler, device, config["training"])
-    train_flow(model, train_loader, mask_sampler, device, config["training"])
-    train_joint(model, train_loader, mask_sampler, device, config["training"])
-    validation = validate(model, validation_loader, mask_sampler, device)
-    print("validation " + _format_metrics(validation))
-
     output_config = config["output"]
     output_directory = project_path(output_config["directory"])
+    output_directory.mkdir(parents=True, exist_ok=True)
+    # Written before training so the holdout survives an interrupted run. Evaluate
+    # against this file, never against the source CSV: the model has seen the rest.
+    holdout_path = output_directory / "holdout.csv"
+    validation_frame.to_csv(holdout_path, index=False)
+    print(f"holdout={holdout_path} rows={len(validation_frame):,}")
+
+    validation = ValidationSet(
+        loader=validation_loader,
+        masks=_fixed_validation_masks(validation_loader, mask_sampler, seed),
+    )
+    training_config = config["training"]
+    train_representation(model, train_loader, mask_sampler, device, training_config, validation)
+    train_flow(model, train_loader, mask_sampler, device, training_config, validation)
+    train_joint(model, train_loader, mask_sampler, device, training_config, validation)
+    final_metrics = validate(model, validation, device)
+    print("validation " + _format_metrics(final_metrics))
+
     checkpoint_path = output_directory / output_config["checkpoint_name"]
-    save_checkpoint(checkpoint_path, model, preprocessor, relationship_matrix, config)
+    save_checkpoint(
+        checkpoint_path,
+        model,
+        preprocessor,
+        relationship_matrix,
+        config,
+        split={
+            "seed": seed,
+            "train_indices": [int(index) for index in train_indices],
+            "validation_indices": [int(index) for index in validation_indices],
+            "holdout_csv": str(holdout_path),
+        },
+    )
 
     model.eval()
     sample_frame, report = synthesize(
@@ -299,7 +471,6 @@ def run(config: dict) -> Path:
         flow_steps=int(config["sampling"]["flow_steps"]),
         device=device,
     )
-    output_directory.mkdir(parents=True, exist_ok=True)
     preview_path = output_directory / "preview.csv"
     sample_frame.to_csv(preview_path, index=False)
     print(f"checkpoint={checkpoint_path}")
