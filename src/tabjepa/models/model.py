@@ -66,6 +66,7 @@ class TabJEPAFlowModel(nn.Module):
         states: torch.Tensor,
         target_mask: torch.Tensor,
         backbone_grad: bool,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         context = torch.enable_grad() if backbone_grad else torch.no_grad()
         with context:
@@ -82,6 +83,7 @@ class TabJEPAFlowModel(nn.Module):
             memory,
             memory_padding,
             target_mask,
+            generator=generator,
         )
 
     @torch.no_grad()

@@ -56,15 +56,31 @@ class MixtureLogisticHead(nn.Module):
         return -torch.where(is_zero, zero_log_prob, nonzero_log_prob)
 
     def sample(self, hidden: torch.Tensor, zero_value: float) -> torch.Tensor:
+        """Draw from the mixture truncated to the encoded range ``[-1, 1]``.
+
+        The quantile transform makes every numeric marginal uniform on ``[-1, 1]``,
+        a hard-edged distribution a smooth logistic mixture can only approximate by
+        spilling mass past both edges. Clamping that spill piled it onto the two
+        boundary values, and the inverse quantile map turns a boundary spike into
+        the column's most extreme observed value -- which for a heavy-tailed column
+        wrecks the mean and variance. Sampling from the truncated distribution by
+        drawing the uniform from ``[F(-1), F(1)]`` instead redistributes that mass
+        across the interior, where it belongs.
+        """
+
         parameters = self.distribution_parameters(hidden)
         logits, means, log_scales = parameters[:3]
         components = torch.distributions.Categorical(logits=logits).sample()
         selected_means = means.gather(-1, components.unsqueeze(-1)).squeeze(-1)
         selected_log_scales = log_scales.gather(-1, components.unsqueeze(-1)).squeeze(-1)
-        uniform = torch.rand_like(selected_means).clamp_(1e-6, 1.0 - 1e-6)
-        result = selected_means + selected_log_scales.exp() * (
-            torch.log(uniform) - torch.log1p(-uniform)
-        )
+        scale = selected_log_scales.exp()
+        low = torch.sigmoid((-1.0 - selected_means) / scale)
+        high = torch.sigmoid((1.0 - selected_means) / scale)
+        # ``clamp_min`` guards a component whose mass lies entirely outside the
+        # range; such a component degenerates to its nearest edge, as before.
+        span = (high - low).clamp_min(1e-6)
+        uniform = (low + span * torch.rand_like(selected_means)).clamp(1e-6, 1.0 - 1e-6)
+        result = selected_means + scale * (torch.log(uniform) - torch.log1p(-uniform))
         if self.zero_inflated:
             choose_zero = torch.rand_like(result) < torch.sigmoid(parameters[3])
             result = torch.where(

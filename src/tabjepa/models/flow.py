@@ -81,6 +81,30 @@ class ResidualFlow(nn.Module):
         )
         return self.output(hidden)
 
+    @staticmethod
+    def _draw(
+        residual_1: torch.Tensor,
+        generator: torch.Generator | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Draw the flow's noise and time, optionally from a fixed generator.
+
+        Without a generator the loss is stochastic, which is correct for training
+        but makes a validation number that cannot be compared between epochs.
+        Generators are drawn on their own device (CPU during validation, so the
+        behaviour is identical on every backend) and then moved.
+        """
+
+        if generator is None:
+            return (
+                torch.randn_like(residual_1),
+                torch.rand(residual_1.shape[0], device=residual_1.device),
+            )
+        residual_0 = torch.randn(
+            residual_1.shape, generator=generator, dtype=residual_1.dtype
+        )
+        time = torch.rand(residual_1.shape[0], generator=generator, dtype=residual_1.dtype)
+        return residual_0.to(residual_1.device), time.to(residual_1.device)
+
     def loss(
         self,
         target_embeddings: torch.Tensor,
@@ -89,10 +113,10 @@ class ResidualFlow(nn.Module):
         memory: torch.Tensor,
         memory_padding: torch.Tensor,
         target_mask: torch.Tensor,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
         residual_1 = target_embeddings.detach() - predicted
-        residual_0 = torch.randn_like(residual_1)
-        time = torch.rand(residual_1.shape[0], device=residual_1.device)
+        residual_0, time = self._draw(residual_1, generator)
         residual_t = (1.0 - time[:, None, None]) * residual_0 + time[:, None, None] * residual_1
         target_velocity = residual_1 - residual_0
         predicted_velocity = self.velocity(

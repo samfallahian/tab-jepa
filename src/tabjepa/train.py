@@ -59,23 +59,32 @@ def _loader(
 
 @dataclass(frozen=True)
 class ValidationSet:
-    """A validation loader paired with the fixed masks it is always scored with.
+    """A validation loader with the two fixed mask regimes it is scored under.
 
-    Drawing fresh random masks on every call makes the validation number
-    incomparable between epochs and between runs, which defeats both early
-    stopping and best-checkpoint selection.
+    ``masks`` follows the training curriculum. ``unconditional_masks`` is all-true,
+    which is the regime ``tabjepa-sample`` actually runs in -- every column
+    generated from no context at all. The curriculum metric is dominated by easy
+    partially-observed rows and can look healthy while unconditional generation is
+    poor, so both are reported.
+
+    Masks are fixed because fresh random masks make the number incomparable
+    between epochs, which defeats early stopping and best-checkpoint selection.
+    ``noise_seed`` does the same job for the flow loss, which draws its own noise
+    and time.
     """
 
     loader: DataLoader
     masks: tuple[torch.Tensor, ...]
+    unconditional_masks: tuple[torch.Tensor, ...]
+    noise_seed: int
 
 
-def _fixed_validation_masks(
+def _build_validation_set(
     loader: DataLoader,
     mask_sampler: MaskSampler,
     seed: int,
-) -> tuple[torch.Tensor, ...]:
-    """Draw the validation masks once, from a dedicated generator.
+) -> ValidationSet:
+    """Materialize both mask regimes once, from a dedicated generator.
 
     Masks are drawn on CPU and moved to the training device by ``validate``.
     A CPU generator behaves identically on every backend, which a CUDA or MPS
@@ -84,7 +93,14 @@ def _fixed_validation_masks(
 
     generator = torch.Generator()
     generator.manual_seed(seed)
-    return tuple(mask_sampler.sample(values, generator=generator) for values, _ in loader)
+    curriculum = tuple(mask_sampler.sample(values, generator=generator) for values, _ in loader)
+    unconditional = tuple(torch.ones_like(mask) for mask in curriculum)
+    return ValidationSet(
+        loader=loader,
+        masks=curriculum,
+        unconditional_masks=unconditional,
+        noise_seed=seed,
+    )
 
 
 def _build_schedule(
@@ -289,7 +305,10 @@ def train_flow(
             schedule.step()
             losses.append(float(loss.detach().cpu()))
         metrics = validate(model, validation, device)
-        exhausted = best.update(metrics["flow"], epoch)
+        # Weight both regimes equally: the flow serves conditional imputation and
+        # unconditional synthesis, and the curriculum metric alone is dominated by
+        # easy partially-observed rows.
+        exhausted = best.update(metrics["flow"] + metrics["flow_uncond"], epoch)
         _report_epoch(
             "flow", epoch, epochs, started, {"flow": float(np.mean(losses))}, metrics
         )
@@ -358,18 +377,22 @@ def train_joint(
 
 
 @torch.no_grad()
-def validate(
+def _score_masks(
     model: TabJEPAFlowModel,
     validation: ValidationSet,
+    masks: tuple[torch.Tensor, ...],
     device: torch.device,
 ) -> dict[str, float]:
-    model.eval()
+    generator = torch.Generator()
+    generator.manual_seed(validation.noise_seed)
     metrics: list[dict[str, float]] = []
-    for (values, states), mask in zip(validation.loader, validation.masks, strict=True):
+    for (values, states), mask in zip(validation.loader, masks, strict=True):
         values, states = values.to(device), states.to(device)
         target_mask = mask.to(device)
         representation = model.representation_losses(values, states, target_mask)
-        flow = model.flow_loss(values, states, target_mask, backbone_grad=False)
+        flow = model.flow_loss(
+            values, states, target_mask, backbone_grad=False, generator=generator
+        )
         metrics.append(
             {
                 **{name: float(value.detach().cpu()) for name, value in representation.items()},
@@ -377,6 +400,22 @@ def validate(
             }
         )
     return _average(metrics)
+
+
+@torch.no_grad()
+def validate(
+    model: TabJEPAFlowModel,
+    validation: ValidationSet,
+    device: torch.device,
+) -> dict[str, float]:
+    """Score the curriculum regime, plus the unconditional regime for generation."""
+
+    model.eval()
+    metrics = _score_masks(model, validation, validation.masks, device)
+    unconditional = _score_masks(model, validation, validation.unconditional_masks, device)
+    metrics["decode_uncond"] = unconditional["decode"]
+    metrics["flow_uncond"] = unconditional["flow"]
+    return metrics
 
 
 def run(config: dict) -> Path:
@@ -437,10 +476,7 @@ def run(config: dict) -> Path:
     validation_frame.to_csv(holdout_path, index=False)
     print(f"holdout={holdout_path} rows={len(validation_frame):,}")
 
-    validation = ValidationSet(
-        loader=validation_loader,
-        masks=_fixed_validation_masks(validation_loader, mask_sampler, seed),
-    )
+    validation = _build_validation_set(validation_loader, mask_sampler, seed)
     training_config = config["training"]
     train_representation(model, train_loader, mask_sampler, device, training_config, validation)
     train_flow(model, train_loader, mask_sampler, device, training_config, validation)
