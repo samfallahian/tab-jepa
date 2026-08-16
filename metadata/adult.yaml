@@ -77,7 +77,9 @@ columns:
       - Masters
       - Prof-school
       - Doctorate
-    relationship_groups: [education]
+    # `employment` added 2026-08-16: education-num x occupation is one of the
+    # strongest real associations (0.590) and synthetic data retained only 0.272.
+    relationship_groups: [education, employment]
 
   - name: education-num
     role: derived
@@ -89,7 +91,7 @@ columns:
       lower: 1
       upper: 16
     derived_from: education
-    relationship_groups: [education]
+    relationship_groups: [education, employment]
 
   - name: marital-status
     role: feature
@@ -111,7 +113,9 @@ columns:
     type: categorical
     nullable: false
     transform: vocabulary
-    relationship_groups: [household]
+    # `demographics` added 2026-08-16: relationship x sex is the strongest real
+    # association in the table (0.650) and synthetic data retained only 0.427.
+    relationship_groups: [household, demographics]
 
   - name: race
     role: feature
@@ -168,7 +172,10 @@ columns:
     missing_semantics: not_collected
     transform: vocabulary
     high_cardinality_threshold: 20000
-    relationship_groups: [geography]
+    # `demographics` added 2026-08-16: race x native-country was the single worst
+    # association collapse in the run, 0.409 real down to 0.015 synthetic -- the
+    # two columns were being generated almost independently.
+    relationship_groups: [geography, demographics]
 
   - name: income
     role: target
