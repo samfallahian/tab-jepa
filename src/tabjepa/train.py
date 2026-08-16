@@ -7,7 +7,6 @@ import math
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import TypeVar
 
 import numpy as np
 import torch
@@ -24,8 +23,6 @@ from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.relationships import learn_relationship_matrix
 from tabjepa.synthesis import synthesize
-
-_Loss = TypeVar("_Loss", torch.Tensor, float)
 
 
 def _split_indices(
@@ -163,18 +160,37 @@ class _BestWeights:
             self.model.load_state_dict(self._state)
 
 
-def _weighted_representation_loss(losses: dict[str, _Loss], config: dict) -> _Loss:
-    """The representation objective, over either loss tensors or float metrics.
-
-    Training backpropagates through the tensor form; validation reuses the same
-    weighting to pick the best epoch, so the two can never drift apart.
-    """
+def _weighted_representation_loss(losses: dict[str, torch.Tensor], config: dict) -> torch.Tensor:
+    """The representation *training* objective. See ``_generation_score`` for selection."""
 
     return (
         float(config["lambda_jepa"]) * losses["jepa"]
         + float(config["lambda_decode"]) * losses["decode"]
         + float(config["lambda_missing"]) * losses["missing"]
         + float(config.get("lambda_constraint", 0.0)) * losses["constraint"]
+    )
+
+
+def _generation_score(metrics: dict[str, float], config: dict) -> float:
+    """Selection score for stages that serve generation. Deliberately omits ``jepa``.
+
+    The JEPA loss is a training objective, not a quality metric. Its floor is the
+    conditional entropy of the target embeddings given the context, and that floor
+    *rises* as representations become more informative -- a perfectly collapsed
+    encoder scores zero. Minimizing it therefore selects for collapse.
+
+    The 2026-08-16 run made this concrete. Using ``jepa + decode + ...`` for
+    selection, jepa climbed from 0.014 at epoch 5 to 0.385 at epoch 17 while decode
+    fell steadily; their sum turned over at epoch 12, early stopping fired at 17 of
+    40, and the stage was cut off with ``decode`` three times worse than the run
+    before it. Scoring on the unconditional reconstruction terms instead tracks
+    what the sampler actually needs and decreases monotonically.
+    """
+
+    return (
+        float(config["lambda_decode"]) * metrics["decode_uncond"]
+        + float(config["lambda_missing"]) * metrics["missing_uncond"]
+        + float(config.get("lambda_constraint", 0.0)) * metrics["constraint_uncond"]
     )
 
 
@@ -256,7 +272,7 @@ def train_representation(
                 {name: float(value.detach().cpu()) for name, value in losses.items()}
             )
         metrics = validate(model, validation, device)
-        exhausted = best.update(_weighted_representation_loss(metrics, config), epoch)
+        exhausted = best.update(_generation_score(metrics, config), epoch)
         _report_epoch(
             "representation", epoch, epochs, started, _average(epoch_metrics), metrics
         )
@@ -364,9 +380,9 @@ def train_joint(
                 }
             )
         validation_metrics = validate(model, validation, device)
-        score = _weighted_representation_loss(validation_metrics, config) + float(
-            config["lambda_flow"]
-        ) * validation_metrics["flow"]
+        score = _generation_score(validation_metrics, config) + float(config["lambda_flow"]) * (
+            validation_metrics["flow"] + validation_metrics["flow_uncond"]
+        )
         exhausted = best.update(score, epoch)
         _report_epoch("joint", epoch, epochs, started, _average(metrics), validation_metrics)
         if exhausted:
@@ -413,8 +429,8 @@ def validate(
     model.eval()
     metrics = _score_masks(model, validation, validation.masks, device)
     unconditional = _score_masks(model, validation, validation.unconditional_masks, device)
-    metrics["decode_uncond"] = unconditional["decode"]
-    metrics["flow_uncond"] = unconditional["flow"]
+    for name in ("decode", "missing", "constraint", "flow"):
+        metrics[f"{name}_uncond"] = unconditional[name]
     return metrics
 
 
