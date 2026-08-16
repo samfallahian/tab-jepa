@@ -14,7 +14,9 @@ The current vertical slice accepts a user-provided CSV plus a dataset metadata Y
 - deterministic column repair and domain constraints;
 - automatic device selection in this order: CUDA, Apple MPS, CPU;
 - representation training, residual-flow training, unconditional and partial-column
-  conditional sampling, and checkpoints.
+  conditional sampling, and checkpoints;
+- schema-aware synthetic/imputed data evaluation covering statistical fidelity,
+  relationships, distinguishability, downstream utility, constraints, and privacy signals.
 
 The complete design is documented in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
 Every supported YAML setting is documented in
@@ -200,6 +202,36 @@ tabjepa-impute \
 Observed values and the input index are preserved exactly after schema normalization.
 Imputed cells are forced to observed values before inverse transformation. A cell may
 remain null only when a declared hard constraint requires structural missingness.
+
+## Evaluate generated or imputed data
+
+Compare any generated CSV with real reference data using the same metadata contract:
+
+```bash
+tabjepa-evaluate \
+  --real data/adults.csv \
+  --generated outputs/adult-synthetic.csv \
+  --metadata metadata/adult.yaml \
+  --output outputs/adult-evaluation.json
+```
+
+The JSON report keeps univariate fidelity, mixed-type associations, a cross-validated
+real-vs-generated detector, target utility, constraint validity, and exact-match
+privacy screening separate. If the candidate is imputed data, pass the original
+incomplete file to score only the cells that were filled and verify that observed
+cells were preserved:
+
+```bash
+tabjepa-evaluate \
+  --real inputs/adult-ground-truth.csv \
+  --generated outputs/adult-imputed.csv \
+  --incomplete inputs/adult-with-null-cells.csv \
+  --metadata metadata/adult.yaml \
+  --output outputs/adult-imputation-evaluation.json
+```
+
+See [EVALUATION.md](EVALUATION.md) for metric definitions, interpretation, caveats,
+and the Python API.
 
 For a quick integration check:
 

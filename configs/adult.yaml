@@ -30,7 +30,7 @@ masking:
   maximum_random_mask_rate: 0.90
 
 training:
-  representation_epochs: 20
+  representation_epochs: 30
   flow_epochs: 30
   joint_epochs: 5
   learning_rate: 0.0003

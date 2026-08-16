@@ -114,11 +114,7 @@ def synthesize(
     if max_rejection_attempts < 0:
         raise ValueError("max_rejection_attempts must be nonnegative")
     batch = encode_conditions(preprocessor, conditions, rows)
-    model_device = next(model.parameters()).device
-    if device is None:
-        device = model_device
-    elif device != model_device:
-        raise ValueError(f"requested device {device} does not match model device {model_device}")
+    device = _sampling_device(model, device)
     values = torch.from_numpy(batch.encoded.values).to(device)
     states = torch.from_numpy(batch.encoded.states).to(device)
     condition_mask = torch.from_numpy(batch.mask).to(device)
@@ -221,11 +217,7 @@ def impute(
     if max_rejection_attempts < 0:
         raise ValueError("max_rejection_attempts must be nonnegative")
     batch = encode_imputation(preprocessor, incomplete)
-    model_device = next(model.parameters()).device
-    if device is None:
-        device = model_device
-    elif device != model_device:
-        raise ValueError(f"requested device {device} does not match model device {model_device}")
+    device = _sampling_device(model, device)
     values = torch.from_numpy(batch.encoded.values).to(device)
     states = torch.from_numpy(batch.encoded.states).to(device)
     condition_mask = torch.from_numpy(batch.mask).to(device)
@@ -352,6 +344,34 @@ def _support_tensors(
             for index, allowed in support.categorical_allowed.items()
         },
     }
+
+
+def _sampling_device(
+    model: TabJEPAFlowModel, requested: torch.device | None
+) -> torch.device:
+    """Return the model device after validating an optional requested device.
+
+    PyTorch can report a parameter on ``mps:0`` (or ``cuda:0``) after the model
+    was moved using the unindexed spelling ``mps`` (or ``cuda``). An omitted
+    index therefore means the backend's default device and is compatible with
+    the concrete index reported by the model.
+    """
+
+    model_device = next(model.parameters()).device
+    if requested is None:
+        return model_device
+    requested = torch.device(requested)
+    same_backend = requested.type == model_device.type
+    compatible_index = (
+        requested.index is None
+        or model_device.index is None
+        or requested.index == model_device.index
+    )
+    if not (same_backend and compatible_index):
+        raise ValueError(
+            f"requested device {requested} does not match model device {model_device}"
+        )
+    return model_device
 
 
 def _validate_domain_conditions(

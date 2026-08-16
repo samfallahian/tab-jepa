@@ -988,6 +988,15 @@ relational constraint types remain later extensions as described in Section 7.1.
 
 **Deliverable:** reproducible benchmark report and go/no-go decision for further scaling.
 
+**Current implementation status:** the schema-aware `tabjepa-evaluate` pipeline now
+reports numeric and categorical marginal fidelity, missingness, mixed-type pairwise
+associations, a cross-validated classifier two-sample test, train-on-candidate/test-on-real
+utility, constraint violations, exact matches and duplicates, plus row-aligned imputation
+accuracy when the original incomplete data is supplied. Multi-seed benchmark orchestration,
+domain-specific utility models, subgroup/rare-category analysis, calibrated nearest-neighbor
+privacy tests, membership/attribute inference, and research ablations remain benchmark-layer
+extensions.
+
 ---
 
 ## 17. Acceptance criteria for the first complete version

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -11,6 +13,7 @@ from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.schema import ValueState
 from tabjepa.synthesis import (
+    _sampling_device,
     complete_rows,
     encode_conditions,
     encode_imputation,
@@ -32,6 +35,27 @@ def _model_config() -> dict:
         "continuous_mixture_components": 2,
         "relationship_bias_strength": 0.1,
     }
+
+
+class _DeviceStub:
+    def __init__(self, device: str) -> None:
+        self.device = torch.device(device)
+
+    def parameters(self):
+        yield SimpleNamespace(device=self.device)
+
+
+def test_sampling_device_accepts_default_and_concrete_backend_spellings() -> None:
+    model = _DeviceStub("mps:0")
+
+    assert _sampling_device(model, torch.device("mps")) == torch.device("mps:0")
+
+
+def test_sampling_device_rejects_a_different_concrete_device() -> None:
+    model = _DeviceStub("cuda:0")
+
+    with pytest.raises(ValueError, match="cuda:1.*cuda:0"):
+        _sampling_device(model, torch.device("cuda:1"))
 
 
 def test_model_losses_backward_and_sample(
