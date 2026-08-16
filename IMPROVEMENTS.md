@@ -840,34 +840,180 @@ the effective batch size can be raised past what memory allows.
 
 ---
 
-## Next steps
+## Run analysis — 2026-08-16, first clean baseline
+
+The first re-baselined run completed on MPS: 29,305 train / 3,256 holdout rows, 11.2M parameters,
+~13s per representation epoch. Headline evaluation against the holdout was
+`overall_quality=0.882, univariate=0.939, associations=0.919, detection=0.670,
+utility_relative=0.941, constraint_validity=1.000`. Those aggregates look respectable and two of
+them are hiding serious problems.
+
+### A. Associations are largely gone; the aggregate hides it — FIXED IN CONFIG, NEEDS RERUN
+
+`associations.quality_score` is 0.919 because it averages absolute error over the whole 15×15
+matrix, and most cell pairs have near-zero association in both datasets. Recomputing it over the
+pairs that actually carry structure tells a different story. Across the **27 column pairs with a
+real association above 0.2, synthetic data retains only 52% of the association strength.** The worst:
+
+| pair | real | synthetic | retained |
+|---|---|---|---|
+| race × native-country | 0.409 | 0.015 | 4% |
+| workclass × occupation | 0.401 | 0.075 | 19% |
+| education-num × native-country | 0.296 | 0.060 | 20% |
+| capital-gain × income | 0.233 | 0.049 | 21% |
+| age × education | 0.257 | 0.066 | 26% |
+| education-num × occupation | 0.590 | 0.272 | 46% |
+| education-num × income | 0.324 | 0.157 | 48% |
+| relationship × sex | 0.650 | 0.427 | 66% |
+
+Marginals are good (`univariate=0.939`) and the joint structure is largely absent. The model is
+generating close to independent columns.
+
+**Root cause.** `tabjepa-sample` runs 100% unconditional — every column generated from no context —
+but `all_mask_probability` was `0.10`, so only a tenth of training steps matched that regime. In the
+other 90% the context encoder supplied the cross-column correlations, so the flow was never forced
+to generate them itself. The flow's transformer coupling the residuals is the *only* source of
+cross-column correlation at sampling time, and it was trained mostly on a task that did not need it.
+
+`education × education-num` reads 1.000 in both, but that is manufactured: 10,595 of 20,000 sampled
+rows (**53%**) needed `education_matches_education_num` repaired. The repair overwrote education from
+education-num, so the association is the repair pass's, not the model's. Note the training
+`constraint` metric read ~0.001 the whole run — it is computed on predictor embeddings with real
+context available, which is not the regime the sampler runs in. A near-zero constraint metric and a
+53% violation rate are consistent, not contradictory.
+
+**Changed.** `configs/adult.yaml` masking is now `all_mask_probability: 0.30`,
+`single_target_probability: 0.10`, `group_mask_probability: 0.10`,
+`maximum_random_mask_rate: 1.00`; `lambda_constraint` went from `0.0` to `0.5`. In
+`metadata/adult.yaml`, three columns gained a second relationship group targeting the worst
+collapses — native-country and relationship joined `demographics`, education and education-num
+joined `employment` — and `relationship_top_k` rose from 5 to 6 so the 0.25 same-group floor cannot
+crowd learned associations out of each column's top-k.
+
+**Expect `jepa` to rise on the next run, and do not read that as a regression.** With everything
+masked the context is only the row token, so the predictor's output is identical for every row and
+the JEPA loss on those rows is bounded below by the intrinsic variance of the targets. Tripling the
+share of such rows raises the floor. The metric that matters for generation is the newly-added
+`flow_uncond`.
+
+### B. Boundary mass in numeric sampling — FIXED
+
+Every numeric column was piling 1–4% of its samples onto the exact extremes of the training range:
+
+| column | synthetic at exact max | synthetic at exact min | real vs synthetic mass above p99 |
+|---|---|---|---|
+| fnlwgt | 3.81% | 2.96% | 1.00% vs 4.31% |
+| hours-per-week | 2.71% | 1.31% | 0.64% vs 3.03% |
+| capital-gain | 1.30% | — | 0.80% vs 1.56% |
+| age | 1.19% | 2.74% | 0.88% vs 1.34% |
+
+For `fnlwgt` this single mechanism explains the distribution damage: real std 103,239 against
+synthetic 267,241, real mean 189,247 against 230,308. 3.81% of rows landing on the maximum value of
+1,484,705 adds ~56,000 to the mean on its own. The per-column KS statistic barely notices (0.039,
+`quality_score` 0.969) because the bulk of the distribution is fine — only the tail is destroyed.
+
+**Root cause.** `MixtureLogisticHead.sample` ended with `result.clamp(-1.0, 1.0)`. The quantile
+transform makes every numeric marginal *uniform* on `[-1, 1]`, a hard-edged distribution a smooth
+logistic mixture can only approximate by spilling mass past both edges; clamping collected that
+spill on the two boundary values, and the inverse quantile map turns a boundary spike into the
+column's most extreme observed value. Simulation of a single component at `μ=0.9, s=0.3` puts
+**41.7%** of its draws on the boundary under clamping; even a well-centred `μ=0.0, s=0.4` piles 7.6%.
+
+**Changed.** `models/decoders.py` now samples from the logistic **truncated** to `[-1, 1]`, drawing
+the uniform from `[F(-1), F(1)]` instead. Simulation confirms boundary mass drops to 0.0000% in
+every case tested. The trailing `clamp` is kept as a numerical guard and should now be a no-op.
+
+**This one needs no retraining** — it is sampling-only. Re-run `tabjepa-sample` against the existing
+checkpoint to see the effect in isolation before retraining with the config changes.
+
+**Still open:** the likelihood is untruncated while sampling now is, so the model still *wants* to
+place mass outside the range. Normalizing the NLL by `log(F(1) - F(-1))` would make them consistent;
+a numerically stable form is `logsigmoid(a) + logsigmoid(-b) + log(-expm1(-(a-b)))` with
+`a = (1-μ)/s`, `b = (-1-μ)/s`. That is a training change, so it belongs with item 3.
+
+### C. The flow validation metric was nondeterministic — FIXED
+
+The final `validate` line reported `flow=0.3294` while joint epoch 5 — the same restored weights,
+the same fixed masks — reported `flow=0.3376`. Every other metric matched to four decimals. The
+cause: `ResidualFlow.loss` draws `residual_0` and `time` from the global RNG, so fixing the masks
+(item 10) was not enough to make the flow metric reproducible.
+
+The magnitude matters. That 0.008 spread is *larger* than the epoch-to-epoch differences over the
+last six flow epochs (0.3194, 0.3258, 0.3175, 0.3186, 0.3197, 0.3143), which means
+`flow best_epoch=30` was effectively arbitrary among epochs 25–30. Best-checkpoint selection for the
+flow stage was selecting on noise.
+
+**Changed.** `ResidualFlow.loss` and `TabJEPAFlowModel.flow_loss` accept an optional `generator`;
+`validate` seeds a fresh CPU generator per call from `ValidationSet.noise_seed`. Training still
+passes `None` and stays stochastic, which is correct.
+
+### D. `validate` now reports the unconditional regime — ADDED
+
+Because the curriculum metric is dominated by easy partially-observed rows, it can look healthy
+while unconditional generation is poor — exactly what happened above. `ValidationSet` now carries a
+second all-true mask set, and `validate` reports `decode_uncond` and `flow_uncond` alongside the
+curriculum metrics. The flow stage selects its best epoch on `flow + flow_uncond`, weighting the
+imputation and synthesis regimes equally.
+
+### E. Things that look correct
+
+Stage isolation works: during the flow stage the four backbone metrics were frozen at exactly
+`jepa=0.2277 decode=0.2658 missing=0.0508 constraint=0.0010` for all 30 epochs, confirming both that
+the backbone is genuinely frozen and that `best.restore()` at the end of the representation stage
+put epoch 29's weights back. The `jepa` rise from 0.026 at epoch 3 to a 0.23 plateau is the expected
+signature of representations differentiating — the low early value was the near-collapsed
+initialization, where the target encoder is an exact copy of the online encoder. No train/validation
+divergence anywhere. Privacy screening is clean (zero exact matches, zero duplicate rows).
+
+### F. Two observations worth carrying forward
+
+**The joint stage traded flow quality for decode quality and never recovered.** Flow validation went
+`0.3143` at the end of the flow stage to `0.3502` after one joint epoch, settling at `0.3376` — still
+worse than where it started — while `decode` improved from 0.2658 to 0.2394. This is item 14 showing
+up in the data: the joint stage re-enables dropout on the backbone, so the flow's conditioning
+distribution shifts underneath it. Fixing item 14 should recover the difference.
+
+**`native-country` shows 40 distinct values against the holdout's 35.** That is a holdout-size
+artifact, not a model defect — 3,256 rows do not contain all 41 training categories. Worth
+remembering when reading rare-category metrics.
 
 Six items are done: the three modelling and throughput fixes (1, 2, 17) and the measurement
 apparatus around them (4, 9, 10). The apparatus was deliberately landed second so that everything
 after this point can be evaluated rather than argued about. Nothing further should be changed until
 the re-baseline below has been run.
 
-**Step 0 — run the tests.** Nothing landed on 2026-08-16 was executed. `.venv` contains macOS
-binaries, torch was not importable from the review environment, so verification was `py_compile`
-plus numeric simulation of the masking branches, the LR schedule, and the early-stopping tracker.
-Run `pytest` and a smoke train before trusting any of it:
+The first clean baseline is in (see the run analysis above). The reference numbers to beat, all
+measured against `artifacts/adult/holdout.csv`:
+
+| metric | baseline | note |
+|---|---|---|
+| overall_quality | 0.882 | |
+| univariate_fidelity | 0.939 | marginals are already good |
+| **association retention (real > 0.2)** | **52%** | the real headline; not in the JSON, compute it |
+| detection roc_auc | 0.665 | lower is better; 0.5 is indistinguishable |
+| utility_relative | 0.941 | |
+| education repair rate | 53% | 10,595 of 20,000 rows |
+| fnlwgt std ratio | 2.59× | 267,241 synthetic vs 103,239 real |
+
+Note that `associations.quality_score` in the JSON (0.919) is not a useful headline — it averages
+over a mostly-empty matrix. Compute retention over the pairs that carry structure instead.
+
+**Step 1 — isolate the sampling fix (no retraining).** Change B is sampling-only, so run it against
+the *existing* checkpoint first to measure it on its own:
 
 ```bash
-pytest
-tabjepa-train --config configs/adult-smoke.yaml
+tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
+  --output outputs/adult-synthetic-truncated.csv
+tabjepa-evaluate --real artifacts/adult/holdout.csv \
+  --generated outputs/adult-synthetic-truncated.csv \
+  --metadata metadata/adult.yaml --output outputs/eval-truncated.json
 ```
 
-The smoke run should print per-epoch lines in the new `... | validation ...` format, emit
-`artifacts/adult-smoke/holdout.csv`, and finish without touching early stopping (patience is 0 in
-that config).
+Expect `fnlwgt`, `capital-gain`, and `hours-per-week` std ratios to move toward 1.0 and
+`detection_quality` to improve — a logistic-regression detector finds a 3.8% spike at a single
+extreme value very easily. Association retention should be unchanged; that is a training problem.
 
-**Step 1 — re-baseline.** `artifacts/adult/checkpoint.pt` and `artifacts/adult/preview.csv` predate
-every change and should be regenerated. Do not compare anything across the 2026-08-16 boundary:
-item 1 changed the meaning of `decode`, item 2 changed the meaning of `flow`, item 17 changed RNG
-consumption, and item 10 changed which epoch's weights get saved. Expect `decode` to be
-substantially higher than the old numbers — that is item 1 working as intended, not a regression.
-
-Then produce the first honest evaluation:
+**Step 2 — retrain with the config and metadata changes.**
 
 ```bash
 tabjepa-train --config configs/adult.yaml
@@ -878,39 +1024,54 @@ tabjepa-evaluate --real artifacts/adult/holdout.csv \
   --metadata metadata/adult.yaml --output outputs/adult-evaluation.json
 ```
 
-Record that JSON. It is the first number in this project that is not contaminated, and everything
-below should be measured against it.
+The run is longer now (40/60/10 epochs against 30/30/5). What to watch:
 
-One caveat on that sampling command: item 7 is still open, so a batch-wide constraint rejection
+- **`flow_uncond`** is the new metric that tracks generation quality. It is the one to judge the
+  masking change by; `flow` alone will look worse simply because the mask distribution got harder.
+- **`jepa` will rise.** Expected, explained in the run analysis. Not a regression.
+- **Early stopping** should now be reachable. If a stage stops well short of its budget, the budget
+  is right; if every stage runs to the end again, raise them further.
+- **The education repair rate** in the `tabjepa-sample` line is the cheapest read on whether
+  `lambda_constraint: 0.5` worked. It should fall well below 53%.
+
+One caveat on the sampling commands: item 7 is still open, so a batch-wide constraint rejection
 would discard all 20,000 rows at once. Unconditional synthesis should be safe — with no immutable
 condition cells, the repair pass at `constraints.py:99-129` can always resolve Adult's two declared
 constraints — but if `tabjepa-sample` raises `ConstraintViolationError`, generate in smaller batches
 until item 7 lands rather than raising `--max-rejection-attempts`.
 
-**Step 2 — read the validation curves.** The per-epoch output now tells you things it could not
-before. Three specific things to look for:
-
-- Does any stage hit early stopping? If the representation stage stops well before epoch 30, the
-  30/30/5 epoch budget in `configs/adult.yaml` is miscalibrated.
-- Does validation `flow` diverge from training `flow`? The flow stage has the largest parameter
-  count and no data augmentation beyond masking, so it is the most likely to overfit.
-- Does validation `jepa` fall toward zero while `decode` stagnates? That is the collapse signature,
-  and it is the trigger for item 11.
-
 **Step 3 — the next modelling changes, in this order.**
 
-1. **Item 11** — collapse diagnostics on the JEPA branch. Cheap, and step 2 may already have made
-   it urgent.
-2. **Item 3** — discretized logistic likelihood. The largest remaining modelling defect, and the
-   one most likely to matter for `capital-gain` / `capital-loss` on Adult. Now measurable: watch
-   univariate fidelity for those two columns specifically in the evaluation JSON.
-3. **Item 12** — the `joint_losses` refactor. Halves joint-stage cost and removes the dropout
-   inconsistency between the JEPA and flow conditioning.
-4. **Item 13** — detach `predicted` in the flow's residual target.
-5. **Item 15** — dedicated learned mask embedding, so masked cells stop encoding as the median.
-6. **Item 2's leftover** — per-column time sampling in the flow loss.
-7. **Item 4's leftover** — a genuine three-way split. `holdout.csv` is currently a validation set
+1. **Item 14, promoted to the top** — the run showed the joint stage actively degrading the flow
+   (0.3143 → 0.3376, never recovering) because it re-enables dropout on the backbone. Cheapest fix
+   is `model.train()` followed by `model.jepa.online_encoder.eval()` in `train_joint`. Do this
+   before spending more epochs there.
+2. **Item 3** — discretized logistic likelihood, now with the truncation normalizer from change B
+   folded in. The largest remaining modelling defect: `hours-per-week` has the worst per-column
+   score in the run (0.847, KS 0.153) because the spike at 40 cannot be represented by a continuous
+   density, and the same mechanism blunts `capital-gain` and `capital-loss`.
+3. **Item 11** — collapse diagnostics on the JEPA branch. The plateau at 0.23 looks like a healthy
+   equilibrium rather than collapse, but with `all_mask_probability` tripled the branch is under new
+   pressure and this is the instrument that would tell you.
+4. **Item 12** — the `joint_losses` refactor. The run confirms the cost estimate: joint epochs took
+   20.0s against 13.0s for representation plus 5.8s for flow, almost exactly the sum.
+5. **Item 13** — detach `predicted` in the flow's residual target.
+6. **Item 15** — dedicated learned mask embedding, so masked cells stop encoding as the median.
+   This matters more now: at `all_mask_probability: 0.30`, nearly a third of rows have *every*
+   numeric cell encoding as its column median.
+7. **Item 2's leftover** — per-column time sampling in the flow loss.
+8. **Item 4's leftover** — a genuine three-way split. `holdout.csv` is currently a validation set
    doing double duty as a test set, which mildly optimistically biases any number selected on it.
+9. **New — honor `derived_from`.** `metadata/adult.yaml` declares `education-num` as
+   `role: derived, derived_from: education`, but `MODELED_ROLES` in `data/metadata.py:21` includes
+   `derived`, so it is modelled as an ordinary independent column and `derived_from` is parsed and
+   never read. The model spends capacity learning a deterministic lookup, gets it wrong half the
+   time, and the repair pass cleans up. Reconstructing derived columns from their mapping after
+   sampling would guarantee consistency and free capacity. The metadata contract is already correct;
+   only the code ignores it.
+10. **New — a `--real` guard in `tabjepa-evaluate`.** Nothing stops someone passing
+    `data/adults.csv` again. If the checkpoint is available, compare the reference file's row count
+    and content hash against the persisted split and warn on overlap.
 
 **In parallel, independent of the training work.** Items 5, 6, 7, and 8 are all in the
 constraint/imputation path and touch no shared code with the above. Item 7 (batch-wide rejection
