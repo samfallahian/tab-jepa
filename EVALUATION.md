@@ -8,11 +8,21 @@ Evaluation is intentionally multi-dimensional. A high marginal-distribution scor
 does not imply that relationships, predictive usefulness, constraints, or privacy
 are acceptable, so the JSON report preserves each result separately.
 
+## Choosing the reference file
+
+Use held-out rows. `tabjepa-train` writes `holdout.csv` alongside the checkpoint
+containing exactly the validation split, and records the split indices in the
+checkpoint under `split`. Passing the full source CSV as `--real` scores the
+candidate against rows the generator was trained on, which inflates univariate and
+association fidelity, distorts the real-vs-generated detector, and measures target
+utility on memorized data. None of the numbers below are comparable with published
+baselines unless the reference is held out.
+
 ## Synthetic data
 
 ```bash
 tabjepa-evaluate \
-  --real data/adults.csv \
+  --real artifacts/adult/holdout.csv \
   --generated outputs/adult-synthetic.csv \
   --metadata metadata/adult.yaml \
   --output outputs/adult-evaluation.json

@@ -209,11 +209,18 @@ Compare any generated CSV with real reference data using the same metadata contr
 
 ```bash
 tabjepa-evaluate \
-  --real data/adults.csv \
+  --real artifacts/adult/holdout.csv \
   --generated outputs/adult-synthetic.csv \
   --metadata metadata/adult.yaml \
   --output outputs/adult-evaluation.json
 ```
+
+`tabjepa-train` writes `holdout.csv` next to the checkpoint: it is the validation
+split, and it is the only rows the generator has never seen. Evaluating against
+`data/adults.csv` instead scores synthetic data against the training set, which
+inflates fidelity and association scores, makes the real-vs-generated detector
+easier than it should be, and tests target utility on memorized rows. The exact
+split is also recorded in the checkpoint under `split`.
 
 The JSON report keeps univariate fidelity, mixed-type associations, a cross-validated
 real-vs-generated detector, target utility, constraint validity, and exact-match
