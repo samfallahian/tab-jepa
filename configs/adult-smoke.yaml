@@ -55,10 +55,14 @@ training:
   # generates rows, so it is worth keeping in the smoke run rather than disabling.
   association_rows: 64
   association_flow_steps: 4
+  association_refinement_rounds: 1
   lambda_association: 0.0
 
 sampling:
   flow_steps: 4
+  # One round, so the smoke run exercises the refinement path and the placeholder
+  # guard that the items 23/24 interaction bug slipped through.
+  refinement_rounds: 1
 
 output:
   directory: artifacts/adult-smoke

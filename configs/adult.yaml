@@ -94,18 +94,26 @@ training:
   # epoch and score its association matrix against the validation split's, giving
   # `assoc_error` and `assoc_retention` in the log.
   #
-  # Cost: one flow integration per epoch, which is why the row count and step count are
-  # far below the 20,000 rows at 128 steps a real evaluation uses. The level therefore is
-  # not comparable to `scripts/association_retention.py`; the trend across epochs is.
+  # Cost: (association_refinement_rounds + 1) flow integrations per epoch, which is why
+  # the row count and step count are far below the 20,000 rows at 128 steps a real
+  # evaluation uses. The level is therefore not comparable to
+  # `scripts/association_retention.py`; the trend across epochs is.
   # Set association_rows: 0 to turn the diagnostic off.
   association_rows: 2000
   association_flow_steps: 32
-  # Weight of `assoc_error` in best-epoch selection. Zero deliberately: the diagnostic
-  # has to be shown to track sampled retention before anything selects on it. Compare a
-  # run's per-epoch curve against scripts/association_retention.py on the sampled output,
-  # and if they move together, 1.0 is worth roughly 3% of the score -- enough to break
-  # ties without overriding reconstruction.
-  lambda_association: 0.0
+  # Match the sampler, or the diagnostic measures a configuration nobody ships:
+  # refinement moved the sampled association error from 0.126 to 0.079 on run 8's
+  # checkpoint. Each round is another flow integration per epoch; defaults to
+  # sampling.refinement_rounds when unset.
+  association_refinement_rounds: 2
+  # Weight of `assoc_error` in best-epoch selection. **Armed** on run 8's evidence: across
+  # its joint stage assoc_error rose 0.1411 -> 0.1472 and assoc_retention fell 58.3% ->
+  # 56.4% while decode_numeric_uncond and flow_uncond both improved, so selection picked
+  # best_epoch=26 over an epoch 1 with better joint structure. That is the disagreement
+  # this term exists to break. Deliberately small -- roughly 2% of the score at the
+  # current magnitude -- so a wrong proxy costs a tie-break rather than a run. Set to 0.0
+  # to go back to reconstruction-only selection.
+  lambda_association: 1.0
 
 sampling:
   # Raised from 32 on measured evidence, not intuition. Sweeping the same
@@ -118,20 +126,23 @@ sampling:
   # slightly by 512, so 128 is the knee. Sampling is cheap relative to training.
   flow_steps: 128
   # Re-decode the generated cells in N passes, each conditioned on the values the other
-  # passes produced. Off by default because it has not been measured yet -- the same
-  # standard flow_steps was held to. It is the only remaining lever aimed at the one
-  # metric that has not moved in five runs: association retention has sat at 65% while
-  # marginals, detection and utility all reached near-real. Test it on an existing
-  # checkpoint, no retraining needed:
-  #   for R in 0 2 4; do
-  #     tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
-  #       --refinement-rounds $R --output outputs/refine-$R.csv
-  #     tabjepa-evaluate --real artifacts/adult/holdout.csv --generated outputs/refine-$R.csv \
-  #       --metadata metadata/adult.yaml --output outputs/eval-refine-$R.json
-  #   done
-  # Then compute retention over the pairs with real association > 0.2. Sampling cost is
-  # (rounds + 1) flow integrations; 2-4 is the useful range.
-  refinement_rounds: 0
+  # passes produced. Raised from 0 on measured evidence, on one fixed checkpoint with the
+  # guard metrics checked -- the same bar flow_steps had to clear:
+  #
+  #   rounds |  retention | univariate | roc_auc | utility | overall
+  #        0 |      62.3% |     0.9638 |  0.5940 |  0.9701 |  0.9286
+  #        2 |      75.4% |     0.9603 |  0.5936 |  0.9720 |  0.9326
+  #        4 |      75.7% |     0.9596 |  0.5893 |  0.9687 |  0.9349
+  #
+  # +13.1 points of association retention against a sampling noise band of ±1.1%, for
+  # -0.0035 of univariate fidelity, with detection and utility flat. Two rounds is the
+  # knee: four buys 0.3 points of retention -- inside the noise band -- for two more flow
+  # integrations. Cost is (rounds + 1) integrations per sample.
+  #
+  # The first attempt at this measured far worse because of a bug, not the method: an
+  # un-drawn derived cell was being fed back as observed context (see item 23). If you
+  # change either refinement or derived-column handling, re-read that entry first.
+  refinement_rounds: 2
 
 output:
   directory: artifacts/adult
