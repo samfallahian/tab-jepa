@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -121,28 +121,33 @@ def synthesize(
     engine = ConstraintEngine(preprocessor.schema)
     support = engine.encoded_support(batch.encoded, batch.mask, preprocessor)
     support_tensors = _support_tensors(support, device)
-    for attempt in range(max_rejection_attempts + 1):
+
+    def draw(pending: np.ndarray) -> pd.DataFrame:
+        row_index = torch.from_numpy(pending).to(device)
         sampled_values, sampled_states = model.sample_conditional(
-            values, states, condition_mask, flow_steps, **support_tensors
+            values[row_index],
+            states[row_index],
+            condition_mask[row_index],
+            flow_steps,
+            **_slice_support(support_tensors, row_index),
         )
-        sampled = EncodedTable(
-            sampled_values.cpu().numpy().astype(np.float32),
-            sampled_states.cpu().numpy().astype(np.int64),
-            tuple(preprocessor.schema.column_names),
+        return _decode_samples(preprocessor, sampled_values, sampled_states)
+
+    def repair(drawn: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
+        repaired, _ = engine.validate_and_repair(
+            drawn,
+            immutable_columns=batch.frame.columns,
+            reject_unresolved=False,
         )
-        frame = preprocessor.inverse_transform(sampled)
-        try:
-            frame, report = engine.validate_and_repair(
-                frame,
-                immutable_columns=batch.frame.columns,
-                reject_unresolved=True,
-            )
-        except ConstraintViolationError:
-            if attempt == max_rejection_attempts:
-                raise
-            continue
-        report = replace(report, rejection_attempts=attempt)
-        break
+        return repaired
+
+    frame, report = _resample_failing_rows(
+        engine,
+        len(batch.mask),
+        max_rejection_attempts,
+        draw,
+        repair,
+    )
     # Assignment is deliberately last as a defense against future repair rules that
     # do not yet understand immutable columns.
     for name in batch.frame.columns:
@@ -228,34 +233,40 @@ def impute(
         support.mask & (support.states != int(ValueState.OBSERVED))
     ).to(device)
     immutable_cells = pd.DataFrame(batch.mask, columns=preprocessor.schema.column_names)
-    for attempt in range(max_rejection_attempts + 1):
+
+    def draw(pending: np.ndarray) -> pd.DataFrame:
+        row_index = torch.from_numpy(pending).to(device)
+        row_condition = condition_mask[row_index]
         sampled_values, sampled_states = model.sample_conditional(
-            values, states, condition_mask, flow_steps, **support_tensors
+            values[row_index],
+            states[row_index],
+            row_condition,
+            flow_steps,
+            **_slice_support(support_tensors, row_index),
         )
         # A decoder always samples a value, even when its missingness head also
         # samples natural missingness. Imputation consumes that sampled value unless
         # a hard support rule explicitly requires structural missingness.
         sampled_states = sampled_states.masked_fill(
-            ~condition_mask & ~forced_missing, int(ValueState.OBSERVED)
+            ~row_condition & ~forced_missing[row_index], int(ValueState.OBSERVED)
         )
-        sampled = EncodedTable(
-            sampled_values.cpu().numpy().astype(np.float32),
-            sampled_states.cpu().numpy().astype(np.int64),
-            tuple(preprocessor.schema.column_names),
+        return _decode_samples(preprocessor, sampled_values, sampled_states)
+
+    def repair(drawn: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
+        repaired, _ = engine.validate_and_repair(
+            drawn,
+            immutable_cells=immutable_cells.iloc[pending].reset_index(drop=True),
+            reject_unresolved=False,
         )
-        frame = preprocessor.inverse_transform(sampled)
-        try:
-            frame, report = engine.validate_and_repair(
-                frame,
-                immutable_cells=immutable_cells,
-                reject_unresolved=True,
-            )
-        except ConstraintViolationError:
-            if attempt == max_rejection_attempts:
-                raise
-            continue
-        report = replace(report, rejection_attempts=attempt)
-        break
+        return repaired
+
+    frame, report = _resample_failing_rows(
+        engine,
+        len(batch.mask),
+        max_rejection_attempts,
+        draw,
+        repair,
+    )
     frame = frame.where(~immutable_cells, batch.frame)
     frame.index = batch.index
     return frame, report
@@ -311,6 +322,102 @@ def complete_rows(
     return CompletionResult(completed, uncertainty, report)
 
 
+def _accumulate_violations(
+    totals: dict[str, int],
+    masks: Mapping[str, pd.Series],
+    keep: np.ndarray,
+) -> None:
+    for name, mask in masks.items():
+        selected = mask.to_numpy(dtype=np.bool_, na_value=False) & keep
+        totals[name] = totals.get(name, 0) + int(selected.sum())
+
+
+def _resample_failing_rows(
+    engine: ConstraintEngine,
+    row_count: int,
+    max_rejection_attempts: int,
+    draw: Callable[[np.ndarray], pd.DataFrame],
+    repair: Callable[[pd.DataFrame, np.ndarray], pd.DataFrame],
+) -> tuple[pd.DataFrame, ConstraintReport]:
+    """Draw rows, keep the ones that satisfy every hard constraint, redraw the rest.
+
+    Rejection used to be all-or-nothing over the batch: one unrepairable row threw
+    away every other row and the whole flow integration with it. Because rows are
+    generated independently -- ``flow.sample`` starts from ``torch.randn_like`` and
+    the decoder draws per row -- batch acceptance is ``p ** rows``, so at a very
+    good per-row validity of 0.999 a 10,000-row request succeeds about 4.5e-5 of the
+    time. The feature was unusable at realistic row counts for reasons that had
+    nothing to do with model quality.
+
+    Independence is also what makes per-row acceptance unbiased: conditioning on
+    validity factorizes across rows, so keeping a valid row and redrawing its
+    neighbour samples from exactly the same distribution as redrawing both.
+
+    ``draw`` receives the positional indices still outstanding and returns their
+    freshly sampled rows in domain space; ``repair`` receives those rows plus the
+    same indices, so it can restrict itself to the matching immutable cells. The
+    reported counts cover the rows that were ultimately accepted, plus the leftovers
+    on the failure path -- a discarded draw is not a property of the output.
+    """
+
+    hard_names = engine.hard_constraint_names()
+    pending = np.arange(row_count)
+    accepted_indices: list[np.ndarray] = []
+    accepted_frames: list[pd.DataFrame] = []
+    before_totals: dict[str, int] = {}
+    after_totals: dict[str, int] = {}
+    attempts = 0
+
+    def report(unresolved: dict[str, int]) -> ConstraintReport:
+        return ConstraintReport(
+            rows=row_count,
+            violations_before_repair=dict(before_totals),
+            violations_after_repair=dict(after_totals),
+            repairs={
+                name: max(0, count - after_totals.get(name, 0))
+                for name, count in before_totals.items()
+            },
+            unresolved_hard_violations=unresolved,
+            rejection_attempts=attempts,
+        )
+
+    for attempt in range(max_rejection_attempts + 1):
+        attempts = attempt
+        drawn = draw(pending)
+        before_masks = engine.violation_masks(drawn)
+        repaired = repair(drawn, pending)
+        after_masks = engine.violation_masks(repaired)
+        failing = engine.hard_violation_rows(after_masks, len(pending))
+        keep = ~failing
+        if keep.any():
+            _accumulate_violations(before_totals, before_masks, keep)
+            _accumulate_violations(after_totals, after_masks, keep)
+            accepted_indices.append(pending[keep])
+            accepted_frames.append(repaired.loc[keep].reset_index(drop=True))
+        pending = pending[failing]
+        if pending.size == 0:
+            break
+
+    if pending.size:
+        _accumulate_violations(before_totals, before_masks, failing)
+        _accumulate_violations(after_totals, after_masks, failing)
+        unresolved: dict[str, int] = {}
+        for name in hard_names:
+            mask = after_masks.get(name)
+            if mask is None:
+                continue
+            count = int((mask.to_numpy(dtype=np.bool_, na_value=False) & failing).sum())
+            if count:
+                unresolved[name] = count
+        raise ConstraintViolationError(report(unresolved))
+
+    frame = pd.concat(accepted_frames, ignore_index=True)
+    frame.index = pd.Index(np.concatenate(accepted_indices))
+    frame = frame.sort_index()
+    frame.index = pd.RangeIndex(row_count)
+    return frame, report({})
+
+
 def _condition_frame(
     conditions: Mapping[str, Any] | pd.DataFrame | None,
     rows: int | None,
@@ -344,6 +451,40 @@ def _support_tensors(
             for index, allowed in support.categorical_allowed.items()
         },
     }
+
+
+def _slice_support(support: dict[str, object], rows: torch.Tensor) -> dict[str, object]:
+    """Restrict the encoded constraint support to a subset of rows.
+
+    Every tensor handed to ``sample_conditional`` is indexed by row, so resampling a
+    failing subset means re-slicing all of them together.
+    """
+
+    sliced: dict[str, object] = {}
+    for name in ("support_values", "support_states", "support_mask"):
+        tensor = support[name]
+        assert isinstance(tensor, torch.Tensor)
+        sliced[name] = tensor[rows]
+    allowed = support["categorical_allowed"]
+    assert isinstance(allowed, dict)
+    sliced["categorical_allowed"] = {
+        index: tensor[rows] for index, tensor in allowed.items()
+    }
+    return sliced
+
+
+def _decode_samples(
+    preprocessor: TabularPreprocessor,
+    sampled_values: torch.Tensor,
+    sampled_states: torch.Tensor,
+) -> pd.DataFrame:
+    return preprocessor.inverse_transform(
+        EncodedTable(
+            sampled_values.cpu().numpy().astype(np.float32),
+            sampled_states.cpu().numpy().astype(np.int64),
+            tuple(preprocessor.schema.column_names),
+        )
+    )
 
 
 def _sampling_device(

@@ -7,12 +7,15 @@ import pandas as pd
 import pytest
 import torch
 
+from tabjepa.constraints import ConstraintEngine, ConstraintViolationError
 from tabjepa.data.metadata import DatasetMetadata
 from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.masking import MaskingConfig, MaskSampler
+from tabjepa.models.decoders import MixtureLogisticHead
 from tabjepa.models.model import TabJEPAFlowModel
-from tabjepa.schema import ValueState
+from tabjepa.schema import DatasetSchema, FeatureKind, FeatureSpec, ValueState
 from tabjepa.synthesis import (
+    _resample_failing_rows,
     _sampling_device,
     complete_rows,
     encode_conditions,
@@ -71,9 +74,19 @@ def test_model_losses_backward_and_sample(
     mask = MaskSampler(schema, MaskingConfig()).sample(values)
 
     representation = model.representation_losses(values, states, mask)
-    assert set(representation) == {"jepa", "decode", "missing", "constraint"}
+    assert set(representation) == {
+        "jepa",
+        "decode_numeric",
+        "decode_categorical",
+        "missing",
+        "constraint",
+    }
     assert torch.isfinite(representation["constraint"])
     assert representation["constraint"] >= 0
+    # Both families are now negative log *probabilities*, so neither can go below
+    # zero and cancel the other out.
+    assert representation["decode_numeric"] >= 0
+    assert representation["decode_categorical"] >= 0
     representation_total = sum(representation.values())
     assert torch.isfinite(representation_total)
     representation_total.backward()
@@ -88,6 +101,119 @@ def test_model_losses_backward_and_sample(
     assert sampled_values.shape == (3, len(schema.features))
     assert sampled_states.shape == sampled_values.shape
     assert np.isfinite(sampled_values.numpy()).all()
+
+
+def test_collapse_diagnostics_are_reported_on_request(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    encoded = preprocessor.transform(adult_frame)
+    values = torch.from_numpy(encoded.values)
+    states = torch.from_numpy(encoded.states)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    ).eval()
+    mask = torch.ones_like(states, dtype=torch.bool)
+
+    with torch.no_grad():
+        metrics = model.representation_losses(values, states, mask, diagnostics=True)
+
+    assert {"target_std", "target_rank"} <= set(metrics)
+    assert metrics["target_std"] > 0
+    # Effective rank lives in [1, embedding_dim] for anything that has not collapsed.
+    assert 1.0 <= float(metrics["target_rank"]) <= _model_config()["embedding_dim"]
+
+
+def test_numeric_bins_tile_the_encoded_axis_and_bound_the_loss(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """The decode bin of one knot must end exactly where the next one starts.
+
+    Overlapping bins would let a broad mixture component cover a tied value and its
+    neighbours at once, which removes the incentive to reproduce the tie's mass --
+    the whole point of the discretized likelihood. Non-overlap also keeps every bin
+    probability at or below one, which is what bounds the loss below by zero.
+    """
+
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    knots = torch.from_numpy(preprocessor.encoded_quantile_knots("hours-per-week"))
+    head = MixtureLogisticHead(8, 3, zero_inflated=False, quantile_knots=knots)
+
+    lower, upper = head.bin_edges(knots.float())
+
+    assert torch.allclose(upper[:-1], lower[1:], atol=1e-6)
+    assert float(lower[0]) == pytest.approx(-1.0)
+    assert float(upper[-1]) == pytest.approx(1.0)
+
+    generator = torch.Generator().manual_seed(11)
+    hidden = torch.randn((knots.numel(), 8), generator=generator) * 3.0
+    losses = head.negative_log_likelihood(hidden, knots.float(), zero_value=0.0)
+
+    assert torch.isfinite(losses).all()
+    assert float(losses.min()) >= 0.0
+
+
+def _rejection_schema() -> DatasetSchema:
+    return DatasetSchema(
+        name="toy",
+        features=(
+            FeatureSpec(name="tag", kind=FeatureKind.COUNT, lower=0, upper=10**9),
+            FeatureSpec(name="c", kind=FeatureKind.CATEGORICAL, categories=("A", "B")),
+        ),
+        constraints=(),
+    )
+
+
+def _repair_with(engine: ConstraintEngine):
+    def repair(drawn: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
+        repaired, _ = engine.validate_and_repair(drawn, reject_unresolved=False)
+        return repaired
+
+    return repair
+
+
+def test_rejection_sampling_keeps_valid_rows_and_redraws_only_the_failures() -> None:
+    engine = ConstraintEngine(_rejection_schema())
+    generator = np.random.default_rng(3)
+    drawn_sizes: list[int] = []
+
+    def draw(pending: np.ndarray) -> pd.DataFrame:
+        drawn_sizes.append(len(pending))
+        # "bad" is outside the declared support, so no repair rule can fix it.
+        category = generator.choice(["A", "bad"], size=len(pending), p=[0.75, 0.25])
+        return pd.DataFrame({"tag": pd.array(pending, dtype="Int64"), "c": category})
+
+    frame, report = _resample_failing_rows(engine, 400, 10, draw, _repair_with(engine))
+
+    assert len(frame) == 400
+    # Every row is back in its original position, and no invalid row survived.
+    assert frame["tag"].tolist() == list(range(400))
+    assert set(frame["c"]) == {"A"}
+    assert not report.unresolved_hard_violations
+    assert report.rejection_attempts == len(drawn_sizes) - 1
+    assert drawn_sizes[0] == 400
+    # The failing subset shrinks; the old behaviour redrew all 400 every time.
+    assert all(
+        later < earlier for earlier, later in zip(drawn_sizes, drawn_sizes[1:], strict=True)
+    )
+
+
+def test_rejection_sampling_reports_the_rows_it_could_not_resolve() -> None:
+    engine = ConstraintEngine(_rejection_schema())
+
+    def draw(pending: np.ndarray) -> pd.DataFrame:
+        # Odd rows are permanently invalid, so no attempt budget can rescue them.
+        category = np.where(np.asarray(pending) % 2 == 0, "A", "bad")
+        return pd.DataFrame({"tag": pd.array(pending, dtype="Int64"), "c": category})
+
+    with pytest.raises(ConstraintViolationError) as captured:
+        _resample_failing_rows(engine, 10, 2, draw, _repair_with(engine))
+
+    report = captured.value.report
+    assert report.rows == 10
+    assert report.unresolved_hard_violations == {"c_support": 5}
+    assert report.rejection_attempts == 2
 
 
 def test_adult_partial_column_conditional_synthesis_preserves_conditions(

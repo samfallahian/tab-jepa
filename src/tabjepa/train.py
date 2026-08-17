@@ -160,12 +160,33 @@ class _BestWeights:
             self.model.load_state_dict(self._state)
 
 
+def _decode_weights(config: dict) -> tuple[float, float]:
+    """Weights for the numeric and categorical reconstruction terms.
+
+    They are separate knobs because they are separate likelihood families. Both
+    default to ``lambda_decode``, which is now a defensible default: the numeric
+    head evaluates a discretized probability rather than a continuous density, so
+    both terms are non-negative and measured in nats. Note the total decode weight
+    is the *sum* of the two, so it is roughly twice what a single ``lambda_decode``
+    applied to a pooled column mean used to contribute -- rebalance here rather
+    than by editing the loss if that matters.
+    """
+
+    base = float(config["lambda_decode"])
+    return (
+        float(config.get("lambda_decode_numeric", base)),
+        float(config.get("lambda_decode_categorical", base)),
+    )
+
+
 def _weighted_representation_loss(losses: dict[str, torch.Tensor], config: dict) -> torch.Tensor:
     """The representation *training* objective. See ``_generation_score`` for selection."""
 
+    numeric_weight, categorical_weight = _decode_weights(config)
     return (
         float(config["lambda_jepa"]) * losses["jepa"]
-        + float(config["lambda_decode"]) * losses["decode"]
+        + numeric_weight * losses["decode_numeric"]
+        + categorical_weight * losses["decode_categorical"]
         + float(config["lambda_missing"]) * losses["missing"]
         + float(config.get("lambda_constraint", 0.0)) * losses["constraint"]
     )
@@ -187,8 +208,10 @@ def _generation_score(metrics: dict[str, float], config: dict) -> float:
     what the sampler actually needs and decreases monotonically.
     """
 
+    numeric_weight, categorical_weight = _decode_weights(config)
     return (
-        float(config["lambda_decode"]) * metrics["decode_uncond"]
+        numeric_weight * metrics["decode_numeric_uncond"]
+        + categorical_weight * metrics["decode_categorical_uncond"]
         + float(config["lambda_missing"]) * metrics["missing_uncond"]
         + float(config.get("lambda_constraint", 0.0)) * metrics["constraint_uncond"]
     )
@@ -356,6 +379,17 @@ def train_joint(
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
     for epoch in range(1, epochs + 1):
         model.train()
+        # The flow was fitted against a *deterministic* backbone: ``train_flow``
+        # puts jepa and the decoder in eval mode, so ``predicted``, ``queries`` and
+        # ``memory`` carry no dropout noise. Calling ``model.train()`` alone here
+        # re-enables dropout on the online encoder and predictor, which shifts the
+        # flow's conditioning distribution underneath it. That degraded
+        # ``flow_uncond`` in three consecutive runs and never recovered
+        # (0.3143 -> 0.3376, 0.1817 -> 0.2202, 0.2443 -> 0.2763). Matching the
+        # flow stage's convention keeps one distribution across both stages; the
+        # backbone still receives gradient, it just stops being stochastic.
+        model.jepa.eval()
+        model.decoder.eval()
         metrics: list[dict[str, float]] = []
         started = time.monotonic()
         for values, states in loader:
@@ -398,6 +432,7 @@ def _score_masks(
     validation: ValidationSet,
     masks: tuple[torch.Tensor, ...],
     device: torch.device,
+    diagnostics: bool = False,
 ) -> dict[str, float]:
     generator = torch.Generator()
     generator.manual_seed(validation.noise_seed)
@@ -405,7 +440,9 @@ def _score_masks(
     for (values, states), mask in zip(validation.loader, masks, strict=True):
         values, states = values.to(device), states.to(device)
         target_mask = mask.to(device)
-        representation = model.representation_losses(values, states, target_mask)
+        representation = model.representation_losses(
+            values, states, target_mask, diagnostics=diagnostics
+        )
         flow = model.flow_loss(
             values, states, target_mask, backbone_grad=False, generator=generator
         )
@@ -424,12 +461,24 @@ def validate(
     validation: ValidationSet,
     device: torch.device,
 ) -> dict[str, float]:
-    """Score the curriculum regime, plus the unconditional regime for generation."""
+    """Score the curriculum regime, plus the unconditional regime for generation.
+
+    ``target_std`` and ``target_rank`` are collapse diagnostics on the EMA target
+    branch and are reported for the curriculum regime only: the target encoder
+    always sees the full row, so the two regimes differ only in which positions are
+    selected and a second copy of the statistic would say the same thing.
+    """
 
     model.eval()
-    metrics = _score_masks(model, validation, validation.masks, device)
+    metrics = _score_masks(model, validation, validation.masks, device, diagnostics=True)
     unconditional = _score_masks(model, validation, validation.unconditional_masks, device)
-    for name in ("decode", "missing", "constraint", "flow"):
+    for name in (
+        "decode_numeric",
+        "decode_categorical",
+        "missing",
+        "constraint",
+        "flow",
+    ):
         metrics[f"{name}_uncond"] = unconditional[name]
     return metrics
 

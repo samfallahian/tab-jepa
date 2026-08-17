@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -129,7 +129,7 @@ class ConstraintEngine:
 
         after_masks = self.violation_masks(repaired)
         after = {name: int(mask.sum()) for name, mask in after_masks.items()}
-        hard_names = self._hard_constraint_names()
+        hard_names = self.hard_constraint_names()
         unresolved = {name: count for name, count in after.items() if name in hard_names and count}
         report = ConstraintReport(
             rows=len(repaired),
@@ -305,7 +305,24 @@ class ConstraintEngine:
             categorical_allowed=categorical_allowed,
         )
 
-    def _hard_constraint_names(self) -> set[str]:
+    def hard_violation_rows(self, masks: Mapping[str, pd.Series], rows: int) -> np.ndarray:
+        """Reduce per-constraint row masks to one row mask over *hard* constraints.
+
+        Public because rejection sampling is per row, not per batch: rows are drawn
+        independently, so a caller needs to know *which* rows to redraw rather than
+        only whether the batch as a whole is clean. Takes the masks from
+        :meth:`violation_masks` rather than a frame so a caller that also needs the
+        per-constraint counts does not pay for them twice.
+        """
+
+        failing = np.zeros(rows, dtype=np.bool_)
+        for name in self.hard_constraint_names():
+            mask = masks.get(name)
+            if mask is not None:
+                failing |= mask.to_numpy(dtype=np.bool_, na_value=False)
+        return failing
+
+    def hard_constraint_names(self) -> set[str]:
         names: set[str] = set()
         for feature in self.schema.features:
             if not feature.nullable:

@@ -14,12 +14,129 @@ from tabjepa.schema import DatasetSchema, ValueState
 
 
 class MixtureLogisticHead(nn.Module):
-    def __init__(self, embedding_dim: int, components: int, zero_inflated: bool):
+    """A mixture of logistics, discretized and truncated to the encoded range.
+
+    The head used to evaluate a *continuous* density at the target point. Two
+    things went wrong with that. A density has no lower bound, so numeric columns
+    could contribute arbitrarily negative loss and cancel the strictly positive
+    cross-entropy of every categorical column, making the aggregate ``decode``
+    number uninformative and weakening the categorical gradient. And a continuous
+    density cannot represent a point mass, while the encoded axis is full of them:
+    the quantile transform maps every tied raw value to a single encoded point, so
+    Adult's ``hours-per-week`` has 46.7% of its mass on one coordinate and
+    ``capital-gain`` has a top-coded spike at 99999. Every run reproduced only
+    ~27% of the 40-hour spike, invariant to training length and to the number of
+    flow steps.
+
+    Both follow from integrating the density over the bin the value actually
+    decodes into, PixelCNN++ style. The bin comes from the fitted quantile grid
+    (``TabularPreprocessor.encoded_quantile_knots``): consecutive knots are one
+    quantile step apart, so a bin is narrow in the smooth interior and, at a tied
+    value, as wide as the encoded extent of the tie. A mixture component can then
+    put a genuine 0.467 of its mass on the 40-hour bin -- fitting this likelihood
+    to the real column recovers 0.4619 against an empirical 0.4673.
+
+    The result is a *probability*, so the loss is bounded below by zero and is
+    directly comparable to a categorical cross-entropy in nats. It is also
+    normalized by the mass the logistic places inside ``[-1, 1]``, matching the
+    truncated sampler below -- otherwise the model is trained to want probability
+    outside the range it is allowed to sample from.
+    """
+
+    MINIMUM_BIN_WIDTH = 1e-6
+
+    def __init__(
+        self,
+        embedding_dim: int,
+        components: int,
+        zero_inflated: bool,
+        quantile_knots: torch.Tensor,
+    ):
         super().__init__()
         self.components = components
         self.zero_inflated = zero_inflated
         output_count = components * 3 + (1 if zero_inflated else 0)
         self.projection = nn.Linear(embedding_dim, output_count)
+        knots = torch.as_tensor(quantile_knots, dtype=torch.float32).flatten()
+        if knots.numel() < 2:
+            raise ValueError("a numeric head requires at least two quantile knots")
+        # Non-persistent: the knots come from the fitted preprocessor, which is
+        # already stored in the checkpoint, so keeping them out of the state dict
+        # leaves checkpoints written before this change loadable.
+        self.register_buffer("quantile_knots", knots, persistent=False)
+
+    def bin_edges(self, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The bin that ``target`` decodes into: half a quantile step to each side.
+
+        Edges are the *midpoints* between the target and the nearest distinct knot on
+        either side, which makes the bins of consecutive knots tile the axis without
+        overlapping. That matters more than it looks: a symmetric bin one full step
+        wide would, at a tied value, reach back across the values below it, and a
+        broad mixture component could then cover the tie's bin and its neighbours at
+        once. Matching the tie's probability mass has to be the *only* way to explain
+        tied rows, or the head has no reason to place a spike -- which is the defect
+        being fixed.
+
+        A tied raw value encodes exactly onto its knot, so its bin runs half a step
+        up and half a step back. A value interpolated between two knots gets the
+        midpoints to those knots, i.e. the quantile grid's resolution acts as a floor
+        on how sharp the density is allowed to look. Both edges stay inside
+        ``[-1, 1]`` by construction, which is what bounds the bin probability by one.
+        """
+
+        knots = self.quantile_knots
+        upper_index = torch.searchsorted(
+            knots, target.detach().contiguous(), right=True
+        ).clamp(1, knots.numel() - 1)
+        # ``target`` sits in ``[knots[upper_index - 1], knots[upper_index])``. When it
+        # sits exactly on the lower knot -- every tied value does -- the knot below it
+        # is one further back.
+        on_knot = target <= knots[upper_index - 1]
+        lower_index = torch.where(on_knot, (upper_index - 2).clamp_min(0), upper_index - 1)
+        lower = 0.5 * (target + knots[lower_index])
+        upper = 0.5 * (target + knots[upper_index])
+        # The last knot is *not* always 1.0: when a column's maximum is a tied value
+        # (capital-gain's top-coded 99999, education-num's 16) the knot sits at the
+        # lowest quantile of that tie. Everything above it inverse-transforms to the
+        # same raw value, so the top bin runs to the end of the range -- otherwise
+        # that mass belongs to no bin at all.
+        upper = torch.where(target >= knots[-1], torch.ones_like(upper), upper)
+        half = 0.5 * (upper - lower).clamp_min(self.MINIMUM_BIN_WIDTH)
+        center = 0.5 * (lower + upper)
+        return (center - half).clamp(min=-1.0), (center + half).clamp(max=1.0)
+
+    @staticmethod
+    def _log_sigmoid_difference(upper: torch.Tensor, lower: torch.Tensor) -> torch.Tensor:
+        """``log(sigmoid(upper) - sigmoid(lower))`` for ``upper >= lower``, stably.
+
+        Uses the identity ``s(u) - s(l) = s(u) * s(-l) * (1 - exp(-(u - l)))``, so no
+        two saturated sigmoids are ever subtracted from one another.
+        """
+
+        gap = (upper - lower).clamp_min(1e-12)
+        return (
+            F.logsigmoid(upper)
+            + F.logsigmoid(-lower)
+            + torch.log((-torch.expm1(-gap)).clamp_min(1e-12))
+        )
+
+    def _component_log_probability(
+        self,
+        target: torch.Tensor,
+        means: torch.Tensor,
+        log_scales: torch.Tensor,
+    ) -> torch.Tensor:
+        lower, upper = self.bin_edges(target)
+        inverse_scale = torch.exp(-log_scales)
+        bin_log_probability = self._log_sigmoid_difference(
+            (upper.unsqueeze(-1) - means) * inverse_scale,
+            (lower.unsqueeze(-1) - means) * inverse_scale,
+        )
+        truncation_log_mass = self._log_sigmoid_difference(
+            (1.0 - means) * inverse_scale,
+            (-1.0 - means) * inverse_scale,
+        )
+        return bin_log_probability - truncation_log_mass
 
     def distribution_parameters(self, hidden: torch.Tensor) -> tuple[torch.Tensor, ...]:
         raw = self.projection(hidden)
@@ -38,13 +155,13 @@ class MixtureLogisticHead(nn.Module):
     ) -> torch.Tensor:
         parameters = self.distribution_parameters(hidden)
         logits, means, log_scales = parameters[:3]
-        normalized = (target.unsqueeze(-1) - means) * torch.exp(-log_scales)
-        component_log_pdf = -normalized - 2.0 * F.softplus(-normalized) - log_scales
-        continuous_log_prob = torch.logsumexp(
-            F.log_softmax(logits, dim=-1) + component_log_pdf, dim=-1
+        binned_log_probability = torch.logsumexp(
+            F.log_softmax(logits, dim=-1)
+            + self._component_log_probability(target, means, log_scales),
+            dim=-1,
         )
         if not self.zero_inflated:
-            return -continuous_log_prob
+            return -binned_log_probability
         zero_logits = parameters[3]
         is_zero = torch.isclose(
             target,
@@ -52,7 +169,7 @@ class MixtureLogisticHead(nn.Module):
             atol=1e-5,
         )
         zero_log_prob = -F.softplus(-zero_logits)
-        nonzero_log_prob = -F.softplus(zero_logits) + continuous_log_prob
+        nonzero_log_prob = -F.softplus(zero_logits) + binned_log_probability
         return -torch.where(is_zero, zero_log_prob, nonzero_log_prob)
 
     def sample(self, hidden: torch.Tensor, zero_value: float) -> torch.Tensor:
@@ -66,6 +183,9 @@ class MixtureLogisticHead(nn.Module):
         wrecks the mean and variance. Sampling from the truncated distribution by
         drawing the uniform from ``[F(-1), F(1)]`` instead redistributes that mass
         across the interior, where it belongs.
+
+        ``negative_log_likelihood`` normalizes by the same truncation mass, so the
+        distribution being sampled here is exactly the one being fitted.
         """
 
         parameters = self.distribution_parameters(hidden)
@@ -93,7 +213,17 @@ class MixtureLogisticHead(nn.Module):
 
 @dataclass
 class DecoderLoss:
-    value: torch.Tensor
+    """Reconstruction losses, kept separate by likelihood family.
+
+    Numeric and categorical terms used to be averaged together into one number.
+    That hid the pathology described on :class:`MixtureLogisticHead` and made the
+    two families share a single weight even though they were not on a common
+    scale. They are comparable in nats now, but reporting them apart is what makes
+    a future divergence visible.
+    """
+
+    numeric: torch.Tensor
+    categorical: torch.Tensor
     missing: torch.Tensor
 
 
@@ -116,7 +246,14 @@ class HeterogeneousDecoder(nn.Module):
                 zero_inflated = bool(
                     feature.decoder and feature.decoder.startswith("zero_inflated")
                 )
-                value_heads.append(MixtureLogisticHead(embedding_dim, components, zero_inflated))
+                value_heads.append(
+                    MixtureLogisticHead(
+                        embedding_dim,
+                        components,
+                        zero_inflated,
+                        torch.from_numpy(preprocessor.encoded_quantile_knots(feature.name)),
+                    )
+                )
                 zero_values.append(preprocessor.encoded_numeric_value(feature.name, 0.0))
             elif feature.is_discrete:
                 value_heads.append(nn.Linear(embedding_dim, preprocessor.cardinality(feature.name)))
@@ -137,7 +274,8 @@ class HeterogeneousDecoder(nn.Module):
         observed = target_states == int(ValueState.OBSERVED)
         if selection is None:
             selection = torch.ones_like(observed)
-        value_losses: list[torch.Tensor] = []
+        numeric_losses: list[torch.Tensor] = []
+        categorical_losses: list[torch.Tensor] = []
         missing_losses: list[torch.Tensor] = []
         for index, feature in enumerate(self.schema.features):
             selected = selection[:, index]
@@ -160,18 +298,23 @@ class HeterogeneousDecoder(nn.Module):
                     target_values[:, index],
                     self.zero_values[index],
                 )
-                value_losses.append(per_row[value_selected].mean())
+                numeric_losses.append(per_row[value_selected].mean())
             else:
                 logits = head(hidden[:, index])
-                value_losses.append(
+                categorical_losses.append(
                     F.cross_entropy(
                         logits[value_selected], target_values[value_selected, index].long()
                     )
                 )
         zero = hidden.sum() * 0.0
+
+        def mean(losses: list[torch.Tensor]) -> torch.Tensor:
+            return torch.stack(losses).mean() if losses else zero
+
         return DecoderLoss(
-            value=torch.stack(value_losses).mean() if value_losses else zero,
-            missing=torch.stack(missing_losses).mean() if missing_losses else zero,
+            numeric=mean(numeric_losses),
+            categorical=mean(categorical_losses),
+            missing=mean(missing_losses),
         )
 
     def constraint_penalty(self, hidden: torch.Tensor) -> torch.Tensor:

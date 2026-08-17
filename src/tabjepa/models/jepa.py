@@ -183,6 +183,52 @@ class TabJEPA(nn.Module):
         cosine = 1.0 - F.cosine_similarity(predicted, target.detach(), dim=-1)
         return cosine[target_mask].mean()
 
+    @staticmethod
+    @torch.no_grad()
+    def collapse_diagnostics(
+        target: torch.Tensor,
+        target_mask: torch.Tensor,
+    ) -> dict[str, torch.Tensor]:
+        """Instrumentation for representation collapse on the EMA target branch.
+
+        The objective is a bare cosine distance to an EMA target: no variance
+        term, no covariance term, no target centering. The architectural
+        safeguards (predictor asymmetry, stop-gradient, EMA) are the right ones,
+        but a *partial* collapse shows up only as a suspiciously low ``jepa``
+        number, which is indistinguishable from success. These two statistics
+        separate the cases.
+
+        ``target_std`` is the mean per-dimension standard deviation of the
+        L2-normalized target embeddings; it trends to zero under collapse.
+        ``target_rank`` is the effective rank (Roy & Vetterli): the exponential
+        of the Shannon entropy of the normalized singular-value spectrum, so it
+        equals the true rank for a flat spectrum and collapses toward 1 when one
+        direction dominates. If either heads that way, add an explicit
+        anti-collapse term -- a VICReg-style hinge
+        ``F.relu(1.0 - predicted.std(dim=0)).mean()`` is the cheapest one. It is
+        deliberately *not* added here: there is no evidence of collapse yet, and
+        an untested penalty behind a zero weight is worse than an instrument.
+        """
+
+        selected = target[target_mask]
+        if selected.shape[0] < 2:
+            zero = selected.new_zeros(())
+            return {"target_std": zero, "target_rank": zero}
+        normalized = F.normalize(selected.float(), dim=-1)
+        centered = normalized - normalized.mean(dim=0, keepdim=True)
+        # Singular values via the (D, D) Gram matrix, on CPU: the spectrum is what
+        # matters, the matrix is small, and MPS has no linalg SVD -- computing it
+        # on the training device would crash the run it is meant to instrument.
+        gram = (centered.t() @ centered).cpu()
+        eigenvalues = torch.linalg.eigvalsh(gram).clamp_min(0.0)
+        singular = eigenvalues.sqrt()
+        spectrum = singular / singular.sum().clamp_min(1e-12)
+        entropy = -(spectrum * spectrum.clamp_min(1e-12).log()).sum()
+        return {
+            "target_std": normalized.std(dim=0).mean(),
+            "target_rank": entropy.exp(),
+        }
+
     @torch.no_grad()
     def update_target(self, momentum: float) -> None:
         for online_module, target_module in (

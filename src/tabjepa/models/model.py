@@ -32,6 +32,7 @@ class TabJEPAFlowModel(nn.Module):
         values: torch.Tensor,
         states: torch.Tensor,
         target_mask: torch.Tensor,
+        diagnostics: bool = False,
     ) -> dict[str, torch.Tensor]:
         """Losses for the representation stage.
 
@@ -41,6 +42,13 @@ class TabJEPAFlowModel(nn.Module):
         straight through the pre-LN residual stream -- and would leave the
         decoder untrained on the predictor/target space the flow generates into.
         Both decode terms are therefore restricted to masked positions.
+
+        ``decode_numeric`` and ``decode_categorical`` are reported apart because
+        they are separate likelihood families with separate failure modes; see
+        :class:`~tabjepa.models.decoders.DecoderLoss`. With ``diagnostics``, the
+        collapse instrumentation for the EMA target branch is included as well --
+        it involves an eigendecomposition, so it is off on the training path and
+        on for validation, which is the per-epoch curve worth watching.
         """
 
         corrupted_values, corrupted_states = corrupt_for_context(values, states, target_mask)
@@ -53,12 +61,16 @@ class TabJEPAFlowModel(nn.Module):
         # to read the target-encoder space without touching the EMA branch.
         predicted_loss = self.decoder.loss(predicted, values, states, selection=target_mask)
         target_loss = self.decoder.loss(target, values, states, selection=target_mask)
-        return {
+        losses = {
             "jepa": self.jepa.jepa_loss(predicted, target, target_mask),
-            "decode": predicted_loss.value + target_loss.value,
+            "decode_numeric": predicted_loss.numeric + target_loss.numeric,
+            "decode_categorical": predicted_loss.categorical + target_loss.categorical,
             "missing": predicted_loss.missing + target_loss.missing,
             "constraint": self.decoder.constraint_penalty(predicted),
         }
+        if diagnostics:
+            losses.update(self.jepa.collapse_diagnostics(target, target_mask))
+        return losses
 
     def flow_loss(
         self,

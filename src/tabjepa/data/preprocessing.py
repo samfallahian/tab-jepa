@@ -129,6 +129,21 @@ class TabularPreprocessor:
             raise TypeError(f"{feature_name} is not discrete")
         return fitted.categories
 
+    def encoded_quantile_knots(self, feature_name: str) -> np.ndarray:
+        """The fitted quantile grid of a numeric column, on the encoded scale.
+
+        These knots are the natural quantization of the encoded axis: consecutive
+        knots are one quantile step apart, so the gap between them is *wide*
+        exactly where the raw column has tied values. The decoder's numeric head
+        uses that gap as a bin width, which is what lets a continuous mixture
+        represent a point mass.
+        """
+
+        fitted = self._states[feature_name]
+        if not isinstance(fitted, _NumericState):
+            raise TypeError(f"{feature_name} is not numeric")
+        return fitted.q_knots.copy()
+
     def encoded_numeric_value(self, feature_name: str, value: float) -> float:
         fitted = self._states[feature_name]
         if not isinstance(fitted, _NumericState):
