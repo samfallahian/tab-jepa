@@ -18,10 +18,10 @@ the one from resampling the *synthetic* rows.
         --generated outputs/adult-synthetic.csv \\
         --metadata metadata/adult.yaml [--bootstrap 60]
 
-The association measures are re-implemented here rather than imported, because
-``tabjepa.evaluation`` computes the matrix inside a larger report and needs scikit-learn.
-They agree with the shipped implementation to floating-point precision; ``--verify``
-checks that against an evaluation JSON.
+The measures come from ``tabjepa.association``, which is the same code
+``tabjepa.evaluation`` and the per-epoch training diagnostic use, so the numbers here are
+the numbers in the report. ``--verify path/to/evaluation.json`` asserts that against a
+report the tool produced.
 """
 
 from __future__ import annotations
@@ -33,98 +33,15 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from tabjepa.association import (
+    association_matrix,
+    mean_absolute_error,
+    retention,
+    structured_pairs,
+)
 from tabjepa.data.metadata import load_metadata
-from tabjepa.schema import DatasetSchema
 
-MAX_CATEGORIES = 100
 EVALUATION_ROWS = 20_000
-
-
-def compress_categories(series: pd.Series, max_categories: int = MAX_CATEGORIES) -> pd.Series:
-    values = series.fillna("<MISSING>").astype(str)
-    if values.nunique() <= max_categories:
-        return values
-    retained = set(values.value_counts().nlargest(max_categories - 1).index)
-    return values.where(values.isin(retained), "<OTHER>")
-
-
-def cramers_v(left: pd.Series, right: pd.Series) -> float:
-    table = pd.crosstab(compress_categories(left), compress_categories(right))
-    observed = table.to_numpy(dtype=np.float64)
-    total = observed.sum()
-    rows, columns = observed.shape
-    if total <= 1 or rows < 2 or columns < 2:
-        return 0.0
-    expected = np.outer(observed.sum(axis=1), observed.sum(axis=0)) / total
-    chi_squared = float(np.sum((observed - expected) ** 2 / np.maximum(expected, 1e-12)))
-    corrected_phi = max(0.0, chi_squared / total - ((columns - 1) * (rows - 1)) / (total - 1))
-    corrected_rows = rows - ((rows - 1) ** 2) / (total - 1)
-    corrected_columns = columns - ((columns - 1) ** 2) / (total - 1)
-    denominator = min(corrected_rows - 1, corrected_columns - 1)
-    return float(np.sqrt(corrected_phi / denominator)) if denominator > 0 else 0.0
-
-
-def correlation_ratio(categories: pd.Series, values: pd.Series) -> float:
-    valid = categories.notna() & values.notna()
-    if int(valid.sum()) < 2:
-        return 0.0
-    groups = compress_categories(categories[valid]).reset_index(drop=True)
-    numeric = values[valid].astype(float).reset_index(drop=True)
-    mean = float(np.mean(numeric))
-    denominator = float(np.sum((numeric.to_numpy() - mean) ** 2))
-    if denominator == 0:
-        return 0.0
-    grouped = pd.DataFrame({"category": groups, "value": numeric}).groupby(
-        "category", observed=True
-    )["value"]
-    sizes = grouped.size().to_numpy(dtype=np.float64)
-    means = grouped.mean().to_numpy(dtype=np.float64)
-    return float(np.sqrt(float(np.sum(sizes * (means - mean) ** 2)) / denominator))
-
-
-def absolute_pearson(left: pd.Series, right: pd.Series) -> float:
-    valid = left.notna() & right.notna()
-    if int(valid.sum()) < 2:
-        return 0.0
-    first = left[valid].to_numpy(dtype=np.float64)
-    second = right[valid].to_numpy(dtype=np.float64)
-    if np.std(first) == 0 or np.std(second) == 0:
-        return 0.0
-    return float(abs(np.corrcoef(first, second)[0, 1]))
-
-
-def association_matrix(frame: pd.DataFrame, schema: DatasetSchema) -> np.ndarray:
-    features = schema.features
-    matrix = np.eye(len(features))
-    for i, left_feature in enumerate(features):
-        for j in range(i + 1, len(features)):
-            right_feature = features[j]
-            left, right = frame[left_feature.name], frame[right_feature.name]
-            if left_feature.is_numeric and right_feature.is_numeric:
-                value = absolute_pearson(left, right)
-            elif not left_feature.is_numeric and not right_feature.is_numeric:
-                value = cramers_v(left, right)
-            elif left_feature.is_numeric:
-                value = correlation_ratio(right, left)
-            else:
-                value = correlation_ratio(left, right)
-            matrix[i, j] = matrix[j, i] = value
-    return matrix
-
-
-def structured_pairs(real: np.ndarray, threshold: float) -> list[tuple[int, int]]:
-    size = real.shape[0]
-    return [
-        (i, j) for i in range(size) for j in range(i + 1, size) if real[i, j] > threshold
-    ]
-
-
-def retention(real: np.ndarray, candidate: np.ndarray, pairs: list[tuple[int, int]]) -> float:
-    if not pairs:
-        return float("nan")
-    return float(
-        np.mean([min(candidate[i, j], real[i, j]) / real[i, j] for i, j in pairs])
-    )
 
 
 def sampled(frame: pd.DataFrame, seed: int) -> pd.DataFrame:
@@ -170,9 +87,14 @@ def main() -> None:
 
     pairs = structured_pairs(real_matrix, arguments.threshold)
     overall = retention(real_matrix, candidate_matrix, pairs)
+    error = mean_absolute_error(real_matrix, candidate_matrix, pairs)
     print(
-        f"retention={overall:.1%} over {len(pairs)} pairs with real association "
-        f"above {arguments.threshold}"
+        f"retention={overall:.1%} assoc_error={error:.4f} over {len(pairs)} pairs with "
+        f"real association above {arguments.threshold}"
+    )
+    print(
+        "assoc_error is the quantity training reports per epoch and can select on; it is "
+        "computed here on the same pairs, so the two are directly comparable."
     )
 
     names = schema.column_names

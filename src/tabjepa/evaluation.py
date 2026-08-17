@@ -27,6 +27,7 @@ from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_te
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
+from tabjepa.association import association_matrix
 from tabjepa.constraints import ConstraintEngine
 from tabjepa.schema import DatasetSchema, FeatureRole, FeatureSpec
 
@@ -288,8 +289,8 @@ def _evaluate_associations(
 ) -> dict[str, Any]:
     real_sample = real.sample(min(len(real), max_rows), random_state=seed)
     candidate_sample = candidate.sample(min(len(candidate), max_rows), random_state=seed)
-    real_matrix = _association_matrix(real_sample, schema)
-    candidate_matrix = _association_matrix(candidate_sample, schema)
+    real_matrix = association_matrix(real_sample, schema)
+    candidate_matrix = association_matrix(candidate_sample, schema)
     if len(schema.features) < 2:
         mean_error = 0.0
         maximum_error = 0.0
@@ -309,85 +310,6 @@ def _evaluate_associations(
         "real_matrix": real_matrix.tolist(),
         "candidate_matrix": candidate_matrix.tolist(),
     }
-
-
-def _association_matrix(frame: pd.DataFrame, schema: DatasetSchema) -> np.ndarray:
-    count = len(schema.features)
-    matrix = np.eye(count, dtype=np.float64)
-    for left_index, left_feature in enumerate(schema.features):
-        for right_index in range(left_index + 1, count):
-            right_feature = schema.features[right_index]
-            left = frame[left_feature.name]
-            right = frame[right_feature.name]
-            if left_feature.is_numeric and right_feature.is_numeric:
-                value = _absolute_pearson(left, right)
-            elif not left_feature.is_numeric and not right_feature.is_numeric:
-                value = _cramers_v(left, right)
-            elif left_feature.is_numeric:
-                value = _correlation_ratio(right, left)
-            else:
-                value = _correlation_ratio(left, right)
-            matrix[left_index, right_index] = value
-            matrix[right_index, left_index] = value
-    return matrix
-
-
-def _absolute_pearson(left: pd.Series, right: pd.Series) -> float:
-    valid = left.notna() & right.notna()
-    if int(valid.sum()) < 2:
-        return 0.0
-    left_values = left[valid].to_numpy(dtype=np.float64)
-    right_values = right[valid].to_numpy(dtype=np.float64)
-    if np.std(left_values) == 0 or np.std(right_values) == 0:
-        return 0.0
-    return float(abs(np.corrcoef(left_values, right_values)[0, 1]))
-
-
-def _cramers_v(left: pd.Series, right: pd.Series) -> float:
-    left = _compress_categories(left)
-    right = _compress_categories(right)
-    table = pd.crosstab(left, right)
-    observed = table.to_numpy(dtype=np.float64)
-    n = observed.sum()
-    rows, columns = observed.shape
-    if n <= 1 or rows < 2 or columns < 2:
-        return 0.0
-    expected = np.outer(observed.sum(axis=1), observed.sum(axis=0)) / n
-    chi_squared = float(np.sum((observed - expected) ** 2 / np.maximum(expected, 1e-12)))
-    phi_squared = chi_squared / n
-    corrected_phi = max(0.0, phi_squared - ((columns - 1) * (rows - 1)) / (n - 1))
-    corrected_rows = rows - ((rows - 1) ** 2) / (n - 1)
-    corrected_columns = columns - ((columns - 1) ** 2) / (n - 1)
-    denominator = min(corrected_rows - 1, corrected_columns - 1)
-    return float(np.sqrt(corrected_phi / denominator)) if denominator > 0 else 0.0
-
-
-def _correlation_ratio(categories: pd.Series, values: pd.Series) -> float:
-    valid = categories.notna() & values.notna()
-    if int(valid.sum()) < 2:
-        return 0.0
-    groups = _compress_categories(categories[valid])
-    numeric = values[valid].astype(float).reset_index(drop=True)
-    groups = groups.reset_index(drop=True)
-    mean = float(np.mean(numeric))
-    denominator = float(np.sum((numeric.to_numpy() - mean) ** 2))
-    if denominator == 0:
-        return 0.0
-    grouped = pd.DataFrame({"category": groups, "value": numeric}).groupby(
-        "category", observed=True
-    )["value"]
-    sizes = grouped.size().to_numpy(dtype=np.float64)
-    means = grouped.mean().to_numpy(dtype=np.float64)
-    numerator = float(np.sum(sizes * (means - mean) ** 2))
-    return float(np.sqrt(numerator / denominator))
-
-
-def _compress_categories(series: pd.Series, max_categories: int = 100) -> pd.Series:
-    values = series.fillna("<MISSING>").astype(str)
-    if values.nunique() <= max_categories:
-        return values
-    retained = set(values.value_counts().nlargest(max_categories - 1).index)
-    return values.where(values.isin(retained), "<OTHER>")
 
 
 def _feature_transformer(
