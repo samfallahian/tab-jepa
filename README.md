@@ -215,12 +215,19 @@ tabjepa-evaluate \
   --output outputs/adult-evaluation.json
 ```
 
-`tabjepa-train` writes `holdout.csv` next to the checkpoint: it is the validation
-split, and it is the only rows the generator has never seen. Evaluating against
+`tabjepa-train` splits three ways and writes `holdout.csv` next to the checkpoint:
+it is the **test** split, which neither training nor early stopping nor
+best-epoch selection ever touched. (Model selection uses a separate validation
+split, so numbers measured on it are optimistically biased.) Evaluating against
 `data/adults.csv` instead scores synthetic data against the training set, which
 inflates fidelity and association scores, makes the real-vs-generated detector
-easier than it should be, and tests target utility on memorized rows. The exact
-split is also recorded in the checkpoint under `split`.
+easier than it should be, and tests target utility on memorized rows.
+
+That mistake is now blocked rather than documented. The exact split is recorded in
+the checkpoint under `split`, and `tabjepa-evaluate` reads it back: when a
+checkpoint sits next to `--real` (or is passed with `--checkpoint`), a reference
+file that overlaps the training rows is refused. `--allow-training-overlap`
+proceeds anyway, knowing the metrics are inflated.
 
 The JSON report keeps univariate fidelity, mixed-type associations, a cross-validated
 real-vs-generated detector, target utility, constraint validity, and exact-match

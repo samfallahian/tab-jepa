@@ -5,10 +5,15 @@ documented evaluation workflow in `README.md` / `EVALUATION.md`. Findings are or
 impact on model quality, with correctness bugs first, then training-recipe gaps, then throughput
 and hygiene. Every item cites the exact file and line so it can be checked independently.
 
-**Status.** Items 1, 2, 4, 9, 10, and 17 were implemented on 2026-08-16, and items 3, 7, 11, and 14
-followed later the same day. All ten are marked `DONE` below with the change that landed and how to
-verify it. Everything else is still open. Read the ["Next steps"](#next-steps) section at the bottom
-first — it is the current plan, not the original one.
+**Status.** Items 1, 2, 4, 7, 9, 10, 11, 12, 13, 14, 15, and 17 are implemented, along with two
+items the runs added (21 and 22) and the leftovers of 2 and 4. Each is marked `DONE` below with the
+change that landed and how to verify it. Still open: 5, 6, 8, 16, 18, 19, 20, and the Tier 4 list.
+Read the ["Next steps"](#next-steps) section at the bottom first — it is the current plan, not the
+original one.
+
+Four runs have now been measured against this plan; the analyses are at the bottom and the most
+recent one (run 4) is the first with the numeric likelihood, the collapse diagnostics, and the
+deterministic joint stage in place.
 
 A quick orientation on how the pieces fit together, because several findings depend on it. Each row
 is tokenized per column (`models/tokenizer.py`), a pre-LN transformer encoder produces one
@@ -119,10 +124,26 @@ number was measuring a task the model could not fail.
 > config and confirm the `flow` loss curve changes shape — if it is bit-identical, the change did
 > not take effect.
 >
-> **Not done, still open:** the per-row/per-column time sampling suggested at the end of this item.
-> `time` is still drawn once per row (`models/flow.py:81`). Sampling `torch.rand(B, C, 1)` instead
-> gives `C` times more distinct time points per batch at no extra compute. It is deliberately held
-> back so that the effect of the scaling fix can be measured on its own.
+> **The time-sampling leftover is now done too, but not as proposed** (`models/flow.py:85-132`).
+> The suggestion below was to draw a time per row *and column*. That is the wrong move here, and
+> the reason is worth recording: `ResidualFlow.sample` integrates every column along one shared
+> clock, so the equal-time diagonal is the only configuration the network is ever asked to evaluate,
+> and under independent per-column times that diagonal has probability zero. For 15 columns the
+> chance that all of them land within even a 0.05-wide window is 9e-18 — zero occurrences in two
+> million simulated draws. Per-column time would have trained the model everywhere except where it
+> is used. It belongs with a sampler that staggers columns in time, which is a much larger change.
+>
+> What landed instead is a **low-discrepancy time set**: one random offset shared by the batch plus
+> an even stride, randomly assigned to rows (the variance-reduction trick from Kingma et al.'s
+> diffusion work). The loss is a Monte Carlo estimate of an integral over `t`, and iid draws leave
+> gaps and clusters in it every step.
+>
+> **Verified numerically** over 4,000 simulated batches against a smooth integrand: the estimate
+> stays unbiased (bias 2.6e-05 at 256 rows, against 3.6e-04 for iid) and its standard deviation
+> drops from 1.47e-02 to 1.13e-03 — **13x less noisy at `batch_size: 256`**, 6.4x at 64. It costs one
+> extra random number per step.
+>
+> **Caveat.** RNG consumption changed again, so runs before and after are not bit-comparable.
 
 The original finding, for context:
 
@@ -299,9 +320,19 @@ receive proportionally weaker gradient.
 > correctly. A dataset whose metadata declares `header: false` would need the holdout written
 > without a header row — worth a guard if you onboard one.
 >
-> **Still open:** the three-way split suggested below. `validation_fraction: 0.10` now serves both
-> model selection (item 10) and reporting, so `holdout.csv` is a validation set being used as a test
-> set. That is a real caveat on any number produced from it.
+> **The three-way split is now done too** (`train.py:28-60`, `:525-537`, `configs/adult.yaml:5-13`).
+> `test_fraction` joins `validation_fraction`; validation drives early stopping and best-epoch
+> restore, and the test split is written to `holdout.csv` having been touched by nothing. A config
+> without `test_fraction` gets a test split the size of its validation split rather than silently
+> keeping a holdout that model selection has already seen.
+>
+> The test block is taken from the *front* of the permutation, where the two-way split used to take
+> validation. **Verified at the real seed and row count: the 3,256 test rows are exactly the rows
+> the old holdout contained**, so evaluation numbers stay comparable across the change and the new
+> validation split is carved out of what used to be training data. Training drops 29,305 → 26,049
+> rows (-11%), which is the price of an unbiased test set.
+>
+> Splits are still unstratified — that is a Tier 4 item and is unchanged.
 
 The original finding, for context:
 
@@ -680,14 +711,31 @@ explicit anti-collapse term. If that happens, the cheapest effective addition is
 hinge on per-dimension standard deviation:
 `F.relu(1.0 - predicted.std(dim=0)).mean()`, weighted by a new `lambda_variance`.
 
-### 12. The joint stage recomputes the entire forward pass twice (partially addressed)
+### 12. The joint stage recomputes the entire forward pass twice — DONE
 
-`src/tabjepa/train.py:188-189`
+`src/tabjepa/models/model.py:30-72` (`_encode`, `_representation_terms`), `:128-170`
+(`joint_losses`), `src/tabjepa/train.py:420-428`, `:465-478`
 
-> **Update 2026-08-16.** Item 1 removed the clean-pass encode, so `representation_losses` is down
-> from three encoder passes to two. The joint stage still calls `representation_losses` and
-> `flow_loss` separately, so it remains at four passes where two would do, and the dropout
-> inconsistency described below is unchanged. The `joint_losses` refactor is still needed.
+> **Landed 2026-08-16.** The forward half every loss shares — the corrupted online pass, the
+> predictor, and the EMA target pass — is factored into `_encode`, and `joint_losses` computes it
+> once and returns both loss families. The joint stage drops from four encoder passes per step to
+> two. Gradient scope follows the caller, so the same method serves the joint stage under grad and
+> validation under `no_grad`.
+>
+> **`validate` uses it too**, which was not in the original finding and is worth more than expected:
+> validation runs the pair of losses once per mask regime per epoch, so it was the second-largest
+> consumer of the duplicated encode. Run 4 spent 15.4s per representation epoch against 6.9s per
+> flow epoch, and the gap is mostly validation.
+>
+> **The dropout inconsistency is gone by construction.** Item 14 stopped the two `encode_online`
+> calls from diverging by keeping the backbone deterministic; there is now only one call, so the
+> flow is conditioned on exactly the memory the JEPA loss was computed against no matter what mode
+> the model is in.
+>
+> **How to verify.** `tests/test_training_pipeline.py::test_joint_losses_match_the_separate_calls`
+> asserts every loss key and the flow term match the separate calls to 1e-6 with a fixed generator.
+> In a run, watch the joint epoch time: it should fall from roughly the sum of a representation and
+> a flow epoch toward the cost of a representation epoch.
 
 ```python
 representation = model.representation_losses(values, states, target_mask)
@@ -718,7 +766,25 @@ def joint_losses(self, values, states, target_mask):
 With item 1 already landed, this brings the joint step from four encoder passes down to two and
 removes the dropout inconsistency at the same time.
 
-### 13. The flow loss backpropagates into the predictor through the residual definition
+### 13. The flow loss backpropagates into the predictor through the residual definition — DONE
+
+`src/tabjepa/models/flow.py:150-158` (was `:79`)
+
+> **Landed 2026-08-16.** `residual_1 = target_embeddings.detach() - predicted.detach()`. The
+> regression target, the interpolated state, and the target velocity are now all detached, so the
+> only path from the flow loss back into the backbone is the conditioning argument of `velocity` —
+> which is the deliberate channel. The predictor is no longer rewarded for making its own residual
+> small, an objective that pulls against the JEPA cosine loss on the same tensor and was
+> un-downweighted at `lambda_flow: 1.0`.
+>
+> No `lambda_flow_backbone` knob was added. The conditioning path already lets the backbone adapt to
+> the flow, and a second weight with no measurement behind it is a worse default than none.
+>
+> **How to verify.** In the joint stage, `jepa` should no longer drift upward while `flow` improves.
+> Run 4 showed `jepa` flat at 0.3406–0.3435 across all ten joint epochs, so there was little
+> pressure to remove — expect this to matter more if `joint_epochs` or `lambda_flow` rises.
+
+The original finding, for context:
 
 `src/tabjepa/models/flow.py:79`
 
@@ -777,7 +843,31 @@ flow suddenly sees a noisier conditioning distribution. With `joint_epochs: 5` a
 stage too — `model.train()` followed by `model.jepa.online_encoder.eval()` — or, if you want the
 regularization, run the flow stage with the backbone in train mode so both stages match.
 
-### 15. Masked and missing numeric cells encode to the median
+### 15. Masked and missing numeric cells encode to the median — DONE
+
+`src/tabjepa/models/tokenizer.py:58-70`, `:82-88`
+
+> **Landed 2026-08-16.** `TypeAwareTokenizer` gained a learned `absent_embedding`, and every cell
+> whose state is not `OBSERVED` gets it in place of whatever the value module produced. The state
+> embedding still marks *why* the cell is absent — masked, naturally missing, or unknown — so no
+> information is lost; what goes away is the value channel contradicting it.
+>
+> This matters more at the current masking curriculum than when it was written: at
+> `all_mask_probability: 0.30`, nearly a third of rows had *every* numeric cell asserting its
+> column's median. It also removes the hidden dependency on `0.0` being a benign sentinel, which was
+> correctness by coincidence in two separate files.
+>
+> **Checkpoint break.** This adds a parameter, so weights written before it cannot be loaded.
+> `checkpoint.py` bumps to `format_version: 3` and refuses 1 and 2 with a message that says to
+> retrain, rather than letting `load_state_dict` fail on a missing key.
+>
+> **How to verify.**
+> `tests/test_training_pipeline.py::test_masked_cells_encode_independently_of_the_value_they_hide`
+> asserts that changing the hidden value behind a masked cell does not change its token, and that
+> other columns are untouched. In a run, the metrics to watch are `decode_numeric_uncond` and
+> `missing_uncond`: the unconditional regime is where nearly every cell is absent.
+
+The original finding, for context:
 
 `src/tabjepa/data/preprocessing.py:232` and `src/tabjepa/masking.py:82`
 
@@ -999,6 +1089,77 @@ the effective batch size can be raised past what memory allows.
   within tolerance over many samples; (c) a flow round-trip test asserting that with a perfectly
   trained velocity the Euler sampler recovers a known residual; (d) a one-step `train_representation`
   test asserting every intended parameter received a gradient and no unintended one did.
+
+---
+
+## Items added after the original review
+
+### 21. `derived_from` is parsed and never read — DONE
+
+`src/tabjepa/data/preprocessing.py:54-62` (`_DerivedState`), `:158-215` (public API),
+`:329-395` (fitting), `src/tabjepa/synthesis.py:138-152`, `:268-280`, `src/tabjepa/train.py:546-556`
+
+> **Landed 2026-08-16.** `metadata/adult.yaml` declares `education-num` as
+> `role: derived, derived_from: education` — a statement that the column is a deterministic lookup,
+> not a random variable — and `MODELED_ROLES` includes `derived`, so the model learned it as an
+> ordinary column, got it wrong on roughly half the sampled rows, and the repair pass cleaned up
+> afterwards. `TabularPreprocessor` now fits a source-to-target mapping for every derived column and
+> `reconstruct_derived` rebuilds them right after decoding, before the constraint pass. The
+> relationship holds by construction.
+>
+> The mapping is **learned from the training split** when no `derived_mapping` constraint declares
+> one, so `derived_from` is useful on datasets that never wrote a mapping by hand; a declared mapping
+> is authoritative when present. Either way it is persisted with the preprocessor, so `tabjepa-sample`
+> and `tabjepa-impute` reconstruct identically.
+>
+> Two guards matter. Cells the caller marked immutable — a condition value, or an observed cell
+> during imputation — are never overwritten; a protected target that disagrees with its source is
+> left to the constraint pass, which knows how to repair the *source* instead. And a column whose
+> declared dependency the data does not support (agreement below 0.99 on the training split) is
+> **not** registered: rebuilding it would destroy information rather than enforce a rule. Training
+> prints a warning naming the column and its measured agreement.
+>
+> **Verified against the real Adult data:** the learned mapping reproduces the declared one exactly
+> (16 categories, determinism 1.0000); corrupting `education-num` on half the holdout and
+> reconstructing restores the true column exactly, preserving its `Int64` dtype; protected cells are
+> untouched; the mapping survives a `to_state_dict`/`from_state_dict` round trip; and a column made
+> non-deterministic on purpose is refused with agreement 0.8098. Four tests cover this in
+> `tests/test_preprocessing.py`.
+>
+> **What this does not do.** The column is still modelled, so no capacity is freed — that would mean
+> dropping `derived` from `MODELED_ROLES`, which invalidates checkpoints and removes the column from
+> both conditioning and evaluation. Worth revisiting once run 5 shows what the reconstruction alone
+> buys. Read `violations_before_repair["education_matches_education_num"]` as the diagnostic it now
+> is: the rate at which the model disagrees with a lookup it should not have been learning. It was
+> 50.5% of 20,000 rows in run 4.
+
+### 22. Nothing stopped `tabjepa-evaluate` from scoring against training data — DONE
+
+`src/tabjepa/evaluate.py:14-21` (tolerance), `:47-62` (flags), `:112-202` (`_guard_reference`),
+`src/tabjepa/train.py:600-615` (split payload), `README.md`, `EVALUATION.md`
+
+> **Landed 2026-08-16.** Item 4 fixed the *documentation* that told people to evaluate against
+> `data/adults.csv`; nothing structural stopped a repeat, and this is the failure mode that leaves
+> no trace in the output. `tabjepa-evaluate` now looks for `checkpoint.pt` beside the reference file
+> (or takes `--checkpoint`), reconstructs the training rows from the recorded indices, and **exits
+> with an error** naming the correct file when the reference overlaps them. `--allow-training-overlap`
+> proceeds anyway. The split payload gained `source_csv` and `source_rows` to make the check exact.
+>
+> **The 1% tolerance is measured, not guessed.** Real datasets repeat themselves: 47 of Adult's
+> 32,561 rows are exact duplicates of another row (0.14%), so a perfectly clean 3,256-row holdout
+> collides with the training split on about 5 rows (0.15%). A reference that is actually the training
+> split collides on 100% and the full source CSV on ~80%, so the cases are four orders of magnitude
+> apart.
+>
+> **Verified end-to-end against the real split**: `holdout.csv` passes silently, `data/adults.csv` is
+> blocked ("32,561 rows, the size of the full source dataset; 26,049 of those rows are training
+> data"), the training split is blocked, the override downgrades to a warning, **a copy of the
+> holdout at a different path passes** despite its 5 duplicate-record collisions, and an unrelated
+> real dataset passes. Six tests in `tests/test_evaluate_cli.py`.
+>
+> **Deliberately not flagged:** a reference whose rows are simply absent from the holdout.
+> Evaluating against a different real dataset is legitimate, and treating "not the holdout" as
+> "overlaps training" would block it.
 
 ---
 
@@ -1344,125 +1505,174 @@ dropout on the backbone and the flow's conditioning distribution shifts undernea
 
 ---
 
+## Run analysis — 2026-08-16, run 4 (items 3, 7, 11, 14)
+
+The first run with the discretized numeric likelihood, the collapse diagnostics, the deterministic
+joint stage, and per-row rejection. Headline against the holdout, at the new default 128 flow steps:
+`overall_quality=0.918, univariate=0.957, associations=0.934, detection roc_auc=0.610,
+utility_relative=0.973, constraint_validity=1.000`. Comparisons below hold `flow_steps` at 128 for
+all three runs, which the earlier tables did not always do.
+
+| metric | run 2 @128 | run 3 @128 | **run 4 @128** | note |
+|---|---|---|---|---|
+| overall_quality | 0.928 | 0.900 | 0.918 | |
+| univariate_fidelity | 0.956 | 0.939 | **0.957** | best |
+| association retention (real > 0.2) | 58.0% | **66.6%** | 60.6% | down 6 points from run 3 |
+| detection roc_auc | 0.5855 | 0.6412 | 0.6101 | lower is better |
+| utility_relative | 0.934 | 0.937 | **0.973** | best by a clear margin |
+| `hours-per-week` share at exactly 40 | 26.0% | 27.3% | **36.1%** | real 46.4% |
+| `education-num` share at 9 | 31.0% | 30.1% | 37.6% | real 33.2% |
+| `capital-gain` share at 0 | 90.9% | 93.1% | 94.8% | real 91.9% |
+| `income` share of `>50K` | 18.2% | 14.1% | 18.5% | real 23.7% |
+
+### Q. Item 14 is fixed, confirmed on the metric that diagnosed it
+
+Three runs degraded `flow_uncond` across the flow/joint boundary and never recovered: 0.3143 →
+0.3376, 0.1817 → 0.2202, 0.2443 → 0.2763. Run 4 went **0.2926 → 0.2938 → 0.2896**, i.e. flat through
+the first joint epoch and then slightly *better* than where the flow stage left it. The signature is
+gone. This is the cleanest confirmed fix of the four.
+
+### R. Item 3 moved the spikes, and overshot two of them
+
+`hours-per-week` at exactly 40 went 27.3% → **36.1%** against a real 46.4%, matching the ~36% floor
+the numpy fit predicted almost exactly. That prediction was made from a two-component toy fit before
+any training, so the mechanism is understood, not fitted after the fact.
+
+The overshoot is the new information. `education-num` at 9 went to 37.6% against a real 33.2%, and
+`capital-gain` at 0 to 94.8% against 91.9% — the head now places too *much* mass on the modal bin,
+and the marginal spread pays for it: `hours-per-week` std ratio fell 0.91 → 0.82 and `capital-gain`
+0.79 → 0.67. Two plausible causes, in order of likelihood:
+
+1. **The bin at a tie is wide, so its neighbours are starved.** Reconstructing a 46% spike requires
+   the mixture to place a sharp component inside the tie's bin; nothing stops it placing a *broad*
+   one there instead, which decodes to values scattered across the bin's interior.
+2. **`lambda_decode_numeric` is doing more work than before.** The numeric term is now ~3.9 nats
+   against ~1.1 for categorical, so at equal weights the numeric family carries most of the decode
+   gradient. Lowering `lambda_decode_numeric` to ~0.3 would rebalance them without touching the
+   likelihood.
+
+The second is a one-line config experiment and should be tried first.
+
+### S. Association retention fell 6 points, and the likely cause is the split
+
+Retention over the 27 pairs with real association above 0.2 went 66.6% (run 3) → 60.6%. The worst
+pairs are the same ones as always — `race × native-country` at 11%, `workclass × occupation` at 29%
+— but several mid-table pairs slipped: `age × education` 0.148 → 0.100, `education-num × income`
+0.219 → 0.148, `marital-status × hours-per-week` 0.222 → 0.119 (real values 0.257, 0.324, 0.260).
+
+Run 4 also trained on 11% fewer rows than run 3 — item 4's three-way split landed in the same run,
+which was unavoidable if the holdout was to be honest, but it does confound this. Correlation
+structure is exactly what suffers first from less data. **Do not attribute the drop to item 3
+without the isolation run below.**
+
+### T. The collapse diagnostics say the representation is healthy
+
+`target_std` rose 0.0295 → 0.0650 over the representation stage and then sat flat; `target_rank`
+rose 66.4 → 76.2 of a possible 192 and kept creeping up through the joint stage. Neither is heading
+toward collapse (std → 0, rank → 1). The `jepa` plateau at 0.34 is an equilibrium, not a symptom,
+which is what item 11 was built to be able to say. The instrument has now earned its cost.
+
+### U. Two numbers that look bad and are not
+
+`decode_numeric ≈ 3.9` and `decode_categorical ≈ 1.1` are not comparable to any earlier run's
+`decode` — item 3 changed what the numeric term measures and split the key. And the education repair
+rate reading 50.5% is the *model's* disagreement with a deterministic lookup, which item 21 now
+resolves before the constraint pass rather than after; expect the repair count to keep reporting
+that disagreement while the output stays consistent by construction.
+
+---
+
 ## Next steps
 
-Eight items are done: the modelling and throughput fixes (1, 2, 17), the measurement apparatus
-(4, 9, 10), and two defects the runs exposed (the truncated sampler, the selection metric). The
-apparatus is now earning its keep — items G through K were all read off the logs and the evaluation
-JSON rather than guessed at.
+Fourteen items are done: the modelling fixes (1, 2, 3, 12, 13, 14, 15), the measurement apparatus
+(4, 9, 10, 11, 22), throughput (17), the constraint path (7), and the metadata contract (21). What
+remains is one user-visible defect (item 6), the constraint-path traps (5, 8), the recipe list (16),
+and throughput work (18, 19, 20) that only matters once a run is compute-bound.
 
-Reference numbers, measured against `artifacts/adult/holdout.csv`:
+Reference numbers against `artifacts/adult/holdout.csv`, all at 128 flow steps so the comparison is
+like-for-like:
 
-| metric | run 1 @32 | run 2 @32 | run 2 @512 | run 3 @32 | note |
-|---|---|---|---|---|---|
-| overall_quality | 0.882 | 0.916 | 0.930 | 0.887 | |
-| univariate_fidelity | 0.939 | 0.952 | 0.957 | 0.939 | |
-| **association retention (real > 0.2)** | 52.4% | 51.5% | 59.6% | **60.3%** | the real headline; not in the JSON, compute it |
-| detection roc_auc | 0.665 | 0.6025 | 0.5821 | 0.6614 | lower is better; 0.5 is indistinguishable |
-| utility_relative | 0.941 | 0.937 | 0.926 | 0.937 | |
-| education repair rate | 53% | 69% | 68% | 52% | tracks decoder sharpness, not flow steps |
-| fnlwgt std ratio | 2.59× | 1.00× | 0.98× | 1.03× | fixed by the truncated sampler |
-| final validation `decode` | 0.2394 | 0.6859 | — | 0.2604 | run 2 regressed via the early stop; item 3 replaced this key with `decode_numeric` / `decode_categorical` on a new scale, so run 4 onward is not comparable |
+| metric | run 2 | run 3 | run 4 | note |
+|---|---|---|---|---|
+| overall_quality | 0.928 | 0.900 | 0.918 | |
+| univariate_fidelity | 0.956 | 0.939 | **0.957** | |
+| **association retention (real > 0.2)** | 58.0% | **66.6%** | 60.6% | the real headline; not in the JSON, compute it |
+| detection roc_auc | **0.5855** | 0.6412 | 0.6101 | lower is better; 0.5 is indistinguishable |
+| utility_relative | 0.934 | 0.937 | **0.973** | |
+| `hours-per-week` at exactly 40 | 26.0% | 27.3% | **36.1%** | real 46.4% |
+| `income` share of `>50K` | 18.2% | 14.1% | 18.5% | real 23.7% |
+| training rows | 29,305 | 29,305 | 26,049 | run 4 gave 11% to the test split |
 
-`associations.quality_score` in the JSON is not a useful headline — it read 0.919 for both run 1 and
-run 2 despite individual pairs moving in both directions. Compute retention over the pairs that
-carry structure instead.
+`associations.quality_score` in the JSON is not a useful headline — it read 0.919 across two runs
+whose individual pairs moved in both directions. Compute retention over the pairs that carry
+structure instead. Never select checkpoints on `jepa`, and read `target_std` / `target_rank` as
+curves rather than levels.
 
-**Step 1 — re-evaluate run 3 at the new default. Free, and it settles item N.** The current
-checkpoint has never been sampled at more than 32 steps, which is the one setting the sweep proved
-is too low:
+**Step 1 — retrain, and read five things off the run.** Items 12, 13, 15, 21, 22 and both leftovers
+landed together. Three of them change training numerically (15 changes what the encoder sees, 13
+changes what gradient reaches the backbone, the time sampler changes the estimator), and 12 must
+change nothing at all.
 
-```bash
-for STEPS in 128 512; do
-  tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
-    --flow-steps $STEPS --output outputs/run3-$STEPS.csv
-  tabjepa-evaluate --real artifacts/adult/holdout.csv --generated outputs/run3-$STEPS.csv \
-    --metadata metadata/adult.yaml --output outputs/eval-run3-$STEPS.json
-done
-```
+- **Epoch times.** Item 12 should show up immediately: joint epochs were 22.6s against 15.4s
+  (representation) plus 6.9s (flow). They should fall toward the representation-epoch cost, and
+  validation gets cheaper in every stage.
+- **`decode_numeric_uncond` and `missing_uncond`** (item 15). The unconditional regime is where
+  nearly every cell is absent, so it is where the learned mask embedding should pay.
+- **`flow` variance between adjacent epochs** (item 2's leftover). The stratified sampler should make
+  the flow curve visibly smoother; it was noisy enough in earlier runs that best-epoch selection was
+  choosing among ties.
+- **`flow_uncond` across the flow/joint boundary.** Run 4 fixed it (0.2926 → 0.2896). Item 13 should
+  keep it fixed; a regression here means the conditioning path, not the residual, was the channel.
+- **`education_matches_education_num` in the sample report** (item 21). The output is now consistent
+  by construction, so this number is purely a model diagnostic. It was 50.5% in run 4.
 
-Three readings decide what happens next:
+**Step 2 — the two experiments run 4 earned, in this order. Both are config-only.**
 
-- **`income` share of `>50K`.** 13.0% at 32 steps against a real 24.1%. If it climbs toward 20%, the
-  categorical regression in item N was under-integration and nothing needs reverting.
-- **detection roc_auc.** 0.6614 at 32 steps. If it drops to run 2's 0.58 range, run 3 is strictly
-  better than run 2 and the selection fix carried no cost.
-- **Retention.** 60.3% at 32 steps. The selection fix and the step increase should compose; 65%+
-  would confirm they do.
+1. **Rebalance the decode families.** Run 4 overshot the modal bins — `education-num` at 9 reached
+   37.6% against a real 33.2%, `capital-gain` at 0 reached 94.8% against 91.9% — and marginal spread
+   paid for it (`hours-per-week` std ratio 0.91 → 0.82). The numeric term is ~3.9 nats against ~1.1
+   for categorical, so at equal weights it carries most of the decode gradient. Try
+   `lambda_decode_numeric: 0.3`, change nothing else, and watch the three spike shares and the std
+   ratios together.
+2. **Isolate the association drop.** Retention fell 66.6% → 60.6%, and run 4 changed two things that
+   could explain it: the numeric likelihood and an 11% smaller training set. Re-run with
+   `test_fraction: 0.0` restored... which the guard now makes awkward on purpose, so instead compare
+   against a run at `validation_fraction: 0.05, test_fraction: 0.05` (28,930 training rows). If
+   retention returns toward 66%, the cause was data volume and the honest split is simply worth its
+   price; if it stays at 60%, the numeric likelihood is trading joint structure for marginal
+   sharpness and item 3's weights are the lever.
 
-**If `income` and detection do not recover at 128–512 steps**, then run 3's representation genuinely
-trades marginal fidelity for association fidelity, and the lever to try is `joint_epochs` or a lower
-`lambda_jepa` — not reverting the selection fix, which is independently correct.
+**Step 3 — the remaining code work, in order of user-visible impact.**
 
-**Do not revert on current evidence.** The `all_mask_probability` change has bought nothing
-measurable (52.4% vs 51.5% at matched steps) but it has not demonstrably cost anything either, and
-run 3 changed two things at once. Leave it until step 1 disambiguates item N; reverting now would
-add a third confound. Same for the `metadata/adult.yaml` relationship groups.
+1. **Item 6** — imputation forces `OBSERVED` and leaks a junk value into nullable columns, so
+   `impute` can essentially never emit NULL and `occupation`'s `not_collected` semantics is destroyed
+   on round-trip. The only remaining defect a user would notice directly.
+2. **Item 5** — `derived_mapping` comparisons stringify numerics. Latent for the shipped metadata,
+   but when it fires it rejects an entire conditions request. Item 21's `reconstruct_derived` shows
+   the shape of the fix: coerce both sides to the target column's dtype *before* comparing.
+3. **Item 8** — reverse `derived_mapping` repair writes an unvalidated category. Less likely now that
+   derived columns are reconstructed rather than repaired, but the code path is still reachable when
+   the target is immutable.
+4. **Item 16** — the recipe list: no-decay parameter groups, the `missing` head trained on
+   non-nullable columns, `-math.inf` fills, and the `rare_target` heuristic. Individually small,
+   collectively a day.
+5. **Items 18, 19, 20** — tokenizer batching, vectorized discrete preprocessing, and AMP. Only worth
+   it once a run is compute-bound; at 15s per epoch on MPS it is not.
+6. **Consider dropping `derived` from `MODELED_ROLES`.** Item 21 made derived columns consistent but
+   still spends capacity on them. Excluding them frees a fifteenth of the model and removes the
+   mismatch at its source, at the cost of invalidating checkpoints and removing the column from
+   conditioning and evaluation. Worth deciding after step 1 shows what reconstruction alone bought.
 
-The old caveat about generating in smaller batches no longer applies: item 7 has landed, so a
-handful of unrepairable rows costs a resample of those rows rather than the whole request.
-
-**Step 2 — retrain, and read four things off the run.** Items 3, 11, and 14 all landed together and
-all three change what training does, so this is the run that settles them. Nothing else should change
-in the same retrain.
-
-- **`flow_uncond` across the flow/joint boundary** (item 14). Three runs went 0.3143 → 0.3376,
-  0.1817 → 0.2202, 0.2443 → 0.2763 and never recovered. It should now stay flat or improve. This is
-  the cleanest signal in the run because the mechanism is understood and the prediction is specific.
-- **`hours-per-week`, `capital-gain`, `age`** (item 3). The spike share at exactly 40 (26–28% across
-  every run and step count, real 46.7%), `capital-gain`'s share at 99999 (1.12% against a real 0.49%)
-  and its std ratio (1.64×), and `age`'s std ratio (0.84×). A numpy fit of the new likelihood puts a
-  floor of ~36% on the 40-hour share; the head has five components, so more is possible.
-- **`target_std` and `target_rank`** (item 11). Read as curves. They are instruments, not objectives —
-  do not select on them.
-- **`decode_numeric` versus `decode_categorical`** (item 3). Absolute values are on a new scale and
-  are not comparable to runs 1–3. What is readable is whether one family stalls while the other
-  improves, which is the situation the pooled metric used to hide.
-
-**Step 3 — the next modelling changes, in this order.**
-
-1. **Item 12** — the `joint_losses` refactor. The run confirms the cost estimate: joint epochs took
-   20.0s against 13.0s for representation plus 5.8s for flow, almost exactly the sum. It also removes
-   the dropout inconsistency between the two `encode_online` calls, which item 14 addressed only from
-   the mode side.
-2. **Item 13** — detach `predicted` in the flow's residual target. Promoted: if `flow_uncond` still
-   degrades across the joint boundary after item 14, this is the remaining explanation.
-3. **Item 15** — dedicated learned mask embedding, so masked cells stop encoding as the median.
-   This matters more now: at `all_mask_probability: 0.30`, nearly a third of rows have *every*
-   numeric cell encoding as its column median.
-4. **Item 2's leftover** — per-column time sampling in the flow loss.
-5. **Item 4's leftover** — a genuine three-way split. `holdout.csv` is currently a validation set
-   doing double duty as a test set, which mildly optimistically biases any number selected on it.
-6. **New — honor `derived_from`.** `metadata/adult.yaml` declares `education-num` as
-   `role: derived, derived_from: education`, but `MODELED_ROLES` in `data/metadata.py:21` includes
-   `derived`, so it is modelled as an ordinary independent column and `derived_from` is parsed and
-   never read. The model spends capacity learning a deterministic lookup, gets it wrong half the
-   time, and the repair pass cleans up. Reconstructing derived columns from their mapping after
-   sampling would guarantee consistency and free capacity. The metadata contract is already correct;
-   only the code ignores it.
-7. **New — a `--real` guard in `tabjepa-evaluate`.** Nothing stops someone passing
-   `data/adults.csv` again. If the checkpoint is available, compare the reference file's row count
-   and content hash against the persisted split and warn on overlap.
-
-**In parallel, independent of the training work.** Items 5, 6, and 8 are all in the
-constraint/imputation path and touch no shared code with the above. Item 6 is the one with a
-user-visible consequence — `impute` can essentially never emit NULL in a nullable column, so
-`occupation`'s `not_collected` semantics is destroyed on round-trip — so take it first. Item 5 is a
-latent trap rather than an active bug for the shipped metadata: it needs a conditions CSV with a blank
-`education-num` cell to fire, but when it does it rejects the whole request.
-
-**Testing debt is still the largest risk, though it moved.** Ten changes have now landed. The suite
-gained four tests today — bins tiling and loss non-negativity for the numeric head, the collapse
-diagnostics being present and in range, and two for per-row rejection (row identity, shrinking
-redraws, and the unresolved-row report) — and `_resample_failing_rows` is now the best-covered new
-code in the tree. Still untested: `train.py` in its entirety, `masking.py`, and `models/flow.py`. The
-four tests proposed at the end of Tier 4 remain blocking, and two more are worth adding: one asserting
-`_build_schedule` reaches 1.0 at the end of warmup and its floor at the end of decay, and one
-asserting `_build_validation_set` returns identical masks for the same seed and different ones for a
-different seed.
+**Testing debt, updated.** The suite gained ten tests across the last two rounds: four for the
+numeric head and per-row rejection, four for derived reconstruction and its refusal case, and now
+`tests/test_training_pipeline.py` (the three-way split, the stratified time draw, the mask embedding,
+and `joint_losses` matching the separate calls) plus `tests/test_evaluate_cli.py` (six cases for the
+reference guard). `train.py` has its first tests. Still untested: `masking.py`, the EMA update in
+`models/jepa.py`, `_build_schedule`, and `_build_validation_set` — the four tests proposed at the end
+of Tier 4 remain the ones to write.
 
 Note on verification method, because it constrains what "verified" means above: `.venv` holds macOS
 binaries, so torch cannot be imported from the Linux sandbox these changes were written in. Every
-numeric claim was checked with a numpy mirror of the implementation against the real Adult columns, or
-by executing the shipped function source against the real `ConstraintEngine`. The torch code paths
-themselves need `pytest` run locally.
+numeric claim was checked with a numpy mirror of the implementation against the real Adult columns,
+or by executing the shipped function source against the real `ConstraintEngine` and the real
+preprocessor. The torch code paths themselves need `pytest` run locally.

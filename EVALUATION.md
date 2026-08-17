@@ -11,12 +11,24 @@ are acceptable, so the JSON report preserves each result separately.
 ## Choosing the reference file
 
 Use held-out rows. `tabjepa-train` writes `holdout.csv` alongside the checkpoint
-containing exactly the validation split, and records the split indices in the
-checkpoint under `split`. Passing the full source CSV as `--real` scores the
-candidate against rows the generator was trained on, which inflates univariate and
-association fidelity, distorts the real-vs-generated detector, and measures target
-utility on memorized data. None of the numbers below are comparable with published
-baselines unless the reference is held out.
+containing exactly the **test** split — rows that training never saw and that model
+selection never steered toward — and records all three index sets in the checkpoint
+under `split`. Passing the full source CSV as `--real` scores the candidate against
+rows the generator was trained on, which inflates univariate and association
+fidelity, distorts the real-vs-generated detector, and measures target utility on
+memorized data. None of the numbers below are comparable with published baselines
+unless the reference is held out.
+
+The command enforces this. It looks for `checkpoint.pt` beside the reference file,
+or takes one from `--checkpoint`, and reconstructs the training rows from the
+recorded indices. If more than 1% of the reference rows are training rows it exits
+with an error naming the correct file; `--allow-training-overlap` overrides. The
+tolerance exists because real datasets contain duplicate records — 47 of Adult's
+32,561 rows repeat another row exactly, so a clean holdout collides with training on
+roughly 0.15% of its rows. An actual training-split reference collides on 100%.
+
+Evaluating against an unrelated real dataset is unaffected: the check looks for rows
+that *are* training rows, not for rows that are missing from the holdout.
 
 ## Synthetic data
 
