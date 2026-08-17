@@ -8,8 +8,17 @@ from pathlib import Path
 
 import pandas as pd
 
+from tabjepa.checkpoint import load_split
 from tabjepa.data.metadata import CsvOptions, load_metadata
 from tabjepa.evaluation import evaluate_data
+
+# Row-level overlap below this is duplicate records, not leakage. Real datasets repeat
+# themselves: 47 of Adult's 32,561 rows share their exact values with another row
+# (0.14%), so a perfectly clean 3,256-row holdout still collides with the training
+# split on about 5 rows (0.15%). A reference that is actually the training split
+# collides on 100%, and the full source CSV on ~80%, so the two cases are nowhere near
+# each other.
+OVERLAP_TOLERANCE = 0.01
 
 
 def main() -> None:
@@ -41,6 +50,18 @@ def main() -> None:
     parser.add_argument("--output", default="outputs/evaluation.json")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
+        "--checkpoint",
+        help=(
+            "Checkpoint whose recorded split validates --real. Defaults to "
+            "checkpoint.pt beside the reference file when one exists."
+        ),
+    )
+    parser.add_argument(
+        "--allow-training-overlap",
+        action="store_true",
+        help="Evaluate anyway when --real is found to contain training rows",
+    )
+    parser.add_argument(
         "--max-detection-rows",
         type=int,
         default=20_000,
@@ -50,6 +71,13 @@ def main() -> None:
 
     metadata = load_metadata(args.metadata)
     real = _read_csv(args.real, metadata.csv)
+    _guard_reference(
+        real,
+        Path(args.real).expanduser().resolve(),
+        args.checkpoint,
+        allow_overlap=args.allow_training_overlap,
+        options=metadata.csv,
+    )
     generated = _read_csv(args.generated, metadata.csv)
     incomplete = _read_csv(args.incomplete, metadata.csv) if args.incomplete else None
     report = evaluate_data(
@@ -79,6 +107,104 @@ def main() -> None:
         f"constraint_validity={_format(aggregate.get('constraint_validity'))} "
         f"output={output_path}"
     )
+
+
+def _guard_reference(
+    real: pd.DataFrame,
+    real_path: Path,
+    checkpoint: str | None,
+    allow_overlap: bool,
+    options: CsvOptions,
+) -> None:
+    """Refuse a reference file that provably contains rows the model trained on.
+
+    This is the failure the 2026-08-16 review found first and the one that is hardest
+    to notice afterwards: `README.md` said to evaluate against the full source CSV,
+    90% of which was training data, and every fidelity number in the report was
+    inflated with nothing in the output hinting at it. Nothing structural stopped a
+    repeat, so the check is now on by default and fails closed.
+
+    The evidence comes from the split recorded in the checkpoint. When the source CSV
+    it names is still on disk the check is exact: the training rows are reconstructed
+    from their indices and matched against the reference. Otherwise it falls back to
+    row counts, which still catch the two mistakes people actually make -- passing the
+    whole source CSV, or passing the training split.
+
+    Deliberately *not* flagged: a reference file whose rows are simply absent from the
+    holdout. Evaluating against an unrelated real dataset is a legitimate thing to do,
+    and treating "not the holdout" as "overlaps training" would block it.
+    """
+
+    checkpoint_path = Path(checkpoint).expanduser().resolve() if checkpoint else None
+    if checkpoint_path is None:
+        candidate = real_path.parent / "checkpoint.pt"
+        checkpoint_path = candidate if candidate.is_file() else None
+    if checkpoint_path is None:
+        print(
+            "note: --real was not verified against a training split. Pass --checkpoint "
+            "to confirm the reference file is unseen data."
+        )
+        return
+    if not checkpoint_path.is_file():
+        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
+    split = load_split(checkpoint_path)
+    if split is None:
+        print(f"note: {checkpoint_path} records no split; --real could not be verified.")
+        return
+
+    holdout_csv = split.get("holdout_csv")
+    if holdout_csv and Path(holdout_csv).expanduser().resolve() == real_path:
+        return
+    problems: list[str] = []
+    train_indices = list(split.get("train_indices") or ())
+    train_rows = len(train_indices)
+    total_rows = int(split.get("source_rows") or 0) or sum(
+        len(split.get(key) or ())
+        for key in ("train_indices", "validation_indices", "test_indices")
+    )
+    if len(real) == total_rows and total_rows:
+        problems.append(
+            f"{real_path.name} has {len(real):,} rows, the size of the full source "
+            f"dataset; {train_rows:,} of those rows are training data"
+        )
+    elif len(real) == train_rows and train_rows:
+        problems.append(f"{real_path.name} is the size of the training split ({train_rows:,} rows)")
+
+    source_csv = split.get("source_csv")
+    if source_csv and Path(source_csv).is_file() and train_indices:
+        source = _read_csv(str(source_csv), options)
+        shared = [column for column in real.columns if column in source.columns]
+        if shared and max(train_indices) < len(source):
+            trained = set(_row_keys(source.iloc[train_indices][shared]))
+            overlap = sum(1 for row in _row_keys(real[shared]) if row in trained)
+            rate = overlap / max(1, len(real))
+            if rate > OVERLAP_TOLERANCE:
+                problems.append(
+                    f"{overlap:,} of {len(real):,} reference rows ({rate:.1%}) appear in "
+                    f"the training split of {Path(source_csv).name}"
+                )
+    elif not problems:
+        print(
+            f"note: {Path(source_csv).name if source_csv else 'the source CSV'} is no longer "
+            "on disk, so --real was checked by row count only."
+        )
+    if not problems:
+        return
+    message = (
+        "--real overlaps data the model was trained on: "
+        + "; ".join(problems)
+        + f". Evaluate against {holdout_csv or 'the holdout written by training'} instead, "
+        "or pass --allow-training-overlap to proceed knowing the metrics are inflated."
+    )
+    if not allow_overlap:
+        raise SystemExit(f"error: {message}")
+    print(f"warning: {message}")
+
+
+def _row_keys(frame: pd.DataFrame) -> list[tuple[str, ...]]:
+    """Hashable, dtype-insensitive row keys for membership tests."""
+
+    return list(map(tuple, frame.astype("string").fillna("").to_numpy()))
 
 
 def _read_csv(path: str, options: CsvOptions) -> pd.DataFrame:

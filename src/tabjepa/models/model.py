@@ -27,6 +27,52 @@ class TabJEPAFlowModel(nn.Module):
         self.flow = ResidualFlow(model_config)
         self.decoder = HeterogeneousDecoder(schema, preprocessor, model_config)
 
+    def _encode(
+        self,
+        values: torch.Tensor,
+        states: torch.Tensor,
+        target_mask: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The forward half every loss shares: one online pass and one EMA pass.
+
+        Factored out so the joint stage can compute it once instead of once per loss
+        family. Beyond the wasted compute, running it twice while dropout is active
+        produced two *different* memories, so the flow was conditioned on a memory
+        the JEPA loss had never seen.
+        """
+
+        corrupted_values, corrupted_states = corrupt_for_context(values, states, target_mask)
+        memory, memory_padding = self.jepa.encode_online(
+            corrupted_values, corrupted_states, hidden_features=target_mask
+        )
+        predicted, queries = self.jepa.predict_targets(memory, memory_padding)
+        target = self.jepa.encode_target(values, states)
+        return memory, memory_padding, predicted, queries, target
+
+    def _representation_terms(
+        self,
+        predicted: torch.Tensor,
+        target: torch.Tensor,
+        values: torch.Tensor,
+        states: torch.Tensor,
+        target_mask: torch.Tensor,
+        diagnostics: bool,
+    ) -> dict[str, torch.Tensor]:
+        # ``target`` is produced under ``no_grad``; this trains the decoder heads
+        # to read the target-encoder space without touching the EMA branch.
+        predicted_loss = self.decoder.loss(predicted, values, states, selection=target_mask)
+        target_loss = self.decoder.loss(target, values, states, selection=target_mask)
+        losses = {
+            "jepa": self.jepa.jepa_loss(predicted, target, target_mask),
+            "decode_numeric": predicted_loss.numeric + target_loss.numeric,
+            "decode_categorical": predicted_loss.categorical + target_loss.categorical,
+            "missing": predicted_loss.missing + target_loss.missing,
+            "constraint": self.decoder.constraint_penalty(predicted),
+        }
+        if diagnostics:
+            losses.update(self.jepa.collapse_diagnostics(target, target_mask))
+        return losses
+
     def representation_losses(
         self,
         values: torch.Tensor,
@@ -51,26 +97,10 @@ class TabJEPAFlowModel(nn.Module):
         on for validation, which is the per-epoch curve worth watching.
         """
 
-        corrupted_values, corrupted_states = corrupt_for_context(values, states, target_mask)
-        memory, memory_padding = self.jepa.encode_online(
-            corrupted_values, corrupted_states, hidden_features=target_mask
+        _, _, predicted, _, target = self._encode(values, states, target_mask)
+        return self._representation_terms(
+            predicted, target, values, states, target_mask, diagnostics
         )
-        predicted, _ = self.jepa.predict_targets(memory, memory_padding)
-        target = self.jepa.encode_target(values, states)
-        # ``target`` is produced under ``no_grad``; this trains the decoder heads
-        # to read the target-encoder space without touching the EMA branch.
-        predicted_loss = self.decoder.loss(predicted, values, states, selection=target_mask)
-        target_loss = self.decoder.loss(target, values, states, selection=target_mask)
-        losses = {
-            "jepa": self.jepa.jepa_loss(predicted, target, target_mask),
-            "decode_numeric": predicted_loss.numeric + target_loss.numeric,
-            "decode_categorical": predicted_loss.categorical + target_loss.categorical,
-            "missing": predicted_loss.missing + target_loss.missing,
-            "constraint": self.decoder.constraint_penalty(predicted),
-        }
-        if diagnostics:
-            losses.update(self.jepa.collapse_diagnostics(target, target_mask))
-        return losses
 
     def flow_loss(
         self,
@@ -82,12 +112,9 @@ class TabJEPAFlowModel(nn.Module):
     ) -> torch.Tensor:
         context = torch.enable_grad() if backbone_grad else torch.no_grad()
         with context:
-            corrupted_values, corrupted_states = corrupt_for_context(values, states, target_mask)
-            memory, memory_padding = self.jepa.encode_online(
-                corrupted_values, corrupted_states, hidden_features=target_mask
+            memory, memory_padding, predicted, queries, target = self._encode(
+                values, states, target_mask
             )
-            predicted, queries = self.jepa.predict_targets(memory, memory_padding)
-            target = self.jepa.encode_target(values, states)
         return self.flow.loss(
             target,
             predicted,
@@ -97,6 +124,40 @@ class TabJEPAFlowModel(nn.Module):
             target_mask,
             generator=generator,
         )
+
+    def joint_losses(
+        self,
+        values: torch.Tensor,
+        states: torch.Tensor,
+        target_mask: torch.Tensor,
+        generator: torch.Generator | None = None,
+        diagnostics: bool = False,
+    ) -> tuple[dict[str, torch.Tensor], torch.Tensor]:
+        """Both loss families from a single shared forward pass.
+
+        ``representation_losses`` followed by ``flow_loss`` runs the online encoder,
+        the predictor and the EMA encoder twice for quantities that are identical by
+        construction -- four encoder passes where two suffice. This computes them
+        once. Gradient scope follows the caller: the joint stage runs it under grad,
+        validation under ``no_grad``.
+        """
+
+        memory, memory_padding, predicted, queries, target = self._encode(
+            values, states, target_mask
+        )
+        representation = self._representation_terms(
+            predicted, target, values, states, target_mask, diagnostics
+        )
+        flow = self.flow.loss(
+            target,
+            predicted,
+            queries,
+            memory,
+            memory_padding,
+            target_mask,
+            generator=generator,
+        )
+        return representation, flow
 
     @torch.no_grad()
     def sample_unconditional(

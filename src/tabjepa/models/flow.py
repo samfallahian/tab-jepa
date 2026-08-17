@@ -86,24 +86,50 @@ class ResidualFlow(nn.Module):
         residual_1: torch.Tensor,
         generator: torch.Generator | None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Draw the flow's noise and time, optionally from a fixed generator.
+        """Draw the flow's noise and a stratified time, optionally from a generator.
 
-        Without a generator the loss is stochastic, which is correct for training
+        The loss is a Monte Carlo estimate of an integral over ``t in [0, 1]``, and
+        drawing one independent uniform per row leaves that estimate noisier than it
+        needs to be: with 256 rows, iid draws leave gaps and clusters across the
+        interval every step. Times are instead drawn as a *low-discrepancy* set --
+        one random offset shared by the batch, plus an even stride, randomly
+        assigned to rows (Kingma et al.'s variance-reduction trick for diffusion
+        training). Each batch then covers the interval evenly, the estimator stays
+        unbiased, and it costs one extra random number.
+
+        **Not per column, deliberately.** The obvious alternative is a separate time
+        per row *and* column, which multiplies the number of distinct time points by
+        ``C``. But ``sample`` integrates every column along one shared clock, so the
+        equal-time diagonal is the only configuration the network is ever asked to
+        evaluate -- and under independent per-column times that diagonal has
+        probability zero. For 15 columns, the chance that all of them land within
+        even a 0.05-wide window is 9e-18 (measured: zero occurrences in two million
+        draws), so the sampler would be querying a region training never visits.
+        Per-column time is the right move only
+        alongside a sampler that staggers columns in time, which is a much larger
+        change with no evidence behind it yet.
+
+        Without a generator the draw is stochastic, which is correct for training
         but makes a validation number that cannot be compared between epochs.
         Generators are drawn on their own device (CPU during validation, so the
         behaviour is identical on every backend) and then moved.
         """
 
+        rows = residual_1.shape[0]
+        device = residual_1.device
         if generator is None:
-            return (
-                torch.randn_like(residual_1),
-                torch.rand(residual_1.shape[0], device=residual_1.device),
-            )
-        residual_0 = torch.randn(
-            residual_1.shape, generator=generator, dtype=residual_1.dtype
-        )
-        time = torch.rand(residual_1.shape[0], generator=generator, dtype=residual_1.dtype)
-        return residual_0.to(residual_1.device), time.to(residual_1.device)
+            residual_0 = torch.randn_like(residual_1)
+            offset = torch.rand(1, device=device, dtype=residual_1.dtype)
+            order = torch.randperm(rows, device=device)
+        else:
+            residual_0 = torch.randn(
+                residual_1.shape, generator=generator, dtype=residual_1.dtype
+            ).to(device)
+            offset = torch.rand(1, generator=generator, dtype=residual_1.dtype).to(device)
+            order = torch.randperm(rows, generator=generator).to(device)
+        stride = torch.arange(rows, device=device, dtype=residual_1.dtype) / rows
+        time = torch.remainder(offset + stride, 1.0)[order]
+        return residual_0, time
 
     def loss(
         self,
@@ -115,7 +141,15 @@ class ResidualFlow(nn.Module):
         target_mask: torch.Tensor,
         generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        residual_1 = target_embeddings.detach() - predicted
+        # ``predicted`` is detached *here*, where it defines the regression target,
+        # and left attached below, where it conditions the velocity network. With it
+        # attached in both places the flow loss rewarded the predictor for making the
+        # residual easy to model -- shrinking it, or reducing its variance -- which is
+        # a different objective from the JEPA cosine loss applied to the same tensor,
+        # and at ``lambda_flow: 1.0`` it was not down-weighted. The backbone can still
+        # adapt to the flow through the conditioning path, which is the deliberate
+        # channel for it.
+        residual_1 = target_embeddings.detach() - predicted.detach()
         residual_0, time = self._draw(residual_1, generator)
         residual_t = (1.0 - time[:, None, None]) * residual_0 + time[:, None, None] * residual_1
         target_velocity = residual_1 - residual_0

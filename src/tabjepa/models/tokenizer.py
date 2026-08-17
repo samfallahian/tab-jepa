@@ -55,6 +55,17 @@ class TypeAwareTokenizer(nn.Module):
             else:
                 raise NotImplementedError(feature.kind.value)
         self.value_modules = nn.ModuleList(value_modules)
+        # A dedicated value token for cells that have no value. The encoded scale puts
+        # the median of every numeric column at exactly 0.0, and both the missing
+        # placeholder (`preprocessing.py`) and the masking sentinel
+        # (`corrupt_for_context`) write 0.0 -- so an absent cell arrived at the
+        # encoder carrying the RBF embedding of its column's *median*, a strong and
+        # entirely spurious "this is a typical value" signal that the network had to
+        # learn to subtract. The state embedding marked the cell, but the value
+        # channel contradicted it. This also removes the hidden dependency on 0.0
+        # being a benign sentinel.
+        self.absent_embedding = nn.Parameter(torch.zeros(embedding_dim))
+        nn.init.normal_(self.absent_embedding, std=0.02)
         self.normalization = nn.LayerNorm(embedding_dim)
 
     def forward(self, values: torch.Tensor, states: torch.Tensor) -> torch.Tensor:
@@ -72,6 +83,10 @@ class TypeAwareTokenizer(nn.Module):
                 value_embedding = self.value_modules[index](values[:, index].long())
             outputs.append(value_embedding)
         value_tokens = torch.stack(outputs, dim=1)
+        absent = states != int(ValueState.OBSERVED)
+        value_tokens = torch.where(
+            absent.unsqueeze(-1), self.absent_embedding.to(value_tokens.dtype), value_tokens
+        )
         return self.normalization(base + value_tokens + self.state_embedding(states))
 
     def query_tokens(self, batch_size: int, device: torch.device) -> torch.Tensor:

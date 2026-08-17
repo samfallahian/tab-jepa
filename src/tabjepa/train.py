@@ -26,12 +26,38 @@ from tabjepa.synthesis import synthesize
 
 
 def _split_indices(
-    rows: int, validation_fraction: float, seed: int
-) -> tuple[np.ndarray, np.ndarray]:
+    rows: int,
+    validation_fraction: float,
+    test_fraction: float,
+    seed: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Split into train, validation (model selection), and test (reporting).
+
+    Early stopping and best-epoch restore consume the validation split, so any
+    number computed on it is optimistically biased -- it is the split the run was
+    steered toward. The test split is never touched during training and is what
+    ``holdout.csv`` contains.
+
+    The test block is taken from the *front* of the permutation, which is where the
+    two-way split used to take its validation rows. At a fixed seed the holdout file
+    therefore contains exactly the rows it contained before, and evaluation numbers
+    stay comparable across this change; the new validation split is carved out of
+    what used to be training data.
+    """
+
     generator = np.random.default_rng(seed)
     indices = generator.permutation(rows)
+    test_rows = max(1, int(rows * test_fraction))
     validation_rows = max(1, int(rows * validation_fraction))
-    return indices[validation_rows:], indices[:validation_rows]
+    if test_rows + validation_rows >= rows:
+        raise ValueError(
+            f"validation_fraction + test_fraction leave no training rows for {rows} rows"
+        )
+    return (
+        indices[test_rows + validation_rows :],
+        indices[test_rows : test_rows + validation_rows],
+        indices[:test_rows],
+    )
 
 
 def _limit(indices: np.ndarray, maximum: int | None) -> np.ndarray:
@@ -395,8 +421,7 @@ def train_joint(
         for values, states in loader:
             values, states = values.to(device), states.to(device)
             target_mask = mask_sampler.sample(values)
-            representation = model.representation_losses(values, states, target_mask)
-            flow = model.flow_loss(values, states, target_mask, backbone_grad=True)
+            representation, flow = model.joint_losses(values, states, target_mask)
             total = (
                 _weighted_representation_loss(representation, config)
                 + float(config["lambda_flow"]) * flow
@@ -440,11 +465,11 @@ def _score_masks(
     for (values, states), mask in zip(validation.loader, masks, strict=True):
         values, states = values.to(device), states.to(device)
         target_mask = mask.to(device)
-        representation = model.representation_losses(
-            values, states, target_mask, diagnostics=diagnostics
-        )
-        flow = model.flow_loss(
-            values, states, target_mask, backbone_grad=False, generator=generator
+        # One shared forward pass for both families (item 12). Validation runs this
+        # twice per epoch -- once per mask regime -- so it was the second-largest
+        # consumer of the duplicated encode.
+        representation, flow = model.joint_losses(
+            values, states, target_mask, generator=generator, diagnostics=diagnostics
         )
         metrics.append(
             {
@@ -494,13 +519,20 @@ def run(config: dict) -> Path:
     metadata_path = project_path(data_config["metadata_path"])
     dataset_metadata = load_metadata(metadata_path)
     frame = load_csv_dataset(csv_path, dataset_metadata)
-    train_indices, validation_indices = _split_indices(
-        len(frame), float(data_config["validation_fraction"]), seed
+    validation_fraction = float(data_config["validation_fraction"])
+    # A config written before the three-way split gets a test set the same size as
+    # its validation set rather than silently keeping a holdout that model selection
+    # has already seen.
+    test_fraction = float(data_config.get("test_fraction", validation_fraction))
+    train_indices, validation_indices, test_indices = _split_indices(
+        len(frame), validation_fraction, test_fraction, seed
     )
     train_indices = _limit(train_indices, data_config.get("max_train_rows"))
     validation_indices = _limit(validation_indices, data_config.get("max_validation_rows"))
+    test_indices = _limit(test_indices, data_config.get("max_test_rows"))
     train_frame = frame.iloc[train_indices].reset_index(drop=True)
     validation_frame = frame.iloc[validation_indices].reset_index(drop=True)
+    test_frame = frame.iloc[test_indices].reset_index(drop=True)
     schema = dataset_metadata.schema
     preprocessor = TabularPreprocessor(schema).fit(train_frame)
     train_encoded = preprocessor.transform(train_frame)
@@ -510,9 +542,19 @@ def run(config: dict) -> Path:
     )
     print(
         f"dataset={schema.name} rows train={len(train_frame):,} "
-        f"validation={len(validation_frame):,} "
+        f"validation={len(validation_frame):,} test={len(test_frame):,} "
         f"columns={len(schema.features)}"
     )
+    derived = preprocessor.derived_columns()
+    if derived:
+        print(f"derived_columns_rebuilt_after_sampling={derived}")
+    rejected = preprocessor.rejected_derived_columns()
+    if rejected:
+        # The metadata claims a functional dependency the training data does not
+        # support. Rebuilding the column would destroy information, so it is left to
+        # the model -- but the disagreement is worth knowing about.
+        formatted = {name: round(rate, 4) for name, rate in rejected.items()}
+        print(f"warning derived_from_not_deterministic={formatted}")
 
     train_loader = _loader(
         train_encoded,
@@ -537,9 +579,12 @@ def run(config: dict) -> Path:
     output_directory.mkdir(parents=True, exist_ok=True)
     # Written before training so the holdout survives an interrupted run. Evaluate
     # against this file, never against the source CSV: the model has seen the rest.
+    # These are the *test* rows -- no epoch was selected on them, no weight restored
+    # because of them. The validation split, which model selection did steer toward,
+    # is deliberately not written here.
     holdout_path = output_directory / "holdout.csv"
-    validation_frame.to_csv(holdout_path, index=False)
-    print(f"holdout={holdout_path} rows={len(validation_frame):,}")
+    test_frame.to_csv(holdout_path, index=False)
+    print(f"holdout={holdout_path} rows={len(test_frame):,} source=test-split")
 
     validation = _build_validation_set(validation_loader, mask_sampler, seed)
     training_config = config["training"]
@@ -560,7 +605,10 @@ def run(config: dict) -> Path:
             "seed": seed,
             "train_indices": [int(index) for index in train_indices],
             "validation_indices": [int(index) for index in validation_indices],
+            "test_indices": [int(index) for index in test_indices],
             "holdout_csv": str(holdout_path),
+            "source_csv": str(csv_path),
+            "source_rows": int(len(frame)),
         },
     )
 
