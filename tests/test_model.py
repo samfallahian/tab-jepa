@@ -525,3 +525,140 @@ def test_synthesis_is_reproducible_from_an_explicit_generator(
 
     pd.testing.assert_frame_equal(sample(3), sample(3))
     assert not sample(3).equals(sample(4))
+
+
+def test_refinement_rounds_condition_each_pass_on_the_others(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """Every generated cell must be re-decoded with the rest of the row as context.
+
+    The point is the *conditioning*, so the test records what the encoder was shown on
+    each pass rather than asserting on the sampled values: pass 0 sees no context, and
+    every later pass sees a row where only its own group is hidden.
+    """
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    ).eval()
+    columns = len(schema.features)
+    rows = 6
+    hidden_per_pass: list[torch.Tensor] = []
+    original_encode = model.jepa.encode_online
+
+    def recording_encode(values, states, hidden_features=None):
+        hidden_per_pass.append(hidden_features.clone())
+        return original_encode(values, states, hidden_features=hidden_features)
+
+    model.jepa.encode_online = recording_encode  # type: ignore[method-assign]
+
+    sampled_values, sampled_states = model.sample_unconditional(
+        rows, torch.device("cpu"), flow_steps=2, generator=torch.Generator().manual_seed(1)
+    )
+    single_pass = len(hidden_per_pass)
+    hidden_per_pass.clear()
+    model.sample_conditional(
+        torch.zeros((rows, columns)),
+        torch.full((rows, columns), int(ValueState.ARTIFICIAL_MASK), dtype=torch.long),
+        torch.zeros((rows, columns), dtype=torch.bool),
+        flow_steps=2,
+        generator=torch.Generator().manual_seed(1),
+        refinement_rounds=3,
+    )
+
+    assert single_pass == 1
+    # One unconditional pass plus one pass per round.
+    assert len(hidden_per_pass) == 4
+    assert bool(hidden_per_pass[0].all()), "the first pass has no context by construction"
+    refinement = torch.stack(hidden_per_pass[1:])
+    # Each later pass hides one group, so together they partition the row exactly once.
+    assert torch.equal(refinement.sum(dim=0), torch.ones((rows, columns), dtype=torch.long))
+    # Every pass leaves the rest of the row visible as context.
+    for hidden in hidden_per_pass[1:]:
+        assert not bool(hidden.all())
+    assert sampled_values.shape == (rows, columns)
+    assert sampled_states.shape == (rows, columns)
+
+
+def test_refinement_preserves_conditions_and_rejects_negative_rounds(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    ).eval()
+
+    frame, _ = synthesize(
+        model,
+        preprocessor,
+        flow_steps=2,
+        conditions={"income": ">50K", "sex": "Female", "age": 39},
+        rows=4,
+        device=torch.device("cpu"),
+        refinement_rounds=2,
+    )
+
+    assert frame["income"].tolist() == [">50K"] * 4
+    assert frame["sex"].tolist() == ["Female"] * 4
+    assert frame["age"].tolist() == [39] * 4
+
+    with pytest.raises(ValueError, match="refinement_rounds"):
+        model.sample_conditional(
+            torch.zeros((2, len(schema.features))),
+            torch.zeros((2, len(schema.features)), dtype=torch.long),
+            torch.zeros((2, len(schema.features)), dtype=torch.bool),
+            flow_steps=2,
+            refinement_rounds=-1,
+        )
+
+
+def test_a_reconstructed_derived_column_is_not_modelled(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """No decode loss, no draw, no constraint penalty -- and still consistent output.
+
+    ``education-num`` is a deterministic function of ``education`` whose source cannot be
+    missing, so reconstruction covers every row. Training a head for it spent capacity on
+    a lookup and the model still disagreed with the mapping on ~45% of sampled rows.
+    """
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    )
+    education_num = schema.column_names.index("education-num")
+    assert model.decoder.reconstructed == frozenset({education_num})
+
+    encoded = preprocessor.transform(adult_frame)
+    values = torch.from_numpy(encoded.values)
+    states = torch.from_numpy(encoded.states)
+    mask = torch.ones_like(states, dtype=torch.bool)
+    losses = model.representation_losses(values, states, mask)
+    sum(losses.values()).backward()
+
+    # The head receives no gradient at all.
+    head = model.decoder.value_heads[education_num]
+    assert all(parameter.grad is None for parameter in head.parameters())
+    # Its neighbours still do.
+    other = model.decoder.value_heads[schema.column_names.index("age")]
+    assert all(parameter.grad is not None for parameter in other.parameters())
+
+    # And the sampled output is exactly the mapping, not the model's guess.
+    model.eval()
+    frame, report = synthesize(
+        model, preprocessor, flow_steps=2, rows=16, device=torch.device("cpu")
+    )
+    expected = frame["education"].map(
+        next(
+            constraint.parameters["mapping"]
+            for constraint in schema.constraints
+            if constraint.kind == "derived_mapping"
+        )
+    )
+    assert frame["education-num"].tolist() == expected.tolist()
+    # Reconstruction happens before the constraint pass, so it is no longer reported as
+    # a repair.
+    assert report.repairs.get("education_matches_education_num", 0) == 0

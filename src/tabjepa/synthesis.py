@@ -108,6 +108,7 @@ def synthesize(
     device: torch.device | None = None,
     max_rejection_attempts: int = 10,
     generator: torch.Generator | None = None,
+    refinement_rounds: int = 0,
 ) -> tuple[pd.DataFrame, ConstraintReport]:
     """Generate complete domain-scale rows, optionally conditioned on some columns.
 
@@ -127,6 +128,7 @@ def synthesize(
     engine = ConstraintEngine(preprocessor.schema, preprocessor)
     support = engine.encoded_support(batch.encoded, batch.mask, preprocessor)
     support_tensors = _support_tensors(support, device)
+    condition_columns = pd.DataFrame(batch.mask, columns=preprocessor.schema.column_names)
 
     def draw(pending: np.ndarray) -> pd.DataFrame:
         row_index = torch.from_numpy(pending).to(device)
@@ -136,24 +138,22 @@ def synthesize(
             condition_mask[row_index],
             flow_steps,
             generator=generator,
+            refinement_rounds=refinement_rounds,
             **_slice_support(support_tensors, row_index),
         )
-        return _decode_samples(preprocessor, sampled_values, sampled_states)
-
-    condition_columns = pd.DataFrame(
-        batch.mask, columns=preprocessor.schema.column_names
-    )
-
-    def repair(drawn: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
-        # Derived columns are rebuilt from their source before the constraint pass, so
-        # the relationship holds by construction rather than by repair. The violation
-        # counts in the report are computed on ``drawn``, upstream of this, so they
-        # still measure what the model actually produced.
+        # Derived columns are rebuilt from their source as part of decoding, not as a
+        # repair: the decoder does not model them at all when their source cannot be
+        # missing. The relationship therefore holds by construction, and the constraint
+        # report counts only violations the model is actually responsible for.
+        drawn = _decode_samples(preprocessor, sampled_values, sampled_states)
         rebuilt, _ = preprocessor.reconstruct_derived(
             drawn, protected=condition_columns.iloc[pending].reset_index(drop=True)
         )
+        return rebuilt
+
+    def repair(drawn: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
         repaired, _ = engine.validate_and_repair(
-            rebuilt,
+            drawn,
             immutable_columns=batch.frame.columns,
             reject_unresolved=False,
         )
@@ -257,6 +257,7 @@ def impute(
     device: torch.device | None = None,
     max_rejection_attempts: int = 10,
     generator: torch.Generator | None = None,
+    refinement_rounds: int = 0,
 ) -> tuple[pd.DataFrame, ConstraintReport]:
     """Impute every target cell while preserving observed cells.
 
@@ -295,6 +296,7 @@ def impute(
             row_condition,
             flow_steps,
             generator=generator,
+            refinement_rounds=refinement_rounds,
             **_slice_support(support_tensors, row_index),
         )
         # The decoder always samples a value, even when its missingness head fired
@@ -306,17 +308,19 @@ def impute(
         # semantics was destroyed on every round trip.
         force_observed = ~row_condition & ~forced_missing[row_index] & ~nullable
         sampled_states = sampled_states.masked_fill(force_observed, int(ValueState.OBSERVED))
-        return _decode_samples(preprocessor, sampled_values, sampled_states)
+        # An observed cell is never overwritten by reconstruction: if a user supplies an
+        # education-num that disagrees with the education they also supplied, that is a
+        # conflict for the constraint pass to resolve, not for reconstruction.
+        drawn = _decode_samples(preprocessor, sampled_values, sampled_states)
+        rebuilt, _ = preprocessor.reconstruct_derived(
+            drawn, protected=immutable_cells.iloc[pending].reset_index(drop=True)
+        )
+        return rebuilt
 
     def repair(drawn: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
-        protected = immutable_cells.iloc[pending].reset_index(drop=True)
-        # An observed cell is never overwritten: if a user supplies an
-        # education-num that disagrees with the education they also supplied,
-        # that is a conflict for the constraint pass, not for reconstruction.
-        rebuilt, _ = preprocessor.reconstruct_derived(drawn, protected=protected)
         repaired, _ = engine.validate_and_repair(
-            rebuilt,
-            immutable_cells=protected,
+            drawn,
+            immutable_cells=immutable_cells.iloc[pending].reset_index(drop=True),
             reject_unresolved=False,
         )
         return repaired
@@ -345,6 +349,7 @@ def complete_rows(
     device: torch.device | None = None,
     max_rejection_attempts: int = 10,
     generator: torch.Generator | None = None,
+    refinement_rounds: int = 0,
 ) -> CompletionResult:
     """Draw one or more joint completions for every partially observed row.
 
@@ -378,6 +383,7 @@ def complete_rows(
         device=device,
         max_rejection_attempts=max_rejection_attempts,
         generator=generator,
+        refinement_rounds=refinement_rounds,
     )
     source_labels = np.repeat(partial.index.to_numpy(), completions_per_row)
     completion_numbers = np.tile(np.arange(completions_per_row), row_count)

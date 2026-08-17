@@ -6,6 +6,7 @@ import torch
 from torch import nn
 
 from tabjepa.data.preprocessing import TabularPreprocessor
+from tabjepa.device import random_uniform
 from tabjepa.masking import corrupt_for_context
 from tabjepa.models.decoders import HeterogeneousDecoder
 from tabjepa.models.flow import ResidualFlow
@@ -166,6 +167,7 @@ class TabJEPAFlowModel(nn.Module):
         device: torch.device,
         flow_steps: int,
         generator: torch.Generator | None = None,
+        refinement_rounds: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample complete rows without any observed context."""
 
@@ -181,7 +183,12 @@ class TabJEPAFlowModel(nn.Module):
         )
         condition_mask = torch.zeros((rows, column_count), dtype=torch.bool, device=device)
         return self.sample_conditional(
-            values, states, condition_mask, flow_steps, generator=generator
+            values,
+            states,
+            condition_mask,
+            flow_steps,
+            generator=generator,
+            refinement_rounds=refinement_rounds,
         )
 
     @torch.no_grad()
@@ -196,12 +203,18 @@ class TabJEPAFlowModel(nn.Module):
         support_mask: torch.Tensor | None = None,
         categorical_allowed: dict[int, torch.Tensor] | None = None,
         generator: torch.Generator | None = None,
+        refinement_rounds: int = 0,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Complete rows while preserving the cells selected by ``condition_mask``.
 
         ``values`` and ``states`` contain encoded condition values. Unselected cells
         may contain placeholders; they are hidden from the context encoder. The mask
         may differ by row, which also makes this the low-level imputation API.
+
+        ``refinement_rounds`` re-decodes the generated cells in passes, each pass
+        conditioned on the concrete values the other passes produced. See
+        :meth:`_refine` for why that is the lever that matters for cross-column
+        structure; ``0`` keeps the single-pass behaviour.
         """
 
         column_count = len(self.schema.features)
@@ -243,10 +256,133 @@ class TabJEPAFlowModel(nn.Module):
                 raise ValueError("constraint support cannot overwrite explicit conditions")
         if flow_steps <= 0:
             raise ValueError("flow_steps must be positive")
+        if refinement_rounds < 0:
+            raise ValueError("refinement_rounds must be nonnegative")
 
         target_mask = ~condition_mask
         if not bool(target_mask.any()):
             return values.clone(), states.clone()
+        sampled_values, sampled_states = self._sample_once(
+            values,
+            states,
+            condition_mask,
+            flow_steps,
+            support_values,
+            support_states,
+            support_mask,
+            categorical_allowed,
+            generator,
+        )
+        if refinement_rounds == 0:
+            return sampled_values, sampled_states
+        return self._refine(
+            sampled_values,
+            sampled_states,
+            target_mask,
+            flow_steps,
+            support_values,
+            support_states,
+            support_mask,
+            categorical_allowed,
+            generator,
+            refinement_rounds,
+        )
+
+    @torch.no_grad()
+    def _refine(
+        self,
+        sampled_values: torch.Tensor,
+        sampled_states: torch.Tensor,
+        target_mask: torch.Tensor,
+        flow_steps: int,
+        support_values: torch.Tensor | None,
+        support_states: torch.Tensor | None,
+        support_mask: torch.Tensor | None,
+        categorical_allowed: dict[int, torch.Tensor] | None,
+        generator: torch.Generator | None,
+        rounds: int,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Re-decode the generated cells in passes, each conditioned on the others.
+
+        This is aimed at the one defect that survived every other change: across five
+        runs the synthetic data retained only ~65% of the association strength of the
+        pairs that carry real structure, while marginal fidelity, detection and utility
+        all improved to near-real. The mechanism is decoding, not the flow.
+        ``HeterogeneousDecoder.sample`` draws every column independently given its
+        embedding, so whatever per-column entropy is left after the flow enters the row
+        as *independent* noise -- and independent noise across columns is exactly what
+        dilutes a correlation. The flow-steps sweep isolated this: statistical
+        association improves with integration accuracy, a hard functional dependency
+        does not move at all.
+
+        Conditioning on realized values is the fix, and the model was already trained
+        for it. The masking curriculum spends most of its steps on partially observed
+        rows, so re-encoding a half-built row is the *best*-trained regime the model
+        has, not an extrapolation. Target cells are partitioned into ``rounds`` groups
+        per row; each pass hides one group, re-encodes everything else as context, and
+        re-samples. Every generated cell therefore ends up drawn conditioned on
+        concrete values for roughly ``(rounds - 1) / rounds`` of the row.
+
+        This is pseudo-Gibbs, not Gibbs: the per-column conditionals come from one
+        jointly trained model but are not guaranteed mutually consistent, so more
+        rounds do not converge to a well-defined joint. Two to four passes are the
+        useful range, and the cost is one extra flow integration per pass.
+        """
+
+        assignment = random_uniform(
+            tuple(sampled_values.shape), sampled_values.device, generator
+        )
+        groups = (assignment * rounds).long().clamp_(max=rounds - 1)
+        for round_index in range(rounds):
+            resample = target_mask & (groups == round_index)
+            if not bool(resample.any()):
+                continue
+            # Everything not being re-sampled is context: the caller's conditions, the
+            # constraint engine's forced cells, and whatever the earlier passes
+            # produced. Forced cells are deliberately included -- their values are
+            # already in ``sampled_values``, so treating them as context is free
+            # information. (The overlap check that would reject this lives in
+            # ``sample_conditional``, which validates the caller's arguments, not here.)
+            round_condition = ~resample
+            round_values = torch.where(
+                resample, torch.zeros_like(sampled_values), sampled_values
+            )
+            round_states = torch.where(
+                resample,
+                torch.full_like(sampled_states, int(ValueState.ARTIFICIAL_MASK)),
+                sampled_states,
+            )
+            refreshed_values, refreshed_states = self._sample_once(
+                round_values,
+                round_states,
+                round_condition,
+                flow_steps,
+                support_values,
+                support_states,
+                support_mask,
+                categorical_allowed,
+                generator,
+            )
+            sampled_values = torch.where(resample, refreshed_values, sampled_values)
+            sampled_states = torch.where(resample, refreshed_states, sampled_states)
+        return sampled_values, sampled_states
+
+    @torch.no_grad()
+    def _sample_once(
+        self,
+        values: torch.Tensor,
+        states: torch.Tensor,
+        condition_mask: torch.Tensor,
+        flow_steps: int,
+        support_values: torch.Tensor | None,
+        support_states: torch.Tensor | None,
+        support_mask: torch.Tensor | None,
+        categorical_allowed: dict[int, torch.Tensor] | None,
+        generator: torch.Generator | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One encode, predict, flow-sample and decode pass. Validation is the caller's."""
+
+        target_mask = ~condition_mask
         memory, memory_padding = self.jepa.encode_online(
             values, states, hidden_features=target_mask
         )

@@ -286,6 +286,34 @@ class HeterogeneousDecoder(nn.Module):
         self.value_heads = nn.ModuleList(value_heads)
         self.missing_heads = nn.ModuleList([nn.Linear(embedding_dim, 1) for _ in schema.features])
         self.zero_values = tuple(zero_values)
+        self.reconstructed = self._reconstructed_columns(schema, preprocessor)
+
+    @staticmethod
+    def _reconstructed_columns(
+        schema: DatasetSchema,
+        preprocessor: TabularPreprocessor,
+    ) -> frozenset[int]:
+        """Columns rebuilt from another column after sampling, so never worth decoding.
+
+        A ``role: derived`` column with a fitted mapping is a deterministic function of
+        its source, and ``TabularPreprocessor.reconstruct_derived`` already overwrites
+        whatever the decoder produced. Training a head for it spends capacity learning a
+        lookup and then throws the answer away -- on Adult the model disagreed with the
+        mapping on 45% of sampled rows while the output was consistent regardless.
+
+        The exemption requires a **non-nullable source**. If the source can be missing
+        then reconstruction cannot cover every row, and the head has to stay trained to
+        serve the rows it cannot reach.
+        """
+
+        exempt: set[int] = set()
+        for target, source in preprocessor.derived_columns().items():
+            if target not in schema.column_names or source not in schema.column_names:
+                continue
+            if schema.feature(source).nullable:
+                continue
+            exempt.add(schema.column_names.index(target))
+        return frozenset(exempt)
 
     def loss(
         self,
@@ -301,6 +329,8 @@ class HeterogeneousDecoder(nn.Module):
         categorical_losses: list[torch.Tensor] = []
         missing_losses: list[torch.Tensor] = []
         for index, feature in enumerate(self.schema.features):
+            if index in self.reconstructed:
+                continue
             selected = selection[:, index]
             # The missingness head is only meaningful for a nullable column. For the
             # rest the BCE target is all zeros, so the loss is trivially minimized and
@@ -385,6 +415,11 @@ class HeterogeneousDecoder(nn.Module):
                     and self.schema.features[target_index].is_discrete
                 ):
                     continue
+                if target_index in self.reconstructed:
+                    # The target is rebuilt from this exact mapping after sampling, so
+                    # there is nothing left to penalize -- and its head is untrained,
+                    # which would make the penalty noise rather than a signal.
+                    continue
                 source_logits = self.value_heads[source_index](hidden[:, source_index]).clone()
                 target_logits = self.value_heads[target_index](hidden[:, target_index]).clone()
                 source_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = _forbidden_logit(
@@ -430,6 +465,12 @@ class HeterogeneousDecoder(nn.Module):
             device=hidden.device,
         )
         for index, feature in enumerate(self.schema.features):
+            if index in self.reconstructed:
+                # Rebuilt from its source immediately after decoding, and its head is
+                # untrained, so drawing here would be noise the caller discards. The
+                # placeholder is a valid encoded value: reconstruction overwrites every
+                # row, because the exemption is only granted for a non-nullable source.
+                continue
             if feature.nullable:
                 missing_probability = torch.sigmoid(
                     self.missing_heads[index](hidden[:, index]).squeeze(-1)

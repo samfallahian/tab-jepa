@@ -28,6 +28,15 @@ def main() -> None:
     parser.add_argument("--flow-steps", type=int)
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument("--max-rejection-attempts", type=int, default=10)
+    parser.add_argument(
+        "--refinement-rounds",
+        type=int,
+        help=(
+            "Re-decode the generated cells in this many passes, each conditioned on the "
+            "values the others produced. Targets cross-column structure; costs one extra "
+            "flow integration per pass. Defaults to sampling.refinement_rounds."
+        ),
+    )
     condition_group = parser.add_mutually_exclusive_group()
     condition_group.add_argument(
         "--conditions",
@@ -51,6 +60,13 @@ def main() -> None:
     # A dedicated CPU generator: sampling is then reproducible from --seed alone, on
     # every backend, without depending on process-global RNG state.
     generator = torch.Generator().manual_seed(args.seed)
+    rounds = (
+        args.refinement_rounds
+        if args.refinement_rounds is not None
+        else int(config["sampling"].get("refinement_rounds", 0))
+    )
+    if rounds < 0:
+        raise ValueError("--refinement-rounds must be nonnegative")
     conditions = None
     if args.conditions is not None:
         conditions = json.loads(args.conditions)
@@ -67,6 +83,7 @@ def main() -> None:
         device=device,
         max_rejection_attempts=args.max_rejection_attempts,
         generator=generator,
+        refinement_rounds=rounds,
     )
     output_path = Path(args.output).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -80,7 +97,7 @@ def main() -> None:
     repairs = {name: count for name, count in report.repairs.items() if count}
     print(
         f"generated={len(frame):,} conditioned_columns={conditioned_columns} "
-        f"device={device} flow_steps={steps} output={output_path} "
+        f"device={device} flow_steps={steps} refinement_rounds={rounds} output={output_path} "
         f"constraint_repairs={repairs} "
         f"rejection_attempts={report.rejection_attempts}"
     )
