@@ -1262,6 +1262,90 @@ All but one of these are now done. The exception is stated last, with the reason
 
 ---
 
+### 23. Independent per-column decoding caps association fidelity — ADDRESSED, UNMEASURED
+
+`src/tabjepa/models/model.py:206` (the parameter), `:292-370` (`_refine`), `:371-400`
+(`_sample_once`), `src/tabjepa/synthesis.py:111`, `:141`, `:260`, `:299`, `:352`, `:386`,
+`src/tabjepa/sample.py:31-38`, `:63-69`, `configs/adult.yaml:101-115`
+
+This is the finding the runs produced rather than the review: association retention has sat at
+64.9–66.6% across five runs while marginal fidelity, detection and utility all reached near-real, and
+the failing pairs never change. Two things rule out the obvious explanations. Retention survived a
+threefold improvement in decoder sharpness, so it is not undertraining; and the `--flow-steps` sweep
+moved it 8 points before flattening, so it is not integration error either.
+
+What is left is the decoder. `HeterogeneousDecoder.sample` draws every column independently given its
+embedding, so whatever entropy remains after the flow enters the row as **independent** noise across
+columns — which is precisely what dilutes a correlation. The flow can only carry association through
+the *embeddings*; the last step throws part of it away.
+
+> **Landed 2026-08-17.** `sample_conditional` takes `refinement_rounds`. After the first pass the
+> generated cells are partitioned into that many groups per row; each pass hides one group,
+> re-encodes everything else — including cells the earlier passes produced — as context, and
+> re-samples. Every generated cell therefore ends up drawn conditioned on concrete values for
+> `(rounds - 1) / rounds` of its row, which is where cross-column structure can enter. It is threaded
+> through `synthesize` / `impute` / `complete_rows` and exposed as `--refinement-rounds`.
+>
+> **Why this is in distribution rather than a stretch.** The masking curriculum spends most of its
+> steps on partially observed rows, so re-encoding a half-built row is the best-trained regime the
+> model has. The all-masked regime the sampler normally runs in is the *hardest* one, and refinement
+> moves every pass after the first into the easier one.
+>
+> **Honest about what it is.** This is pseudo-Gibbs, not Gibbs: the conditionals come from one jointly
+> trained model but are not guaranteed mutually consistent, so more rounds do not converge to a
+> well-defined joint. Two to four passes are the useful range and each costs one extra flow
+> integration.
+>
+> **Verified so far:** only the mechanics. The group assignment partitions target cells exactly once
+> per row with even shares (0.5015/0.4985 at two rounds, 0.25 ± 0.001 at four over 20,000 rows x 15
+> columns), and two tests assert that pass 0 sees no context, that the later passes hide exactly one
+> group each and leave the rest visible, and that conditions and rejection sampling still hold with
+> refinement on.
+>
+> **Deliberately off by default** (`refinement_rounds: 0`), to the same standard `flow_steps` was held
+> to: it is a hypothesis with a mechanism, not a measured improvement. The config carries the exact
+> command to test it at 0/2/4 rounds against an existing checkpoint — no retraining — and the number
+> to read is retention over the pairs with real association above 0.2, not
+> `associations.quality_score`.
+>
+> **If it does not move retention**, the mechanism is wrong and the remaining candidate is a genuinely
+> autoregressive decoder — decode column by column, feeding realized values forward — which is a much
+> larger change and should not be attempted before this cheap test rules the sampling-time version
+> out.
+
+### 24. A derived column is still modelled after being reconstructed — DONE
+
+`src/tabjepa/models/decoders.py:289-322` (`_reconstructed_columns`), `:332`, `:418-422`, `:468-473`,
+`src/tabjepa/synthesis.py:144-152`, `:310-317`
+
+> **Landed 2026-08-17.** Item 21 made derived columns consistent by rebuilding them from their source
+> after sampling, but the model went on learning them: `education-num` had a trained head, a decode
+> loss, a share of the constraint penalty, and a draw whose result was immediately overwritten. It
+> disagreed with the mapping on ~45% of sampled rows while the output was correct regardless.
+>
+> `HeterogeneousDecoder` now computes the set of reconstructed columns at construction and skips them
+> in `loss`, in `constraint_penalty` (the penalty measured a head that no longer trains, and enforces
+> a rule reconstruction already guarantees), and in `sample`. Reconstruction moved from the repair
+> closure into the *draw* closure, so a derived column is rebuilt as part of decoding rather than
+> patched afterwards.
+>
+> **The exemption requires a non-nullable source.** If the source can be missing, reconstruction
+> cannot cover every row, so the head stays trained to serve the rows it cannot reach. On Adult
+> `education` is non-nullable, so `education-num` qualifies.
+>
+> **Consistency is unchanged and remains structural** — the output is exactly the mapping applied to
+> the sampled source, in every row, as one of the new tests asserts. What changes is that the model no
+> longer spends a fifteenth of its decoding capacity, and a sixth of the numeric decode objective, on
+> a lookup.
+>
+> **Two consequences to expect.** `decode_numeric` covers 5 numeric columns instead of 6, so its
+> absolute value is not comparable to runs 1–6. And the education disagreement rate — 44.7% in run 6,
+> reported as `constraint_repairs` — is **retired**: with the head untrained the number would be noise,
+> and because reconstruction now runs before the constraint pass it correctly reports zero. Do not read
+> its disappearance as a fix; read it as a diagnostic that no longer has a subject.
+
+---
+
 ## Run analysis — 2026-08-16, first clean baseline
 
 The first re-baselined run completed on MPS: 29,305 train / 3,256 holdout rows, 11.2M parameters,
@@ -1746,82 +1830,141 @@ consistent by construction — improved 50.5% → 45.7%.
 
 ---
 
+## Run analysis — 2026-08-17, run 6 (items 5, 6, 8, 16, Tier 4, `joint_epochs: 20`)
+
+**Best run on every headline metric, and the marginals are now essentially solved.** Against the
+holdout at 128 flow steps: `overall_quality=0.939, univariate=0.965, associations=0.940,
+detection roc_auc=0.5745, utility_relative=0.979, constraint_validity=1.000`, retention **64.9%**.
+
+| metric | run 4 | run 5 | **run 6** | real |
+|---|---|---|---|---|
+| overall_quality | 0.918 | 0.930 | **0.939** | |
+| univariate_fidelity | 0.957 | 0.962 | **0.965** | |
+| association retention (real > 0.2) | 60.6% | 65.1% | 64.9% | |
+| detection roc_auc | 0.6101 | 0.5906 | **0.5745** | 0.5 |
+| utility_relative | 0.973 | 0.972 | **0.979** | |
+| `hours-per-week` at exactly 40 | 36.1% | 40.0% | **44.9%** | 46.4% |
+| `education-num` at 9 | 37.6% | 35.4% | **34.1%** | 33.2% |
+| `income` share of `>50K` | 18.5% | 20.1% | **21.4%** | 23.7% |
+| worst per-column quality | 0.929 | 0.929 | 0.922 (`hours-per-week`) | |
+
+### Z. The tie/spike problem is closed
+
+`hours-per-week` at exactly 40 reached **44.9% against a real 46.4%**. That number was 26–28% for
+three consecutive runs and was described in item O as immune to everything tried. It took the
+discretized likelihood (item 3) to make the spike representable, the mask embedding (item 15) to stop
+absent cells asserting the median, and the stratified time sampler to lower the estimator variance —
+none of which was sufficient alone. `education-num` at 9 is now 34.1% against 33.2%, and `income`'s
+minority class 21.4% against 23.7%.
+
+Two small residuals worth noting rather than acting on: `capital-loss` std ratio 1.41 (a column that
+is 95% zeros, so its variance is dominated by a handful of large values) and `education-num` std ratio
+0.896 — the latter is now moot, since that column is no longer sampled at all.
+
+### AA. Item 16's scale changes appeared exactly as predicted
+
+`missing` moved from ~0.04 to ~0.16 (the head now trains on 3 nullable columns instead of 15) and
+`decode_categorical` sits at 1.076 against run 5's 1.081 on a harder, less diluted objective. Nothing
+else in the log moved unexpectedly, which is the useful outcome of a round of hygiene changes:
+epochs 13.6s (from 16.0s), `rejection_attempts=0`, `target_std` 0.0668, `target_rank` 78.3, and
+`joint best_epoch=18` of 20 — the joint stage was still improving at the budget, so 20 was the right
+call and there may be a little more there.
+
+### AB. Association retention is now the only thing left
+
+Three runs at 64.9%, 65.1%, 66.6% while every other metric climbed to near-real. The failing pairs are
+the same ones every time: `race × native-country` at 12% of the real association,
+`workclass × occupation` at 38%, `education-num × native-country` at 40%. This is not a training
+problem — it survived a 3x improvement in decoder sharpness — and not an integration problem, since
+the flow-steps sweep moved it only 8 points before flattening. It is the decoder drawing every column
+independently given its embedding, which is what the refinement change below attacks.
+
+---
+
 ## Next steps
 
-**The review's backlog is finished except for throughput.** Twenty-two items, two leftovers and all
-but one Tier 4 bullet are implemented; 18, 19 and 20 remain open by choice and stratification is
-deferred with a reason (both explained below). Run 5 is the best run on every headline metric and the
-first where nothing in the log looks wrong, so what follows is mostly experiments and one
-architectural question — not defect repair.
+**One metric is left.** Twenty-four items are implemented; only the three throughput items (18, 19,
+20) and stratified splitting remain open, both by choice. Run 6 reached `overall_quality 0.939`,
+`univariate 0.965`, `detection roc_auc 0.5745` and `utility 0.979` — near-real on everything except
+**association retention, stuck at 64.9%** across five runs. Everything below is aimed at that number.
 
-Reference numbers against `artifacts/adult/holdout.csv` at 128 flow steps:
+| metric | run 4 | run 5 | run 6 | note |
+|---|---|---|---|---|
+| overall_quality | 0.918 | 0.930 | **0.939** | |
+| univariate_fidelity | 0.957 | 0.962 | **0.965** | |
+| **association retention (real > 0.2)** | 60.6% | 65.1% | 64.9% | the only unresolved metric |
+| detection roc_auc | 0.6101 | 0.5906 | **0.5745** | lower is better |
+| utility_relative | 0.973 | 0.972 | **0.979** | |
+| `hours-per-week` at exactly 40 | 36.1% | 40.0% | **44.9%** | real 46.4%; was 26-28% for three runs |
 
-| metric | run 3 | run 4 | run 5 |
-|---|---|---|---|
-| overall_quality | 0.900 | 0.918 | **0.930** |
-| univariate_fidelity | 0.939 | 0.957 | **0.962** |
-| **association retention (real > 0.2)** | **66.6%** | 60.6% | 65.1% |
-| detection roc_auc | 0.6412 | 0.6101 | **0.5906** |
-| utility_relative | 0.937 | **0.973** | 0.972 |
-| `hours-per-week` at exactly 40 (real 46.4%) | 27.3% | 36.1% | **40.0%** |
-| joint epoch seconds | — | 22.6 | **16.0** |
+**Step 1 — the refinement sweep. Free, no retraining, and it is the whole point of this round.**
+Item 23 landed off by default. This is the experiment that decides whether independent per-column
+decoding is really what caps retention:
 
-**Step 1 — retrain and check five things.** This round changed training in four places and sampling
-in one, and two of them shift metric *scales* rather than quality.
+```bash
+for R in 0 2 4; do
+  tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
+    --refinement-rounds $R --output outputs/refine-$R.csv
+  tabjepa-evaluate --real artifacts/adult/holdout.csv --generated outputs/refine-$R.csv \
+    --metadata metadata/adult.yaml --output outputs/eval-refine-$R.json
+done
+```
 
-- **`missing` jumps about 5x at epoch 1** (item 16). Expected: the head is now trained on 3 nullable
-  columns instead of all 15. Not a regression, and not comparable to runs 1–5.
-- **`decode_categorical` should improve slightly**, since the categorical heads no longer compete with
-  twelve trivially-satisfied missingness terms for the same gradient budget.
-- **Weight-decay grouping** (item 16) is the one change with no predicted direction. If anything moves
-  it should be a small improvement in `decode_*`; if `jepa` degrades, the exclusion list in
-  `_optimizer` is where to look.
-- **`rejection_attempts` should stay 0** and `constraint_repairs` should still report the education
-  disagreement (45.7% in run 5) — that number is now a model diagnostic, not a defect.
-- **Sampled rows change at the same seed**, because the categorical sampler moved from
-  `torch.distributions.Categorical` to `torch.multinomial`. Re-sample before comparing anything.
+Read three things, in this order:
 
-**Step 2 — two experiments, both cheap.**
+- **Retention over the pairs with real association above 0.2.** 64.9% at `R=0` is the baseline. The
+  specific pairs to watch are the ones that have never moved: `race × native-country` (12%),
+  `workclass × occupation` (38%), `education-num × native-country` (40%). If refinement works at all,
+  those are where it shows first, because they are the pairs whose dependence has to come from
+  conditioning rather than from the flow.
+- **Univariate fidelity, as a guard.** Pseudo-Gibbs passes can drift the marginals if the conditionals
+  are inconsistent. A drop below ~0.955 means the rounds are fighting each other and 2 is the ceiling.
+- **detection roc_auc.** 0.5745 at `R=0`. Correlations are exactly what a detector keys on, so this
+  should improve alongside retention or the retention gain is an artefact.
 
-1. **`--flow-steps 512` against the run 5 checkpoint.** Free, and the sweep on run 2 bought 1.6 points
-   of retention going 128 → 512. Run 5's flow is better trained than run 2's, so the headroom may
-   differ; this settles whether 128 is still the knee.
-2. **Try `joint_epochs: 20`.** The joint stage is now cheap (16s) and no longer degrades the flow, and
-   run 5's `flow_uncond` was still improving when it ran out of budget at epoch 10. This is the only
-   remaining lever that costs nothing but time.
+**If retention moves 5+ points at `R=2`,** set `refinement_rounds: 2` in the config as the new default
+and re-run the flow-steps sweep on top of it — the two act on different mechanisms and may compose the
+way the selection fix and step count did.
 
-**Step 3 — the association ceiling, which is now the whole problem.** Retention has sat at 65% ± 1.5
-across the last three runs while every other metric improved, and the pairs that fail are invariant:
-`race × native-country` (10% of the real association), `workclass × occupation` (25%),
-`education × capital-gain` (34%). Two candidates remain, and they are architectural rather than
-incremental:
+**If it does not move,** the sampling-time version of the hypothesis is dead and the remaining
+candidate is a genuinely autoregressive decoder: decode columns in sequence, feeding realized values
+forward, which needs a new conditioning path in `HeterogeneousDecoder` and a decode order. That is a
+substantial change and should not be started until this cheap test rules the simpler version out.
 
-1. **Conditionally independent decoding.** `decoder.sample` draws every column independently given its
-   embedding, so any residual per-column entropy is independent noise that dilutes correlations. The
-   flow-steps sweep already isolated this: *statistical* association travels through the flow and
-   improves with integration accuracy, a *hard* dependency does not. Sequential or autoregressive
-   decoding across columns is the fix, and it is a significant change to `HeterogeneousDecoder`.
-2. **Drop `derived` from `MODELED_ROLES`.** Item 21 made derived columns consistent but the model still
-   spends a fifteenth of its capacity learning a lookup, and it still disagrees with that lookup on
-   45.7% of rows — capacity that is doing nothing useful. Excluding them frees it, at the cost of
-   invalidating checkpoints and removing the column from conditioning and evaluation. Worth deciding
-   now that reconstruction has been shown to work.
+**Step 2 — retrain, and read four things.** Item 24 changed the training objective (a derived column no
+longer has a decode loss, a draw, or a share of the constraint penalty), so this needs a run before it
+can be judged.
 
-**Step 4 — throughput, when it starts to matter.** Items 18 (tokenizer batching), 19 (vectorized
-discrete preprocessing) and 20 (AMP, `pin_memory` on MPS, gradient accumulation) are open by choice:
-at 16s per epoch on 26k rows the run is not compute-bound, and the numbers that need improving are not
-throughput numbers. Item 20's note about `-inf` and AMP is now partly handled — the softmax fills are
-finite as of item 16 — so AMP is a smaller change than it was.
+- **`decode_numeric` is on a new scale** — 5 numeric columns instead of 6. Not comparable to runs 1-6.
+- **Does anything improve from the freed capacity?** The honest expectation is "slightly or not at all
+  on Adult" — one column of fifteen — and the change is justified by removing a fake objective rather
+  than by a predicted gain. If `decode_numeric` per-column quality on the *other* five improves, that
+  is the mechanism showing.
+- **`constraint_repairs` for `education_matches_education_num` should read 0**, because reconstruction
+  now happens during decoding. The 44.7% disagreement figure is retired, not fixed.
+- **`joint best_epoch` was 18 of 20** in run 6, so the stage was still improving. If it lands at 20
+  again, `joint_epochs: 30` is worth one more run.
 
-**Testing.** 71 tests across nine files, up from 38 when the review was written. `train.py`,
-`masking.py`, `models/flow.py` and the EMA update all have coverage now. The gaps left are
-`relationships.py`, `evaluation.py`'s metric internals, and an end-to-end smoke test of
-`tabjepa-train` on `configs/adult-smoke.yaml` — the last one would have caught more of this round's
-integration risk than any unit test.
+**Step 3 — what is left after that.**
+
+1. **Autoregressive or sequential decoding**, if step 1 fails. The one structural change still on the
+   table for retention.
+2. **`capital-loss` std ratio 1.41.** A column that is 95% zeros, so its variance rides on a few large
+   values; the zero-inflated head models the spike but not the tail's shape. Low priority — it barely
+   moves `overall_quality` — but it is the last visibly wrong marginal.
+3. **Items 18, 19, 20 (throughput).** Still not binding: 13.6s per epoch, and sampling 20,000 rows is
+   seconds. Item 20 is cheaper than it was, since the `-inf` fills that would have broken AMP are now
+   finite.
+4. **Stratified splitting**, at the start of a new experiment series rather than inside this one — it
+   changes `holdout.csv` and breaks comparability with runs 1-6.
+
+**Testing.** 74 tests across nine files, up from 38 at review time. New this round: the refinement
+conditioning pattern (asserting pass 0 sees no context and each later pass hides exactly one group),
+conditions surviving refinement, and the derived column receiving no gradient while its output still
+equals the mapping exactly.
 
 Note on verification method, because it constrains what "verified" means above: `.venv` holds macOS
 binaries, so torch cannot be imported from the Linux sandbox these changes were written in. Numeric
-claims were checked either with a numpy mirror of the implementation against the real Adult columns,
-or by executing the shipped source of the torch-free modules — `constraints.py`, `preprocessing.py`,
-`config.py`, and `evaluate.py`'s guard — against the real data and metadata. Everything that needs a
-tensor, including all 71 tests, needs `pytest` run locally.
+claims were checked with a numpy mirror of the implementation or by executing the torch-free modules'
+shipped source against the real data. Everything that needs a tensor, including all 74 tests, needs
+`pytest` run locally — and item 23's *effect*, as opposed to its mechanics, needs the sweep in step 1.
