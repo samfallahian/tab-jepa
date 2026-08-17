@@ -52,7 +52,7 @@ training:
   # stopping will cut them back if these are now too generous.
   representation_epochs: 40
   flow_epochs: 60
-  joint_epochs: 10
+  joint_epochs: 20
   learning_rate: 0.0003
   joint_learning_rate: 0.00003
   weight_decay: 0.01
@@ -75,6 +75,10 @@ training:
   # lambda_decode; the total decode weight is their sum.
   lambda_decode_numeric: 1.0
   lambda_decode_categorical: 1.0
+  # The missingness head is now trained only on nullable columns (3 of Adult's 15), so
+  # the `missing` metric reads roughly five times larger than in runs 1-5 for the same
+  # model quality -- the dilution from twelve columns whose target was trivially zero
+  # is gone. Absolute values are not comparable across that change.
   lambda_missing: 0.5
   # Was 0.0, so the penalty was computed every step and multiplied away. It read
   # ~0.001 under the training curriculum yet 53% of the 20k sampled rows needed
