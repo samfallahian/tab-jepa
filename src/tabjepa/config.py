@@ -22,7 +22,27 @@ def load_config(path: str | Path) -> dict[str, Any]:
     return config
 
 
-def project_path(value: str | Path) -> Path:
-    """Resolve paths relative to the current project invocation directory."""
+def project_path(value: str | Path, config: dict[str, Any] | None = None) -> Path:
+    """Resolve a path from a config, relative to the config file's own directory.
 
-    return Path(value).expanduser().resolve()
+    Relative paths used to resolve against the *invocation* directory, so
+    ``configs/adult.yaml`` -- whose `data.csv_path` is `data/adults.csv` -- only worked
+    when the command was run from the repository root. `load_config` has always
+    recorded `_config_path`; this reads it. Absolute paths and calls without a config
+    behave exactly as before.
+    """
+
+    path = Path(value).expanduser()
+    if path.is_absolute() or config is None:
+        return path.resolve()
+    config_path = config.get("_config_path")
+    if not config_path:
+        return path.resolve()
+    # The config lives in e.g. <repo>/configs/, and its paths are written relative to
+    # the project root that contains it.
+    root = Path(str(config_path)).resolve().parent.parent
+    candidate = (root / path).resolve()
+    if candidate.exists():
+        return candidate
+    invocation = path.resolve()
+    return invocation if invocation.exists() else candidate
