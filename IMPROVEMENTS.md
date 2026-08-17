@@ -1344,9 +1344,89 @@ the *embeddings*; the last step throws part of it away.
 > and because reconstruction now runs before the constraint pass it correctly reports zero. Do not read
 > its disappearance as a fix; read it as a diagnostic that no longer has a subject.
 
-### 25. The selection score cannot see association fidelity — OPEN
+### 25. The selection score cannot see association fidelity — DONE (reporting), ARMED BUT OFF (selection)
 
-`src/tabjepa/train.py:195-215` (`_generation_score`), `:480-520` (`validate`)
+`src/tabjepa/association.py` (the shared measures), `src/tabjepa/train.py:93-115`
+(`AssociationReference`), `:170-192` (`_build_association_reference`), `:343-361`
+(`_association_term`), `:611-650` (`_association_metrics`), `:654-690` (`validate`),
+`configs/adult.yaml:92-108`, `src/tabjepa/evaluation.py:291-292`,
+`scripts/association_retention.py`
+
+> **Landed 2026-08-17, in the two stages this item prescribed, and only the first is
+> live.**
+>
+> **The diagnostic.** `validate` now samples a small batch the way the sampler does,
+> rebuilds derived columns exactly as `synthesize` does, and scores its association
+> matrix against the validation split's, reporting `assoc_error` (mean absolute
+> association error over the structured pairs) and `assoc_retention` (the number this
+> document has been computing by hand after every run). Both appear in every epoch line
+> of the flow and joint stages.
+>
+> This is the only validation number here that cannot be computed from a forward pass
+> over real rows, and that is inherent: the mechanism that destroys association fidelity
+> is the *draw*. The decoder samples each column independently given its embedding, so
+> the dilution only exists in generated rows. Hence one flow integration per epoch, with
+> `association_rows: 2000` and `association_flow_steps: 32` as the cost knobs and
+> `association_rows: 0` to switch it off.
+>
+> **Two design choices worth stating.** The reference matrix comes from the
+> **validation** split, never the test split -- this feeds early stopping, and a number
+> that steers training stops being a clean test measurement (item 4's whole point). And
+> the generator is re-seeded identically every epoch, so consecutive epochs share their
+> random numbers: a change in the curve is the model moving, not the draw. That is the
+> same reason the validation masks are fixed.
+>
+> **The selection term exists and is weighted zero.** `_association_term` adds
+> `lambda_association x assoc_error` to the representation, flow and joint scores, and
+> `lambda_association` defaults to `0.0`. This is deliberate and is the item's own
+> instruction: selecting on an unvalidated proxy is exactly how the `jepa`-in-the-score
+> mistake happened, and that one cut a stage off at epoch 12 of 40 and left `decode`
+> three times worse. **Arm it** by comparing a run's `assoc_error` curve against
+> `scripts/association_retention.py` on that run's sampled output; if they move together,
+> `1.0` is worth roughly 3% of the score at run 7's magnitudes -- enough to break ties
+> without overriding reconstruction.
+>
+> **It is off in the representation stage** rather than merely unweighted there, because
+> the flow is untrained until its own stage and generated rows would be noise. Paying for
+> a meaningless number 40 times is worse than not having it.
+>
+> **One deduplication came with it.** The association measures were private to
+> `evaluation.py` and had already been copied into `scripts/association_retention.py`; a
+> third consumer would have been a third copy. They now live in `tabjepa.association`,
+> which depends on nothing beyond numpy and pandas so the training loop and a standalone
+> script can both use it without pulling in scikit-learn. 79 lines left `evaluation.py`,
+> and a test asserts the shared matrix is bit-identical to what the report publishes.
+>
+> **Verified — the measures.** They separate dependence from independence (correlation
+> ratio 0.972 against 0.015, Cramér's V 1.0 for a relabelled column against 0.0 for an
+> unrelated one, absolute Pearson 1.0 against 0.003), degenerate inputs score zero rather
+> than raising, high-cardinality columns compress, and
+> `structured_pairs`/`retention`/`mean_absolute_error` match their definitions on a
+> hand-built matrix, including retention capping an overshoot at 1.0.
+>
+> **Verified — the diagnostic's data path and dynamic range**, by running the real
+> preprocessor and the real measures over Adult's validation split with the exact nullable
+> dtypes the in-memory decoded frame carries (`Int64`/`object`):
+>
+> | case | `assoc_error` | `assoc_retention` |
+> |---|---|---|
+> | faithful encode/decode round trip | **0.0000** | **100.0%** |
+> | every column independently shuffled | **0.3523** | 9.8% |
+> | 2,000 real rows against the 3,256-row reference | 0.0098 | 99.6% |
+>
+> The first two bracket the metric: zero when structure is preserved, 0.35 when it is
+> destroyed. The third is what justifies `association_rows: 2000` rather than guessing at
+> it -- the estimator's own floor at that sample size is **0.0098, about 3% of the range it
+> has to resolve**, so a real change in joint structure is not going to hide inside it.
+>
+> **Verified — the wiring.** The diagnostic is stable across repeated calls at a fixed
+> seed, absent when disabled and in the representation stage, and the selection term is
+> exactly zero until armed. Six tests in `tests/test_association.py`, three in
+> `tests/test_training_pipeline.py`.
+>
+> **What this does not do.** It does not prove `assoc_error` tracks sampled retention --
+> that needs one run, and it is the first thing to check in the log. Nor does it make
+> selection see joint structure *yet*: that is one config line away, deliberately.
 
 Best-epoch selection and early stopping score on
 `lambda_decode_* x decode_*_uncond + lambda_missing x missing_uncond + lambda_constraint x constraint_uncond`.
@@ -1989,74 +2069,69 @@ like this; a different optimization trajectory does.
 
 ## Next steps
 
-Run 7's small drop is real (eight standard deviations of sampling noise) but not caused by the derived
-change: consistency is intact, `decode_numeric`'s jump is an accounting artefact, and every metric the
-run selects on improved. Two things changed in the same run — item 24 and `joint_epochs: 20 -> 30` —
-and the most likely explanation is item 25: the selection score measures per-cell reconstruction and is
-blind to joint structure, so the longer joint stage was free to trade the second for the first.
+Item 25 has landed in the form it prescribed: the per-epoch diagnostic is live, the selection term
+exists and is weighted zero until the diagnostic is shown to track sampled retention. Nothing else
+changed, so the next run is directly comparable to run 7 apart from the added `assoc_error` and
+`assoc_retention` columns in the log.
 
-| metric | run 5 | run 6 | run 7 | sampling noise |
-|---|---|---|---|---|
-| overall_quality | 0.930 | **0.939** | 0.923 | |
-| univariate_fidelity | 0.962 | **0.965** | 0.960 | |
-| **association retention (real > 0.2)** | 65.1% | **64.9%** | 60.1% | ±1.1% at 20k rows |
-| detection roc_auc | 0.5906 | **0.5745** | 0.6030 | |
-| utility_relative | 0.972 | **0.979** | 0.954 | |
-| `hours-per-week` at exactly 40 | 40.0% | **44.9%** | 40.1% | real 46.4% |
+**Step 1 — one run, and read the new columns.** Nothing needs configuring; `configs/adult.yaml`
+already has `association_rows: 2000`, `association_flow_steps: 32`, `lambda_association: 0.0`.
 
-**Step 1 — two cheap runs, one variable each. Do these before anything else.**
+- **Does `assoc_error` fall during the flow stage?** That is the stage whose output it measures, and
+  it is the first evidence that the diagnostic responds to training at all. A flat line across 60 flow
+  epochs would mean the row count or step count is too small to resolve anything, and the fix is to
+  raise `association_rows` rather than to distrust the idea.
+- **Does it disagree with the selection score anywhere?** This is the question the item exists for.
+  Run 7's symptom was `_generation_score` improving while joint structure degraded; if the two curves
+  diverge again, the diagnostic has caught it live rather than three commands later.
+- **What did the extra sampling cost?** Compare epoch seconds against run 7's 13.6s. If the diagnostic
+  is expensive, halve `association_rows` before reaching for `association_rows: 0` — 1,000 rows with
+  shared random numbers is still a readable trend.
+- **Does the level roughly match the real thing?** After the run, sample and evaluate as usual and
+  compare `assoc_error` in the last epoch line against
+  `python scripts/association_retention.py --real artifacts/adult/holdout.csv --generated outputs/adult-synthetic.csv --metadata metadata/adult.yaml`.
+  They will not match exactly — 2,000 rows at 32 steps against 20,000 at 128, and validation rows
+  against test rows — but they should be in the same neighbourhood and move together.
 
-Retention is now a printed number, so both are quick to read:
+**Step 2 — arm the selection term, if step 1 earns it.** Set `lambda_association: 1.0` and retrain.
+The criterion is the curves moving together in step 1, not the diagnostic merely existing. If they do
+not, leave the weight at zero and treat `assoc_error` as instrumentation: it is already worth having,
+because it turns "retrain, sample, evaluate, compute retention by hand" into a number printed every
+epoch.
+
+**Step 3 — the refinement sweep is still unrun.** Item 23 remains the only untested lever aimed
+directly at retention, it needs no retraining, and it now has both a noise band (±1.1% at 20k rows)
+and a per-epoch diagnostic to interpret it against:
 
 ```bash
-python scripts/association_retention.py --real artifacts/adult/holdout.csv \
-  --generated outputs/adult-synthetic.csv --metadata metadata/adult.yaml --bootstrap 60
+for R in 0 2 4; do
+  tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
+    --refinement-rounds $R --output outputs/refine-$R.csv
+  python scripts/association_retention.py --real artifacts/adult/holdout.csv \
+    --generated outputs/refine-$R.csv --metadata metadata/adult.yaml
+done
 ```
 
-1. **The refinement sweep, on the run 7 checkpoint.** Still the only untested lever aimed at retention,
-   still free, and now with a band to judge it against — a move of more than ~1.1 points is real.
-   ```bash
-   for R in 0 2 4; do
-     tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
-       --refinement-rounds $R --output outputs/refine-$R.csv
-     python scripts/association_retention.py --real artifacts/adult/holdout.csv \
-       --generated outputs/refine-$R.csv --metadata metadata/adult.yaml
-   done
-   ```
-2. **`joint_epochs` back to 20, nothing else changed.** This is the other variable in run 7. If
-   retention returns to ~65% the longer joint stage is the cause and item 25 is confirmed from the
-   data; if it stays at ~60% the cause is item 24's objective change and the freed capacity is not
-   paying for what it cost.
+**Step 4 — what remains.**
 
-One variable per run from here. Runs 1 through 6 each changed several things and the attributions in
-this document lean on which metrics moved rather than on isolation; that was affordable while every
-run improved, and stopped being affordable the moment one did not.
+1. **`joint_epochs`, isolated.** Run 7 changed it from 20 to 30 alongside item 24, and the two have
+   never been separated. With `assoc_error` now printed per epoch, a single run answers it: watch
+   whether the diagnostic degrades over joint epochs 20-30.
+2. **Autoregressive decoding**, if the refinement sweep does not move retention. The last structural
+   candidate for the association ceiling.
+3. **Training-trajectory variance is still unmeasured.** Three runs of one config at different seeds
+   would bound run-to-run differences the way the bootstrap bounds sampling. Worth it before drawing
+   another conclusion from a single pair of runs.
+4. **Items 18, 19, 20 (throughput)** and **stratified splitting**, both still open by choice — though
+   the diagnostic has just made every epoch more expensive, which moves throughput slightly up the
+   list.
 
-**Step 2 — item 25, the association diagnostic.** Whatever step 1 says, the selection score being blind
-to joint structure is worth fixing, and the cheap half is worth doing regardless: a per-epoch scalar
-comparing the decoded validation batch's association matrix against the real one. It would have made
-runs 5, 6 and 7 comparable on the axis that matters from the log alone. Only put it into
-`_generation_score` after a run shows it tracks sampled retention — selecting on an unvalidated proxy is
-exactly how item I happened.
-
-**Step 3 — what remains after that.**
-
-1. **Autoregressive decoding**, if the refinement sweep does not move retention. The last structural
-   candidate: decode columns in sequence, feeding realized values forward, rather than drawing them
-   independently from their embeddings.
-2. **Training-trajectory variance is still unmeasured.** Three runs of the same config at different
-   seeds would put a band on run-to-run differences the way the bootstrap now does for sampling. Worth
-   the three runs before drawing another conclusion from a single pair.
-3. **`capital-gain` std ratio 1.217** in run 7 against 1.014 in run 6 — moving in the wrong direction,
-   and the top-coded 99999 sentinel is the usual suspect. Low priority.
-4. **Items 18, 19, 20 (throughput)** and **stratified splitting**, both still open by choice.
-
-**Testing.** 74 tests across nine files. `scripts/association_retention.py` is new and self-checking:
-`--verify path/to/evaluation.json` asserts its association measures against the shipped
-implementation, which is how the 3e-16 agreement above was established.
+**Testing.** 83 tests across ten files, from 38 at review time. New: six for the shared association
+measures — including one asserting the shared matrix is what the evaluation report publishes, which is
+what makes the training diagnostic and the headline metric the same measurement — and three for the
+diagnostic's stability, its off switch, and the selection term staying at zero until armed.
 
 Note on verification method: `.venv` holds macOS binaries, so torch cannot be imported from the Linux
-sandbox these changes were written in. Numeric claims come from a numpy mirror of the implementation or
-from executing the torch-free modules' shipped source against the real data — including the retention
-script and its bootstrap, which ran against run 7's actual outputs. Anything needing a tensor, all 74
-tests included, needs `pytest` run locally.
+sandbox these changes were written in. `tabjepa.association` is torch-free, so every claim about the
+measures above was checked by running the shipped module against generated and real data; everything
+that needs a tensor, including the diagnostic itself and all 83 tests, needs `pytest` run locally.
