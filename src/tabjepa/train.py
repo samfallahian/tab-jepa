@@ -5,7 +5,9 @@ from __future__ import annotations
 import argparse
 import math
 import time
+from collections.abc import Iterable
 from dataclasses import dataclass
+from itertools import chain
 from pathlib import Path
 
 import numpy as np
@@ -123,6 +125,36 @@ def _build_validation_set(
         masks=curriculum,
         unconditional_masks=unconditional,
         noise_seed=seed,
+    )
+
+
+def _optimizer(
+    named_parameters: Iterable[tuple[str, torch.nn.Parameter]],
+    learning_rate: float,
+    weight_decay: float,
+) -> torch.optim.AdamW:
+    """AdamW with weight decay applied only where it belongs.
+
+    Decaying LayerNorm gains, biases and embedding tables is not regularization, it is
+    a pull toward zero on parameters whose scale is meaningful. Standard practice is to
+    exclude anything with fewer than two dimensions, plus the embedding tables --
+    which on a 192-dim model is a real if modest drag at ``weight_decay: 0.01``.
+    """
+
+    decay: list[torch.nn.Parameter] = []
+    no_decay: list[torch.nn.Parameter] = []
+    for name, parameter in named_parameters:
+        if not parameter.requires_grad:
+            continue
+        lowered = name.lower()
+        excluded = parameter.ndim < 2 or "embedding" in lowered or "token" in lowered
+        (no_decay if excluded else decay).append(parameter)
+    return torch.optim.AdamW(
+        [
+            {"params": decay, "weight_decay": weight_decay},
+            {"params": no_decay, "weight_decay": 0.0},
+        ],
+        lr=learning_rate,
     )
 
 
@@ -280,16 +312,19 @@ def train_representation(
     epochs = int(config["representation_epochs"])
     if epochs <= 0:
         return
+    trained_modules = (
+        model.jepa.online_tokenizer,
+        model.jepa.online_encoder,
+        model.jepa.predictor,
+        model.decoder,
+    )
     parameters = [
-        *model.jepa.online_tokenizer.parameters(),
-        *model.jepa.online_encoder.parameters(),
-        *model.jepa.predictor.parameters(),
-        *model.decoder.parameters(),
+        parameter for module in trained_modules for parameter in module.parameters()
     ]
-    optimizer = torch.optim.AdamW(
-        parameters,
-        lr=float(config["learning_rate"]),
-        weight_decay=float(config["weight_decay"]),
+    optimizer = _optimizer(
+        chain.from_iterable(module.named_parameters() for module in trained_modules),
+        float(config["learning_rate"]),
+        float(config["weight_decay"]),
     )
     total_steps = max(1, epochs * len(loader))
     schedule = _build_schedule(optimizer, total_steps, config)
@@ -346,10 +381,10 @@ def train_flow(
     model.jepa.eval()
     model.decoder.eval()
     parameters = list(model.flow.parameters())
-    optimizer = torch.optim.AdamW(
-        parameters,
-        lr=float(config["learning_rate"]),
-        weight_decay=float(config["weight_decay"]),
+    optimizer = _optimizer(
+        model.flow.named_parameters(),
+        float(config["learning_rate"]),
+        float(config["weight_decay"]),
     )
     schedule = _build_schedule(optimizer, max(1, epochs * len(loader)), config)
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
@@ -396,10 +431,10 @@ def train_joint(
     if epochs <= 0:
         return
     parameters = [parameter for parameter in model.parameters() if parameter.requires_grad]
-    optimizer = torch.optim.AdamW(
-        parameters,
-        lr=float(config["joint_learning_rate"]),
-        weight_decay=float(config["weight_decay"]),
+    optimizer = _optimizer(
+        model.named_parameters(),
+        float(config["joint_learning_rate"]),
+        float(config["weight_decay"]),
     )
     schedule = _build_schedule(optimizer, max(1, epochs * len(loader)), config)
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
@@ -515,8 +550,8 @@ def run(config: dict) -> Path:
     print(f"device={device} availability={available_devices()}")
 
     data_config = config["data"]
-    csv_path = project_path(data_config["csv_path"])
-    metadata_path = project_path(data_config["metadata_path"])
+    csv_path = project_path(data_config["csv_path"], config)
+    metadata_path = project_path(data_config["metadata_path"], config)
     dataset_metadata = load_metadata(metadata_path)
     frame = load_csv_dataset(csv_path, dataset_metadata)
     validation_fraction = float(data_config["validation_fraction"])
@@ -568,14 +603,14 @@ def run(config: dict) -> Path:
         shuffle=False,
         num_workers=int(data_config.get("num_workers", 0)),
     )
-    mask_sampler = MaskSampler(schema, MaskingConfig(**config["masking"]))
+    mask_sampler = MaskSampler(schema, MaskingConfig(**config["masking"]), preprocessor)
     relationship_tensor = torch.from_numpy(relationship_matrix)
     model = TabJEPAFlowModel(schema, preprocessor, relationship_tensor, config["model"]).to(device)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
     print(f"parameters={parameter_count:,}")
 
     output_config = config["output"]
-    output_directory = project_path(output_config["directory"])
+    output_directory = project_path(output_config["directory"], config)
     output_directory.mkdir(parents=True, exist_ok=True)
     # Written before training so the holdout survives an interrupted run. Evaluate
     # against this file, never against the source CSV: the model has seen the rest.
@@ -619,6 +654,7 @@ def run(config: dict) -> Path:
         rows=8,
         flow_steps=int(config["sampling"]["flow_steps"]),
         device=device,
+        generator=torch.Generator().manual_seed(seed),
     )
     preview_path = output_directory / "preview.csv"
     sample_frame.to_csv(preview_path, index=False)
