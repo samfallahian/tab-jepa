@@ -411,3 +411,117 @@ def test_partially_observed_rows_support_multiple_joint_completions_and_uncertai
     ].iloc[0]
     assert income_summary["samples"] == 3
     assert income_summary["missing_rate"] == 0.0
+
+
+def test_imputation_can_return_null_in_a_nullable_column(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """The missingness head's decision must survive for a nullable column.
+
+    Imputation used to overwrite every sampled state with ``OBSERVED``, so a value
+    drawn from a head that was never conditioned on the cell being present was emitted
+    instead of a null -- ``occupation``'s ``not_collected`` semantics could not survive
+    a round trip, and `remaining_missing` reported ~0 whatever the model did.
+    """
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    ).eval()
+    occupation = schema.column_names.index("occupation")
+    # Force the missingness head for occupation to fire.
+    with torch.no_grad():
+        model.decoder.missing_heads[occupation].bias.fill_(20.0)
+        model.decoder.missing_heads[occupation].weight.zero_()
+    incomplete = adult_frame.iloc[:3].copy()
+    incomplete["occupation"] = pd.NA
+
+    result, _ = impute(
+        model, preprocessor, incomplete, flow_steps=2, device=torch.device("cpu")
+    )
+
+    assert result["occupation"].isna().all()
+    # A non-nullable target is still always filled.
+    incomplete_age = adult_frame.iloc[:3].copy()
+    incomplete_age["age"] = np.nan
+    filled, _ = impute(
+        model, preprocessor, incomplete_age, flow_steps=2, device=torch.device("cpu")
+    )
+    assert filled["age"].notna().all()
+
+
+def test_an_observed_null_can_be_conditioned_on_instead_of_filled(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    incomplete = adult_frame.iloc[:2].copy()
+    incomplete["occupation"] = pd.NA
+    incomplete.loc[incomplete.index[0], "workclass"] = pd.NA
+    targets = incomplete.isna()
+    targets["occupation"] = False  # a real "not collected", not a request to fill
+
+    batch = encode_imputation(preprocessor, incomplete, targets)
+    occupation = schema.column_names.index("occupation")
+    workclass = schema.column_names.index("workclass")
+
+    # The null occupation is context, and it reaches the encoder as natural missingness.
+    assert batch.mask[:, occupation].all()
+    assert (batch.encoded.states[:, occupation] == int(ValueState.NATURAL_MISSING)).all()
+    # The null workclass is still a target.
+    assert not batch.mask[0, workclass]
+    assert batch.encoded.states[0, workclass] == int(ValueState.ARTIFICIAL_MASK)
+
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    ).eval()
+    result, _ = impute(
+        model,
+        preprocessor,
+        incomplete,
+        flow_steps=2,
+        targets=targets,
+        device=torch.device("cpu"),
+    )
+
+    assert result["occupation"].isna().all()
+
+
+def test_a_null_in_a_non_nullable_column_cannot_be_context(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    incomplete = adult_frame.iloc[:2].copy()
+    incomplete["age"] = np.nan
+    targets = incomplete.isna()
+    targets["age"] = False
+
+    with pytest.raises(ValueError, match="not nullable"):
+        encode_imputation(preprocessor, incomplete, targets)
+
+
+def test_synthesis_is_reproducible_from_an_explicit_generator(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """A library caller must not have to mutate the process-global RNG."""
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    ).eval()
+
+    def sample(seed: int) -> pd.DataFrame:
+        frame, _ = synthesize(
+            model,
+            preprocessor,
+            flow_steps=2,
+            rows=8,
+            device=torch.device("cpu"),
+            generator=torch.Generator().manual_seed(seed),
+        )
+        return frame
+
+    pd.testing.assert_frame_equal(sample(3), sample(3))
+    assert not sample(3).equals(sample(4))

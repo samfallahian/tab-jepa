@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 import torch
 
 from tabjepa.data.metadata import DatasetMetadata
@@ -17,7 +18,12 @@ from tabjepa.models.flow import ResidualFlow
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.models.tokenizer import TypeAwareTokenizer
 from tabjepa.schema import ValueState
-from tabjepa.train import _split_indices
+from tabjepa.train import (
+    _build_schedule,
+    _build_validation_set,
+    _split_indices,
+    _weighted_representation_loss,
+)
 
 
 def _model_config() -> dict:
@@ -161,3 +167,220 @@ def test_joint_losses_match_the_separate_calls(
     for name, value in separate.items():
         assert torch.allclose(combined[name], value, atol=1e-6), name
     assert torch.allclose(combined_flow, separate_flow, atol=1e-6)
+
+
+def test_ema_update_matches_the_momentum_formula(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """target <- m * target + (1 - m) * online, for every target parameter."""
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    )
+    momentum = 0.9
+    with torch.no_grad():
+        for parameter in model.jepa.online_encoder.parameters():
+            parameter.add_(torch.full_like(parameter, 0.5))
+    before = [
+        parameter.detach().clone() for parameter in model.jepa.target_encoder.parameters()
+    ]
+    online = [
+        parameter.detach().clone() for parameter in model.jepa.online_encoder.parameters()
+    ]
+
+    model.jepa.update_target(momentum)
+
+    after = list(model.jepa.target_encoder.parameters())
+    assert len(after) == len(before) > 0
+    for target_before, online_value, target_after in zip(before, online, after, strict=True):
+        expected = momentum * target_before + (1.0 - momentum) * online_value
+        assert torch.allclose(target_after, expected, atol=1e-6)
+    # The EMA branch must never accumulate gradient.
+    assert all(not parameter.requires_grad for parameter in after)
+
+
+def test_mask_sampler_branch_frequencies_match_the_configuration(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """Every row gets a target, and the branch mix follows the configured probabilities."""
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    config = MaskingConfig(
+        all_mask_probability=0.30,
+        single_target_probability=0.10,
+        group_mask_probability=0.10,
+        rare_target_probability=0.05,
+        minimum_random_mask_rate=0.10,
+        maximum_random_mask_rate=1.00,
+    )
+    sampler = MaskSampler(schema, config, preprocessor)
+    encoded = preprocessor.transform(adult_frame)
+    rows = 20_000
+    values = torch.from_numpy(encoded.values)[
+        torch.randint(len(adult_frame), (rows,), generator=torch.Generator().manual_seed(1))
+    ]
+
+    masks = sampler.sample(values, generator=torch.Generator().manual_seed(2))
+
+    assert masks.shape == (rows, len(schema.features))
+    assert bool(masks.any(dim=1).all()), "every row must have at least one target"
+    all_masked = masks.all(dim=1).float().mean().item()
+    single = (masks.sum(dim=1) == 1).float().mean().item()
+    assert abs(all_masked - config.all_mask_probability) < 0.02
+    # Single-target rows come from their own branch plus the rare-target branch, which
+    # also masks exactly one column.
+    expected_single = config.single_target_probability + config.rare_target_probability
+    assert abs(single - expected_single) < 0.02
+
+
+def test_rare_target_masks_an_uncommon_category_not_the_highest_id(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """Rarity comes from fitted frequencies, not from id order.
+
+    ``metadata/adult.yaml`` declares ``sex: [Female, Male]``, so ids follow the
+    declaration and the largest one is the majority class. Scoring on id magnitude
+    picked exactly the wrong value.
+    """
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    sex = schema.column_names.index("sex")
+    frequencies = preprocessor.category_frequencies("sex")
+    categories = preprocessor.categories("sex")
+    rarest = categories[int(np.argmin(frequencies))]
+
+    sampler = MaskSampler(schema, MaskingConfig(), preprocessor)
+    # Rarity is read out of the table, so a single-column check is enough: the score of
+    # the rare category must exceed the score of the common one.
+    rarity = sampler._rarity
+    column = sampler.discrete_indices.index(sex)
+    rare_id = preprocessor.CATEGORY_OFFSET + categories.index(rarest)
+    common_id = preprocessor.CATEGORY_OFFSET + int(np.argmax(frequencies))
+
+    assert rarity[column, rare_id] > rarity[column, common_id]
+    # Missing and unknown ids are never the interesting target.
+    assert float(rarity[column, preprocessor.MISSING_ID]) == 0.0
+    assert float(rarity[column, preprocessor.UNKNOWN_ID]) == 0.0
+
+
+def test_flow_sampler_recovers_a_known_residual() -> None:
+    """With the exact velocity field, the Euler sampler must land on the target.
+
+    The straight-line coupling has a constant velocity ``residual_1 - residual_0``, so
+    an exact field makes the integration exact regardless of the step count. This tests
+    the integrator and the ``predicted + residual`` return, not the network.
+    """
+
+    flow = ResidualFlow(
+        {
+            "embedding_dim": 8,
+            "attention_heads": 2,
+            "feedforward_multiplier": 2,
+            "flow_layers": 1,
+            "dropout": 0.0,
+        }
+    ).eval()
+    predicted = torch.zeros((3, 4, 8))
+    queries = torch.zeros((3, 4, 8))
+    memory = torch.zeros((3, 5, 8))
+    padding = torch.zeros((3, 5))
+    target_residual = torch.arange(3 * 4 * 8, dtype=torch.float32).reshape(3, 4, 8) / 100.0
+    captured: dict[str, torch.Tensor] = {}
+
+    def exact_velocity(residual_t, time, *args, **kwargs):
+        captured.setdefault("start", residual_t.clone())
+        return target_residual - captured["start"]
+
+    flow.velocity = exact_velocity  # type: ignore[method-assign]
+
+    sampled = flow.sample(predicted, queries, memory, padding, steps=16)
+
+    assert torch.allclose(sampled, target_residual, atol=1e-5)
+
+
+def test_build_schedule_warms_up_to_one_and_decays_to_its_floor() -> None:
+    parameter = torch.nn.Parameter(torch.zeros(2))
+    optimizer = torch.optim.AdamW([parameter], lr=1.0)
+    total_steps = 1_000
+    config = {"warmup_fraction": 0.10, "min_lr_fraction": 0.05}
+    schedule = _build_schedule(optimizer, total_steps, config)
+
+    factors = []
+    for _ in range(total_steps):
+        factors.append(optimizer.param_groups[0]["lr"])
+        schedule.step()
+
+    warmup = int(total_steps * 0.10)
+    assert factors[0] == pytest.approx(1.0 / warmup)
+    assert factors[warmup - 1] == pytest.approx(1.0)
+    assert factors[:warmup] == sorted(factors[:warmup])
+    assert factors[warmup:] == sorted(factors[warmup:], reverse=True)
+    assert max(factors) == pytest.approx(1.0)
+    assert factors[-1] == pytest.approx(0.05, abs=1e-4)
+
+
+def test_validation_masks_depend_only_on_the_seed(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    from torch.utils.data import DataLoader
+
+    from tabjepa.data.dataset import TabularTensorDataset
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    loader = DataLoader(
+        TabularTensorDataset(preprocessor.transform(adult_frame)), batch_size=4, shuffle=False
+    )
+    sampler = MaskSampler(schema, MaskingConfig(), preprocessor)
+
+    first = _build_validation_set(loader, sampler, seed=7)
+    same = _build_validation_set(loader, sampler, seed=7)
+    other = _build_validation_set(loader, sampler, seed=8)
+
+    assert all(torch.equal(a, b) for a, b in zip(first.masks, same.masks, strict=True))
+    assert any(not torch.equal(a, b) for a, b in zip(first.masks, other.masks, strict=True))
+    assert all(bool(mask.all()) for mask in first.unconditional_masks)
+
+
+def test_one_representation_step_reaches_the_intended_parameters_only(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """The EMA branch and the flow must stay untouched by the representation loss."""
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    encoded = preprocessor.transform(adult_frame)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    )
+    config = {
+        "lambda_jepa": 1.0,
+        "lambda_decode": 1.0,
+        "lambda_missing": 0.5,
+        "lambda_constraint": 0.5,
+    }
+    mask = torch.ones_like(torch.from_numpy(encoded.states), dtype=torch.bool)
+
+    losses = model.representation_losses(
+        torch.from_numpy(encoded.values), torch.from_numpy(encoded.states), mask
+    )
+    _weighted_representation_loss(losses, config).backward()
+
+    def gradients(module: torch.nn.Module) -> list[bool]:
+        return [parameter.grad is not None for parameter in module.parameters()]
+
+    assert all(gradients(model.jepa.online_tokenizer))
+    assert all(gradients(model.jepa.online_encoder))
+    assert all(gradients(model.jepa.predictor))
+    assert not any(gradients(model.jepa.target_tokenizer))
+    assert not any(gradients(model.jepa.target_encoder))
+    assert not any(gradients(model.flow))
+    # The missing head is trained only where missingness is possible.
+    for index, feature in enumerate(schema.features):
+        head = model.decoder.missing_heads[index]
+        received = any(parameter.grad is not None for parameter in head.parameters())
+        assert received == feature.nullable, feature.name
