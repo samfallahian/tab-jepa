@@ -106,9 +106,10 @@ class AssociationReference:
     this runs every epoch; the level therefore differs from a 20,000-row evaluation at
     128 steps, and only the trend across epochs is meaningful.
 
-    One further difference from the deployed sampler: the diagnostic draws without
-    refinement rounds. If ``sampling.refinement_rounds`` is armed, this measures the
-    un-refined sampler, which is a lower bound on what the CLI will produce.
+    ``refinement_rounds`` should match ``sampling.refinement_rounds``, or the diagnostic
+    measures a sampler nobody ships -- refinement moved the sampled association error
+    from 0.126 to 0.079 on run 8's checkpoint, so the mismatch is not small. Each round
+    costs another flow integration here, which is the reason it is a separate knob.
     """
 
     preprocessor: TabularPreprocessor
@@ -116,6 +117,7 @@ class AssociationReference:
     pairs: tuple[tuple[int, int], ...]
     rows: int
     flow_steps: int
+    refinement_rounds: int
 
 
 @dataclass(frozen=True)
@@ -171,8 +173,13 @@ def _build_association_reference(
     preprocessor: TabularPreprocessor,
     validation_frame: pd.DataFrame,
     config: dict,
+    sampling_rounds: int = 0,
 ) -> AssociationReference | None:
-    """Precompute the real association structure, or ``None`` when disabled."""
+    """Precompute the real association structure, or ``None`` when disabled.
+
+    ``association_refinement_rounds`` defaults to the sampler's own setting so the
+    diagnostic measures the configuration that will actually be shipped.
+    """
 
     rows = int(config.get("association_rows", 0))
     if rows <= 0:
@@ -189,6 +196,9 @@ def _build_association_reference(
         pairs=pairs,
         rows=min(rows, len(validation_frame)),
         flow_steps=int(config.get("association_flow_steps", 32)),
+        refinement_rounds=int(
+            config.get("association_refinement_rounds", sampling_rounds)
+        ),
     )
 
 
@@ -633,7 +643,11 @@ def _association_metrics(
 
     generator = torch.Generator().manual_seed(seed)
     values, states = model.sample_unconditional(
-        reference.rows, device, reference.flow_steps, generator=generator
+        reference.rows,
+        device,
+        reference.flow_steps,
+        generator=generator,
+        refinement_rounds=reference.refinement_rounds,
     )
     schema = reference.preprocessor.schema
     encoded = EncodedTable(
@@ -768,11 +782,16 @@ def run(config: dict) -> Path:
     print(f"holdout={holdout_path} rows={len(test_frame):,} source=test-split")
 
     training_config = config["training"]
-    association = _build_association_reference(preprocessor, validation_frame, training_config)
+    sampling_rounds = int(config["sampling"].get("refinement_rounds", 0))
+    association = _build_association_reference(
+        preprocessor, validation_frame, training_config, sampling_rounds
+    )
     if association is not None:
         print(
             f"association_diagnostic rows={association.rows:,} "
-            f"flow_steps={association.flow_steps} pairs={len(association.pairs)} "
+            f"flow_steps={association.flow_steps} "
+            f"refinement_rounds={association.refinement_rounds} "
+            f"(sampler uses {sampling_rounds}) pairs={len(association.pairs)} "
             f"selection_weight={float(training_config.get('lambda_association', 0.0))}"
         )
     validation = _build_validation_set(validation_loader, mask_sampler, seed, association)

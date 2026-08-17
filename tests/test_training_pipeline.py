@@ -425,10 +425,14 @@ def test_the_association_diagnostic_is_reported_and_stable(
         adult_metadata,
         association_rows=8,
         association_flow_steps=2,
+        association_refinement_rounds=1,
         association_threshold=0.0,
     )
     assert validation.association is not None
     assert validation.association.rows == 8
+    # The diagnostic has to sample the way the deployed sampler does, or it measures a
+    # configuration nobody ships.
+    assert validation.association.refinement_rounds == 1
     assert validation.association.pairs
 
     metrics = validate(model, validation, torch.device("cpu"), sample_associations=True)
