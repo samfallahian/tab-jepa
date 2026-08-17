@@ -48,6 +48,11 @@ class _DiscreteState:
     categories: tuple[str, ...]
     category_to_id: dict[str, int]
     decoder_strategy: str
+    # Training-split share of each category, parallel to ``categories``. Consumers that
+    # need to know which values are rare -- the masking curriculum -- should read this
+    # rather than infer it from id order, which only encodes frequency when the
+    # vocabulary was learned rather than declared.
+    frequencies: tuple[float, ...] = ()
 
 
 @dataclass
@@ -155,6 +160,14 @@ class TabularPreprocessor:
             raise TypeError(f"{feature_name} is not discrete")
         return fitted.categories
 
+    def category_frequencies(self, feature_name: str) -> tuple[float, ...]:
+        """Training-split share of each category, aligned with :meth:`categories`."""
+
+        fitted = self._states[feature_name]
+        if not isinstance(fitted, _DiscreteState):
+            raise TypeError(f"{feature_name} is not discrete")
+        return fitted.frequencies
+
     def derived_columns(self) -> dict[str, str]:
         """Registered derived columns, mapping each target to the column it follows."""
 
@@ -258,6 +271,7 @@ class TabularPreprocessor:
                     "type": "discrete",
                     "categories": list(state.categories),
                     "decoder_strategy": state.decoder_strategy,
+                    "frequencies": list(state.frequencies),
                 }
         return {
             "schema": self.schema.to_dict(),
@@ -288,6 +302,11 @@ class TabularPreprocessor:
                 )
             else:
                 categories = tuple(state["categories"])
+                frequencies = tuple(float(value) for value in state.get("frequencies", ()))
+                if len(frequencies) != len(categories):
+                    # Written before frequencies were recorded: fall back to uniform,
+                    # which makes the rarity heuristic a no-op rather than wrong.
+                    frequencies = tuple(1.0 / max(1, len(categories)) for _ in categories)
                 states[name] = _DiscreteState(
                     categories=categories,
                     category_to_id={
@@ -295,6 +314,7 @@ class TabularPreprocessor:
                         for index, category in enumerate(categories)
                     },
                     decoder_strategy=state.get("decoder_strategy", "exact"),
+                    frequencies=frequencies,
                 )
         instance._states = states
         # ``.get`` so a state dict written before derived reconstruction still loads.
@@ -409,12 +429,18 @@ class TabularPreprocessor:
         decoder_strategy = (
             "adaptive" if len(categories) > feature.high_cardinality_threshold else "exact"
         )
+        observed_counts = series.dropna().astype(str).value_counts()
+        total = float(observed_counts.sum()) or 1.0
+        frequencies = tuple(
+            float(observed_counts.get(category, 0)) / total for category in categories
+        )
         return _DiscreteState(
             categories=categories,
             category_to_id={
                 category: index + self.CATEGORY_OFFSET for index, category in enumerate(categories)
             },
             decoder_strategy=decoder_strategy,
+            frequencies=frequencies,
         )
 
     def _transform_numeric(self, series: pd.Series, state: _NumericState) -> np.ndarray:

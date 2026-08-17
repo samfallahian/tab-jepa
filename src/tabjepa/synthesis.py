@@ -15,6 +15,7 @@ from tabjepa.constraints import (
     ConstraintReport,
     ConstraintViolationError,
     EncodedConstraintSupport,
+    values_equal,
 )
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.models.model import TabJEPAFlowModel
@@ -106,8 +107,13 @@ def synthesize(
     rows: int | None = None,
     device: torch.device | None = None,
     max_rejection_attempts: int = 10,
+    generator: torch.Generator | None = None,
 ) -> tuple[pd.DataFrame, ConstraintReport]:
-    """Generate complete domain-scale rows, optionally conditioned on some columns."""
+    """Generate complete domain-scale rows, optionally conditioned on some columns.
+
+    ``generator`` makes the output reproducible without ``seed_everything`` mutating
+    the process-global RNG, which a library caller cannot be asked to accept.
+    """
 
     if model.schema.column_names != preprocessor.schema.column_names:
         raise ValueError("model and preprocessor schemas do not match")
@@ -118,7 +124,7 @@ def synthesize(
     values = torch.from_numpy(batch.encoded.values).to(device)
     states = torch.from_numpy(batch.encoded.states).to(device)
     condition_mask = torch.from_numpy(batch.mask).to(device)
-    engine = ConstraintEngine(preprocessor.schema)
+    engine = ConstraintEngine(preprocessor.schema, preprocessor)
     support = engine.encoded_support(batch.encoded, batch.mask, preprocessor)
     support_tensors = _support_tensors(support, device)
 
@@ -129,6 +135,7 @@ def synthesize(
             states[row_index],
             condition_mask[row_index],
             flow_steps,
+            generator=generator,
             **_slice_support(support_tensors, row_index),
         )
         return _decode_samples(preprocessor, sampled_values, sampled_states)
@@ -169,8 +176,22 @@ def synthesize(
 def encode_imputation(
     preprocessor: TabularPreprocessor,
     incomplete: pd.DataFrame,
+    targets: pd.DataFrame | None = None,
 ) -> ImputationBatch:
-    """Encode observed cells as context and null or omitted cells as model targets."""
+    """Encode observed cells as context and null or omitted cells as model targets.
+
+    ``targets`` overrides which cells are treated as targets. Without it every null is
+    one, which conflates two different statements: "I do not know this value, fill it
+    in" and "this value is genuinely absent". For a column whose
+    ``missing_semantics`` is ``not_collected`` -- ``occupation`` in
+    ``metadata/adult.yaml`` -- the second is real information, and treating it as a
+    request to invent a value destroys it on round-trip. Passing an explicit mask lets
+    a caller condition on absence instead: the cell keeps its ``NATURAL_MISSING``
+    state and is fed to the encoder as context.
+
+    Columns omitted from ``incomplete`` are always targets; there is nothing to
+    condition on.
+    """
 
     if not isinstance(incomplete, pd.DataFrame):
         raise TypeError("incomplete must be a dataframe")
@@ -195,7 +216,16 @@ def encode_imputation(
 
     _validate_domain_conditions(preprocessor, full_frame, missing_are_targets=True)
     _validate_observed_constraints(preprocessor, full_frame)
-    mask = full_frame.notna().to_numpy(dtype=np.bool_)
+    supplied = pd.DataFrame(
+        False, index=full_frame.index, columns=schema.column_names, dtype=bool
+    )
+    for name in input_frame.columns:
+        supplied[name] = True
+    if targets is None:
+        target_cells = full_frame.isna()
+    else:
+        target_cells = _target_cells(schema, full_frame, targets, supplied)
+    mask = (~target_cells).to_numpy(dtype=np.bool_)
     encoded = preprocessor.transform(full_frame)
     for index, name in enumerate(schema.column_names):
         unknown = mask[:, index] & (
@@ -223,27 +253,38 @@ def impute(
     incomplete: pd.DataFrame,
     *,
     flow_steps: int,
+    targets: pd.DataFrame | None = None,
     device: torch.device | None = None,
     max_rejection_attempts: int = 10,
+    generator: torch.Generator | None = None,
 ) -> tuple[pd.DataFrame, ConstraintReport]:
-    """Impute every null or omitted schema cell while preserving observed cells."""
+    """Impute every target cell while preserving observed cells.
+
+    Targets default to the null and omitted cells. Pass ``targets`` to condition on a
+    null instead of filling it -- see :func:`encode_imputation`.
+    """
 
     if model.schema.column_names != preprocessor.schema.column_names:
         raise ValueError("model and preprocessor schemas do not match")
     if max_rejection_attempts < 0:
         raise ValueError("max_rejection_attempts must be nonnegative")
-    batch = encode_imputation(preprocessor, incomplete)
+    batch = encode_imputation(preprocessor, incomplete, targets)
     device = _sampling_device(model, device)
     values = torch.from_numpy(batch.encoded.values).to(device)
     states = torch.from_numpy(batch.encoded.states).to(device)
     condition_mask = torch.from_numpy(batch.mask).to(device)
-    engine = ConstraintEngine(preprocessor.schema)
+    engine = ConstraintEngine(preprocessor.schema, preprocessor)
     support = engine.encoded_support(batch.encoded, batch.mask, preprocessor)
     support_tensors = _support_tensors(support, device)
     forced_missing = torch.from_numpy(
         support.mask & (support.states != int(ValueState.OBSERVED))
     ).to(device)
     immutable_cells = pd.DataFrame(batch.mask, columns=preprocessor.schema.column_names)
+    nullable = torch.tensor(
+        [feature.nullable for feature in preprocessor.schema.features],
+        dtype=torch.bool,
+        device=device,
+    ).unsqueeze(0)
 
     def draw(pending: np.ndarray) -> pd.DataFrame:
         row_index = torch.from_numpy(pending).to(device)
@@ -253,14 +294,18 @@ def impute(
             states[row_index],
             row_condition,
             flow_steps,
+            generator=generator,
             **_slice_support(support_tensors, row_index),
         )
-        # A decoder always samples a value, even when its missingness head also
-        # samples natural missingness. Imputation consumes that sampled value unless
-        # a hard support rule explicitly requires structural missingness.
-        sampled_states = sampled_states.masked_fill(
-            ~row_condition & ~forced_missing[row_index], int(ValueState.OBSERVED)
-        )
+        # The decoder always samples a value, even when its missingness head fired
+        # ``NATURAL_MISSING``. For a non-nullable column that state is meaningless and
+        # the value is what was asked for. For a *nullable* column it is the model's
+        # answer, and overwriting it here forced imputation to emit a value drawn from
+        # a head that was never conditioned on the cell being present -- so `impute`
+        # could essentially never return NULL, and `occupation`'s ``not_collected``
+        # semantics was destroyed on every round trip.
+        force_observed = ~row_condition & ~forced_missing[row_index] & ~nullable
+        sampled_states = sampled_states.masked_fill(force_observed, int(ValueState.OBSERVED))
         return _decode_samples(preprocessor, sampled_values, sampled_states)
 
     def repair(drawn: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
@@ -296,30 +341,43 @@ def complete_rows(
     *,
     flow_steps: int,
     completions_per_row: int = 1,
+    targets: pd.DataFrame | None = None,
     device: torch.device | None = None,
     max_rejection_attempts: int = 10,
+    generator: torch.Generator | None = None,
 ) -> CompletionResult:
     """Draw one or more joint completions for every partially observed row.
 
-    This is the multi-sample form of :func:`impute`. Null and omitted cells are
-    completed jointly, and repeated samples expose conditional uncertainty.
+    This is the multi-sample form of :func:`impute`. Target cells are completed
+    jointly, and repeated samples expose conditional uncertainty.
     """
 
     if completions_per_row <= 0:
         raise ValueError("completions_per_row must be positive")
     if partial.index.has_duplicates:
         raise ValueError("partial dataframe index must be unique for completion tracing")
-    batch = encode_imputation(preprocessor, partial)
+    batch = encode_imputation(preprocessor, partial, targets)
     row_count = len(partial)
     source_positions = np.repeat(np.arange(row_count), completions_per_row)
     expanded = batch.frame.iloc[source_positions].reset_index(drop=True)
+    # The expanded frame repeats each row, so the target mask has to repeat with it --
+    # otherwise "this null is context" would silently revert to "fill this in".
+    expanded_targets = (
+        None
+        if targets is None
+        else pd.DataFrame(~batch.mask, columns=preprocessor.schema.column_names)
+        .iloc[source_positions]
+        .reset_index(drop=True)
+    )
     completed, report = impute(
         model,
         preprocessor,
         expanded,
         flow_steps=flow_steps,
+        targets=expanded_targets,
         device=device,
         max_rejection_attempts=max_rejection_attempts,
+        generator=generator,
     )
     source_labels = np.repeat(partial.index.to_numpy(), completions_per_row)
     completion_numbers = np.tile(np.arange(completions_per_row), row_count)
@@ -359,7 +417,7 @@ def _resample_failing_rows(
 
     Rejection used to be all-or-nothing over the batch: one unrepairable row threw
     away every other row and the whole flow integration with it. Because rows are
-    generated independently -- ``flow.sample`` starts from ``torch.randn_like`` and
+    generated independently -- ``flow.sample`` starts from independent noise and
     the decoder draws per row -- batch acceptance is ``p ** rows``, so at a very
     good per-row validity of 0.999 a 10,000-row request succeeds about 4.5e-5 of the
     time. The feature was unusable at realistic row counts for reasons that had
@@ -432,6 +490,39 @@ def _resample_failing_rows(
     frame = frame.sort_index()
     frame.index = pd.RangeIndex(row_count)
     return frame, report({})
+
+
+def _target_cells(
+    schema: Any,
+    full_frame: pd.DataFrame,
+    targets: pd.DataFrame,
+    supplied: pd.DataFrame,
+) -> pd.DataFrame:
+    """Normalize an explicit target mask and check it against the schema."""
+
+    if not isinstance(targets, pd.DataFrame):
+        raise TypeError("targets must be a dataframe of booleans")
+    if len(targets) != len(full_frame):
+        raise ValueError("targets must have one row per input row")
+    unknown = sorted(set(targets.columns) - set(schema.column_names), key=str)
+    if unknown:
+        raise ValueError(f"Unknown target columns: {unknown}")
+    resolved = pd.DataFrame(
+        False, index=full_frame.index, columns=schema.column_names, dtype=bool
+    )
+    for name in targets.columns:
+        resolved[name] = targets[name].to_numpy(dtype=bool)
+    # A column that was not supplied cannot be context, whatever the mask says.
+    resolved |= ~supplied
+    for feature in schema.features:
+        context_null = ~resolved[feature.name] & full_frame[feature.name].isna()
+        if not feature.nullable and bool(context_null.any()):
+            rows = full_frame.index[context_null].tolist()
+            raise ValueError(
+                f"Column {feature.name!r} is not nullable, so a null cell cannot be "
+                f"context; mark it as a target or supply a value. Rows: {rows}"
+            )
+    return resolved
 
 
 def _condition_frame(
@@ -574,10 +665,7 @@ def _validate_condition_constraints(
             if source not in supplied or target not in supplied:
                 continue
             expected = condition_frame[source].map(constraint.parameters["mapping"])
-            mismatch = expected.notna() & (
-                condition_frame[target].isna()
-                | (expected.astype(str) != condition_frame[target].astype(str))
-            )
+            mismatch = expected.notna() & ~values_equal(expected, condition_frame[target])
         elif constraint.kind == "conditional_missing":
             condition = constraint.parameters["if"]
             source = str(condition["column"])
@@ -605,7 +693,7 @@ def _validate_observed_constraints(
             target = str(constraint.parameters["target"])
             both_observed = frame[source].notna() & frame[target].notna()
             expected = frame[source].map(constraint.parameters["mapping"])
-            mismatch = both_observed & (expected.astype(str) != frame[target].astype(str))
+            mismatch = both_observed & ~values_equal(expected, frame[target])
         elif constraint.kind == "conditional_missing":
             condition = constraint.parameters["if"]
             source = str(condition["column"])
