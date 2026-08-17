@@ -87,6 +87,25 @@ training:
   # direct gradient toward mutually consistent predictions.
   lambda_constraint: 0.5
   lambda_flow: 1.0
+  # Every other validation number is per-cell reconstruction, so selection could not see
+  # joint structure -- which has been the binding constraint on quality for five runs. In
+  # run 7 every selected-on metric improved while sampled association retention fell 4.8
+  # points, eight standard deviations of sampling noise. These sample a small batch each
+  # epoch and score its association matrix against the validation split's, giving
+  # `assoc_error` and `assoc_retention` in the log.
+  #
+  # Cost: one flow integration per epoch, which is why the row count and step count are
+  # far below the 20,000 rows at 128 steps a real evaluation uses. The level therefore is
+  # not comparable to `scripts/association_retention.py`; the trend across epochs is.
+  # Set association_rows: 0 to turn the diagnostic off.
+  association_rows: 2000
+  association_flow_steps: 32
+  # Weight of `assoc_error` in best-epoch selection. Zero deliberately: the diagnostic
+  # has to be shown to track sampled retention before anything selects on it. Compare a
+  # run's per-epoch curve against scripts/association_retention.py on the sampled output,
+  # and if they move together, 1.0 is worth roughly 3% of the score -- enough to break
+  # ties without overriding reconstruction.
+  lambda_association: 0.0
 
 sampling:
   # Raised from 32 on measured evidence, not intuition. Sweeping the same

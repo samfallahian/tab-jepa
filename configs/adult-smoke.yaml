@@ -51,6 +51,11 @@ training:
   lambda_missing: 0.5
   lambda_constraint: 0.0
   lambda_flow: 1.0
+  # Tiny on purpose: the smoke config exists to exercise code paths, and this one
+  # generates rows, so it is worth keeping in the smoke run rather than disabling.
+  association_rows: 64
+  association_flow_steps: 4
+  lambda_association: 0.0
 
 sampling:
   flow_steps: 4
