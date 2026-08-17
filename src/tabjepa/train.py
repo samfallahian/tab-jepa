@@ -11,9 +11,17 @@ from itertools import chain
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
+from tabjepa.association import (
+    STRUCTURE_THRESHOLD,
+    association_matrix,
+    mean_absolute_error,
+    retention,
+    structured_pairs,
+)
 from tabjepa.checkpoint import save_checkpoint
 from tabjepa.config import load_config, project_path
 from tabjepa.data.csv_loader import load_csv_dataset
@@ -83,6 +91,34 @@ def _loader(
 
 
 @dataclass(frozen=True)
+class AssociationReference:
+    """The real joint structure a sampled batch is scored against, plus its cost knobs.
+
+    Every metric the run selects on is a per-cell reconstruction term, so nothing in
+    selection could see joint structure -- and joint structure has been the binding
+    constraint on quality for five runs. Run 7 made the gap concrete: every selected-on
+    metric improved while sampled association retention fell 4.8 points, eight standard
+    deviations of sampling noise.
+
+    ``real_matrix`` and ``pairs`` come from the **validation** split, never the test
+    split: this feeds early stopping, and a number that steers training is no longer a
+    clean test measurement. ``rows`` and ``flow_steps`` are deliberately small, because
+    this runs every epoch; the level therefore differs from a 20,000-row evaluation at
+    128 steps, and only the trend across epochs is meaningful.
+
+    One further difference from the deployed sampler: the diagnostic draws without
+    refinement rounds. If ``sampling.refinement_rounds`` is armed, this measures the
+    un-refined sampler, which is a lower bound on what the CLI will produce.
+    """
+
+    preprocessor: TabularPreprocessor
+    real_matrix: np.ndarray
+    pairs: tuple[tuple[int, int], ...]
+    rows: int
+    flow_steps: int
+
+
+@dataclass(frozen=True)
 class ValidationSet:
     """A validation loader with the two fixed mask regimes it is scored under.
 
@@ -102,12 +138,14 @@ class ValidationSet:
     masks: tuple[torch.Tensor, ...]
     unconditional_masks: tuple[torch.Tensor, ...]
     noise_seed: int
+    association: AssociationReference | None = None
 
 
 def _build_validation_set(
     loader: DataLoader,
     mask_sampler: MaskSampler,
     seed: int,
+    association: AssociationReference | None = None,
 ) -> ValidationSet:
     """Materialize both mask regimes once, from a dedicated generator.
 
@@ -125,6 +163,32 @@ def _build_validation_set(
         masks=curriculum,
         unconditional_masks=unconditional,
         noise_seed=seed,
+        association=association,
+    )
+
+
+def _build_association_reference(
+    preprocessor: TabularPreprocessor,
+    validation_frame: pd.DataFrame,
+    config: dict,
+) -> AssociationReference | None:
+    """Precompute the real association structure, or ``None`` when disabled."""
+
+    rows = int(config.get("association_rows", 0))
+    if rows <= 0:
+        return None
+    real_matrix = association_matrix(validation_frame, preprocessor.schema)
+    pairs = structured_pairs(
+        real_matrix, float(config.get("association_threshold", STRUCTURE_THRESHOLD))
+    )
+    if not pairs:
+        return None
+    return AssociationReference(
+        preprocessor=preprocessor,
+        real_matrix=real_matrix,
+        pairs=pairs,
+        rows=min(rows, len(validation_frame)),
+        flow_steps=int(config.get("association_flow_steps", 32)),
     )
 
 
@@ -272,7 +336,29 @@ def _generation_score(metrics: dict[str, float], config: dict) -> float:
         + categorical_weight * metrics["decode_categorical_uncond"]
         + float(config["lambda_missing"]) * metrics["missing_uncond"]
         + float(config.get("lambda_constraint", 0.0)) * metrics["constraint_uncond"]
+        + _association_term(metrics, config)
     )
+
+
+def _association_term(metrics: dict[str, float], config: dict) -> float:
+    """The association error's contribution to a selection score.
+
+    Every other term in these scores is per-cell reconstruction, which is why selection
+    was blind to joint structure. This is the term that can see it -- but it is weighted
+    ``0.0`` until a run demonstrates that ``assoc_error`` tracks sampled retention.
+    Selecting on an unvalidated proxy is precisely how the ``jepa``-in-the-score mistake
+    happened: it cut a stage off at epoch 12 of 40 and left ``decode`` three times worse.
+
+    Arm it by setting ``lambda_association`` once the per-epoch curve has been compared
+    against ``scripts/association_retention.py`` on a real sample. A weight of 1.0 makes
+    it worth roughly 3% of the score at run 7's magnitudes, which is enough to break ties
+    without overriding reconstruction.
+    """
+
+    weight = float(config.get("lambda_association", 0.0))
+    if weight == 0.0 or "assoc_error" not in metrics:
+        return 0.0
+    return weight * float(metrics["assoc_error"])
 
 
 def _format_metrics(metrics: dict[str, float]) -> str:
@@ -355,6 +441,8 @@ def train_representation(
             epoch_metrics.append(
                 {name: float(value.detach().cpu()) for name, value in losses.items()}
             )
+        # No sampled association diagnostic here: the flow is untrained until its own
+        # stage, so generated rows would be noise and must not enter selection.
         metrics = validate(model, validation, device)
         exhausted = best.update(_generation_score(metrics, config), epoch)
         _report_epoch(
@@ -404,11 +492,15 @@ def train_flow(
             optimizer.step()
             schedule.step()
             losses.append(float(loss.detach().cpu()))
-        metrics = validate(model, validation, device)
+        metrics = validate(model, validation, device, sample_associations=True)
         # Weight both regimes equally: the flow serves conditional imputation and
         # unconditional synthesis, and the curriculum metric alone is dominated by
-        # easy partially-observed rows.
-        exhausted = best.update(metrics["flow"] + metrics["flow_uncond"], epoch)
+        # easy partially-observed rows. The association term is the flow's own product
+        # and is weighted zero until it has been validated -- see ``_association_term``.
+        exhausted = best.update(
+            metrics["flow"] + metrics["flow_uncond"] + _association_term(metrics, config),
+            epoch,
+        )
         _report_epoch(
             "flow", epoch, epochs, started, {"flow": float(np.mean(losses))}, metrics
         )
@@ -473,7 +565,7 @@ def train_joint(
                     "flow": float(flow.detach().cpu()),
                 }
             )
-        validation_metrics = validate(model, validation, device)
+        validation_metrics = validate(model, validation, device, sample_associations=True)
         score = _generation_score(validation_metrics, config) + float(config["lambda_flow"]) * (
             validation_metrics["flow"] + validation_metrics["flow_uncond"]
         )
@@ -516,10 +608,54 @@ def _score_masks(
 
 
 @torch.no_grad()
+def _association_metrics(
+    model: TabJEPAFlowModel,
+    reference: AssociationReference,
+    device: torch.device,
+    seed: int,
+) -> dict[str, float]:
+    """Sample a small batch the way the sampler does, and score its joint structure.
+
+    Every other validation number is per-cell: it can be computed from a forward pass
+    over real rows. Association fidelity cannot, because the mechanism that destroys it
+    is the *draw* -- the decoder samples each column independently given its embedding,
+    so independent per-column noise dilutes correlations. Measuring it means generating
+    rows, which is why this is the one diagnostic here that costs a flow integration.
+
+    The generator is seeded identically every epoch, so consecutive epochs share their
+    random numbers and the difference between them reflects the model rather than the
+    draw -- the same reason the validation masks are fixed. Derived columns are rebuilt
+    exactly as ``synthesize`` rebuilds them, so the frame scored here matches what the
+    CLI would emit. The constraint repair pass is *not* run: on Adult it touches a
+    handful of rows in twenty thousand, and leaving it out keeps this measuring the
+    model rather than the repair.
+    """
+
+    generator = torch.Generator().manual_seed(seed)
+    values, states = model.sample_unconditional(
+        reference.rows, device, reference.flow_steps, generator=generator
+    )
+    schema = reference.preprocessor.schema
+    encoded = EncodedTable(
+        values.cpu().numpy().astype(np.float32),
+        states.cpu().numpy().astype(np.int64),
+        tuple(schema.column_names),
+    )
+    frame = reference.preprocessor.inverse_transform(encoded)
+    frame, _ = reference.preprocessor.reconstruct_derived(frame)
+    candidate = association_matrix(frame, schema)
+    return {
+        "assoc_error": mean_absolute_error(reference.real_matrix, candidate, reference.pairs),
+        "assoc_retention": retention(reference.real_matrix, candidate, reference.pairs),
+    }
+
+
+@torch.no_grad()
 def validate(
     model: TabJEPAFlowModel,
     validation: ValidationSet,
     device: torch.device,
+    sample_associations: bool = False,
 ) -> dict[str, float]:
     """Score the curriculum regime, plus the unconditional regime for generation.
 
@@ -527,6 +663,10 @@ def validate(
     branch and are reported for the curriculum regime only: the target encoder
     always sees the full row, so the two regimes differ only in which positions are
     selected and a second copy of the statistic would say the same thing.
+
+    ``sample_associations`` adds ``assoc_error`` and ``assoc_retention``. It is off
+    during the representation stage, where the flow is still untrained and a sampled
+    batch would be noise, and on for the stages whose output the numbers describe.
     """
 
     model.eval()
@@ -540,6 +680,12 @@ def validate(
         "flow",
     ):
         metrics[f"{name}_uncond"] = unconditional[name]
+    if sample_associations and validation.association is not None:
+        metrics.update(
+            _association_metrics(
+                model, validation.association, device, validation.noise_seed
+            )
+        )
     return metrics
 
 
@@ -621,12 +767,19 @@ def run(config: dict) -> Path:
     test_frame.to_csv(holdout_path, index=False)
     print(f"holdout={holdout_path} rows={len(test_frame):,} source=test-split")
 
-    validation = _build_validation_set(validation_loader, mask_sampler, seed)
     training_config = config["training"]
+    association = _build_association_reference(preprocessor, validation_frame, training_config)
+    if association is not None:
+        print(
+            f"association_diagnostic rows={association.rows:,} "
+            f"flow_steps={association.flow_steps} pairs={len(association.pairs)} "
+            f"selection_weight={float(training_config.get('lambda_association', 0.0))}"
+        )
+    validation = _build_validation_set(validation_loader, mask_sampler, seed, association)
     train_representation(model, train_loader, mask_sampler, device, training_config, validation)
     train_flow(model, train_loader, mask_sampler, device, training_config, validation)
     train_joint(model, train_loader, mask_sampler, device, training_config, validation)
-    final_metrics = validate(model, validation, device)
+    final_metrics = validate(model, validation, device, sample_associations=True)
     print("validation " + _format_metrics(final_metrics))
 
     checkpoint_path = output_directory / output_config["checkpoint_name"]
