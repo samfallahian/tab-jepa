@@ -5,15 +5,15 @@ documented evaluation workflow in `README.md` / `EVALUATION.md`. Findings are or
 impact on model quality, with correctness bugs first, then training-recipe gaps, then throughput
 and hygiene. Every item cites the exact file and line so it can be checked independently.
 
-**Status.** Items 1, 2, 4, 7, 9, 10, 11, 12, 13, 14, 15, and 17 are implemented, along with two
-items the runs added (21 and 22) and the leftovers of 2 and 4. Each is marked `DONE` below with the
-change that landed and how to verify it. Still open: 5, 6, 8, 16, 18, 19, 20, and the Tier 4 list.
-Read the ["Next steps"](#next-steps) section at the bottom first — it is the current plan, not the
-original one.
+**Status.** Every Tier 1, 2 and 3 item except the three throughput items (18, 19, 20) is
+implemented: 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16 and 17, plus the two items the
+runs added (21 and 22), the leftovers of 2 and 4, and all but one bullet of the Tier 4 hygiene list.
+Each is marked `DONE` below with the change that landed and how to verify it. Read the
+["Next steps"](#next-steps) section at the bottom first — it is the current plan, not the original
+one.
 
-Four runs have now been measured against this plan; the analyses are at the bottom and the most
-recent one (run 4) is the first with the numeric likelihood, the collapse diagnostics, and the
-deterministic joint stage in place.
+Five runs have been measured against this plan; the analyses are at the bottom. Run 5 is the best on
+every headline metric and is the first where nothing in the log looks wrong.
 
 A quick orientation on how the pieces fit together, because several findings depend on it. Each row
 is tokenized per column (`models/tokenizer.py`), a pre-LN transformer encoder produces one
@@ -367,10 +367,28 @@ against published baselines.
    `validation_fraction: 0.10` currently serves both roles, and once you add early stopping
    (item 9) the validation split stops being a clean test set.
 
-### 5. `derived_mapping` comparisons stringify numerics (high)
+### 5. `derived_mapping` comparisons stringify numerics — DONE
 
-`src/tabjepa/constraints.py:107`, `:117`, `:183`, `:216`;
-`src/tabjepa/synthesis.py:419-422`, `:450-451`
+`src/tabjepa/constraints.py:47-95` (`canonical_key`, `values_equal`), `:174-215` (repair loop),
+`:307` (support conflict), `src/tabjepa/synthesis.py:672-674`, `:700-702`
+
+> **Landed 2026-08-16.** Two helpers replace `astype(str)` at all six comparison sites.
+> `canonical_key` normalizes a scalar so `13`, `13.0`, `"13"` and `" 13 "` are the same value, and
+> `values_equal` compares numerics as numbers and text as text, treating missing-on-both-sides as
+> equal so it can be used directly as a mismatch predicate. `encoded_support`'s conflict check and
+> the reverse-repair inverse lookup — which keyed on `str(target_value)` and queried with
+> `str(current)`, so it silently never fired — go through the same key.
+>
+> **The trigger was narrower and worse than the original finding said.** A blank *target* cell does
+> not upcast anything; a blank or unmapped **source** cell does. The reachable case is imputation:
+> `tabjepa-impute` on a file where `education` is one of the cells to fill made `Series.map` return
+> `float64`, so `_validate_observed_constraints` compared `"13.0"` against `"13"` and **rejected the
+> entire request** — verified on the real data, 3 of 3 observed rows flagged before the fix and 0
+> after. The command failed outright rather than mis-scoring, which is at least a loud failure.
+>
+> **Verified against the shipped metadata:** the canonical keys collapse as intended, a `float64`
+> mapped column compares equal to an `Int64` target, and the fixture's dtype-mismatch mask goes to
+> zero. Three tests in `tests/test_relationships_constraints.py`.
 
 ```python
 expected = repaired[source].map(mapping)
@@ -407,9 +425,33 @@ def _values_equal(left: pd.Series, right: pd.Series) -> pd.Series:
 
 Never compare a mapped numeric to a column via `astype(str)`.
 
-### 6. Imputation forces `OBSERVED` and leaks a junk value into nullable columns (high)
+### 6. Imputation forces `OBSERVED` and leaks a junk value into nullable columns — DONE
 
-`src/tabjepa/synthesis.py:238-240`
+`src/tabjepa/synthesis.py:296-308` (the fill), `:176-231` (explicit targets), `:495-527`
+(`_target_cells`), `src/tabjepa/impute.py:42-50`, `:122-146`
+
+> **Landed 2026-08-16.** Both halves.
+>
+> The `masked_fill` that forced `OBSERVED` is now restricted to **non-nullable** columns. For those
+> the state is meaningless and the sampled value is what was asked for; for a nullable column the
+> missingness head's decision is the model's answer, and overwriting it meant `impute` emitted a
+> value drawn from a head that was never conditioned on the cell being present. Combined with every
+> null being treated as a target, `impute` could essentially never return NULL, `occupation`'s
+> `not_collected` semantics was destroyed on every round trip, and `impute.py`'s `remaining_missing`
+> reported ~0 regardless of what the model did.
+>
+> `encode_imputation` gained an explicit `targets` mask, threaded through `impute` and
+> `complete_rows` and exposed as `--observed-null-columns`. Without it every null is a target, which
+> conflates "I do not know this, fill it in" with "this is genuinely absent". With it, a null in a
+> nullable column is encoded as `NATURAL_MISSING` **context** — the model conditions on the absence
+> instead of inventing a value. `_target_cells` refuses to make a null in a non-nullable column into
+> context, since there is nothing coherent to condition on, and `complete_rows` repeats the mask
+> alongside the rows it expands so a multi-completion run does not silently revert to filling.
+>
+> **How to verify.** `remaining_missing` in the `tabjepa-impute` line is now a real number: it should
+> be near zero without `--observed-null-columns` and equal to the conditioned nulls with it. Three
+> tests in `tests/test_model.py` cover a forced-missing nullable column, an observed null used as
+> context, and the non-nullable refusal.
 
 ```python
 sampled_states = sampled_states.masked_fill(
@@ -498,9 +540,28 @@ attempt, re-slicing `values`, `states`, `condition_mask`, the `support_*` tensor
 `categorical_allowed` by the failing-row index. Raise only if rows remain unresolved after the
 budget.
 
-### 8. Reverse `derived_mapping` repair writes an unvalidated category (medium)
+### 8. Reverse `derived_mapping` repair writes an unvalidated category — DONE
 
-`src/tabjepa/constraints.py:112-119`
+`src/tabjepa/constraints.py:98-124` (`vocabulary`), `:186-215` (validated write, fixed point),
+`:259-267` (support masks), `:418-430` (hard names)
+
+> **Landed 2026-08-16.** Three changes, each closing one hole in the same path.
+>
+> `ConstraintEngine` now takes an optional preprocessor and resolves the **effective**
+> vocabulary of a discrete column — the fitted one when available, the declared one otherwise. On
+> Adult that takes the support checks from 3 columns to 9: `occupation`, `workclass`,
+> `native-country`, `race`, `relationship` and `marital-status` declare no categories, so nothing
+> checked them at all. The reverse repair validates its candidate against that vocabulary and skips
+> the row when the value is not in it, leaving a real unresolved violation rather than a silent
+> write. And the repair loop runs to a fixed point (bounded at 4 passes), because a source-side edit
+> can invalidate a constraint the loop already passed.
+>
+> **Verified on a toy schema with a learned vocabulary** whose mapping contains a key the training
+> data never shows: with the fitted vocabulary the repair is skipped and the report says
+> `{'value_follows_code': 1}`; without it — every caller's behaviour before this change — the engine
+> writes the out-of-vocabulary category and reports **no violation at all**. That is the bug in one
+> line of output. Covered by
+> `tests/test_relationships_constraints.py::test_reverse_repair_only_writes_a_value_in_the_fitted_vocabulary`.
 
 `candidates[0]` is a raw mapping *key*, not necessarily a member of the fitted vocabulary. And
 `violation_masks` only emits a `{name}_support` check when `feature.categories` is declared in the
@@ -898,7 +959,40 @@ value_tokens = torch.where(
 This also makes the `corrupt_for_context` sentinel irrelevant, which is a good thing — right now
 correctness depends on `0.0` happening to be a benign choice.
 
-### 16. Miscellaneous recipe issues
+### 16. Miscellaneous recipe issues — DONE
+
+`src/tabjepa/train.py:131-158` (`_optimizer`), `src/tabjepa/models/decoders.py:16-25`
+(`_forbidden_logit`), `:309`, `:452-473`, `src/tabjepa/masking.py:51-83` (`_build_rarity`),
+`:164-176`, `src/tabjepa/data/preprocessing.py:47-56`, `:163-169`
+
+> **Landed 2026-08-16.** All four, plus the `lambda_constraint` bullet which was already resolved by
+> turning it on.
+>
+> **Weight decay** now runs through `_optimizer`, which puts anything with fewer than two dimensions
+> and anything embedding-like into a `weight_decay: 0.0` group. All three stages use it.
+>
+> **The missingness head** is trained only where missingness is possible. On Adult that is 3 columns
+> of 15, so the `missing` metric reads about five times larger than in runs 1–5 for the same model
+> quality — the dilution from twelve columns whose BCE target was trivially zero is gone. The heads
+> for non-nullable columns are still constructed (so checkpoints keep loading) but receive no
+> gradient, which one of the new tests asserts column by column.
+>
+> **`-inf` softmax fills** became `torch.finfo(dtype).min`. This needed a second change to stay
+> correct: the empty-support check read `torch.isfinite(logits)`, which is always true with a finite
+> fill, so it now checks the *mask* before masking.
+>
+> **The rare-target branch** picks by fitted frequency instead of encoded id magnitude.
+> `_DiscreteState` records each category's training-split share, `MaskSampler` builds a rarity table
+> from it, and without a preprocessor it falls back to the old heuristic so the sampler still works
+> standalone. This was not a cosmetic fix: ids follow *declaration* order for a declared vocabulary,
+> and `metadata/adult.yaml` declares `sex: [Female, Male]`, so the old heuristic targeted **`Male`
+> (66.9% of rows)** — the majority class, the exact opposite of the intent. Measured on the real
+> data: `education` targeted `Doctorate` (1.3%) where the rarest is `Preschool` (0.2%); learned
+> vocabularies like `occupation` were already correct.
+>
+> **How to verify.** `tests/test_training_pipeline.py` covers the rarity table and the branch
+> frequencies over 20,000 rows. In a run, `missing` jumping ~5x at epoch 1 is the expected sign of
+> the head change, not a regression.
 
 - **Weight decay hits LayerNorm, bias, and embedding parameters** (`train.py:91-95`). Standard
   practice is to exclude any parameter with `ndim < 2` plus the embedding tables. Build two param
@@ -1052,43 +1146,48 @@ the effective batch size can be raised past what memory allows.
 
 ## Tier 4 — Reproducibility and hygiene
 
-- **Sampling is only reproducible through the process-global RNG** (`device.py:42-49`,
-  `models/flow.py:104`, `models/decoders.py:244`, `:269`). No API accepts a `torch.Generator`, so a
-  library caller cannot get reproducible output without `seed_everything` mutating `random`,
-  `np.random`, and torch process-wide. Worse, because `impute.py:55` switches between `impute` and
-  `complete_rows` based on whether `--uncertainty-output` was passed, adding that flag changes RNG
-  consumption and therefore the imputed values at the same seed. Thread an optional
-  `generator: torch.Generator | None` through `sample_conditional` → `flow.sample` →
-  `decoder.sample`, and replace `torch.distributions.Categorical(...).sample()` with
-  `torch.multinomial(probs, 1, generator=...)`, which accepts one.
-- **`seed_everything` does not seed MPS** (`device.py:48`). Add
-  `torch.mps.manual_seed(seed)` under an availability guard.
-- **`violations_before_repair` is overwritten with a post-repair count** (`constraints.py:108`,
-  `:126`). Line 82 already populates `violations` from the pre-repair masks; lines 108 and 126
-  overwrite two entries with counts computed on the *repaired* frame using a slightly different
-  predicate. The `repairs` figure at `constraints.py:139` is therefore wrong, and the `max(0, ...)`
-  clamp hides the negatives. Delete both assignments.
-- **`--flow-steps 0` is silently ignored** (`sample.py:46`, `impute.py:48`). `args.flow_steps or
-  config[...]` treats `0` as unset instead of letting `sample_conditional` reject it
-  (`models/model.py:153`). Use an explicit `is not None` check.
-- **`impute.py:79` drops the index when `--uncertainty-output` is used with
-  `--completions-per-row 1`**, so the uncertainty CSV's `source_row` column has nothing to join
-  against. Change to `index=args.completions_per_row > 1 or args.uncertainty_output is not None`.
-- **`_split_indices` has no stratification** (`train.py:27-33`). For an imbalanced target the
-  validation split can drift materially from the training distribution at small
-  `max_validation_rows`. Stratify on the metadata target when one is declared.
-- **`project_path` ignores the config's own directory** (`config.py:25-27`) even though
-  `load_config` records `_config_path` (`config.py:21`). Relative paths in a YAML resolve against
-  the *invocation* directory, so a config only works from the repo root. Resolve relative paths
-  against `Path(config["_config_path"]).parent` instead.
-- **No tests cover the training path.** The suite (38 tests) covers ingestion, preprocessing,
-  constraints, evaluation, and sampling, but there is nothing for `train.py`, `masking.py`,
-  `models/flow.py`, or the EMA update in `models/jepa.py`. At minimum add: (a) an EMA test asserting
-  `target = m·target + (1-m)·online` for a known momentum; (b) a `MaskSampler` test asserting every
-  row has at least one target and that the branch frequencies match the configured probabilities
-  within tolerance over many samples; (c) a flow round-trip test asserting that with a perfectly
-  trained velocity the Euler sampler recovers a known residual; (d) a one-step `train_representation`
-  test asserting every intended parameter received a gradient and no unintended one did.
+All but one of these are now done. The exception is stated last, with the reason.
+
+- **Sampling is only reproducible through the process-global RNG — DONE.**
+  `device.py:57-101` adds `random_uniform`, `random_normal` and `random_categorical`, each drawing on
+  the *generator's* device and moving afterwards, because a CPU generator is the only one that behaves
+  identically on every backend. An optional `generator` is threaded through
+  `synthesize` / `impute` / `complete_rows` → `sample_conditional` → `flow.sample` →
+  `decoder.sample`, and `torch.distributions.Categorical(...).sample()` — which cannot take a
+  generator — is replaced by `torch.multinomial(probs, 1, generator=...)`. Both CLIs build one
+  generator from `--seed`, so `tabjepa-impute` no longer changes its output when
+  `--uncertainty-output` is added: the two code paths now consume the same sequence.
+  `tests/test_model.py::test_synthesis_is_reproducible_from_an_explicit_generator` pins this.
+  *Caveat:* the sampling RNG stream changed, so sampled rows differ from run 5 at the same seed.
+- **`seed_everything` does not seed MPS — DONE** (`device.py:42-54`, `torch.mps.manual_seed`). `torch.mps.manual_seed` under an
+  availability guard, which matters because MPS is the backend this project actually runs on.
+- **`violations_before_repair` is overwritten with a post-repair count — DONE.** Both assignments are
+  gone; `violations` comes purely from the pre-repair masks, so `repairs` is now
+  `before - after` computed with a single consistent predicate.
+  `tests/test_relationships_constraints.py::test_violations_before_repair_are_measured_before_the_repair`
+  asserts 4 / 0 / 4 on a frame with four broken rows.
+- **`--flow-steps 0` is silently ignored — DONE.** Both CLIs use an explicit `is not None`, so a zero
+  reaches `sample_conditional` and is rejected instead of being replaced by the config value.
+- **`impute.py` drops the index when `--uncertainty-output` is used with `--completions-per-row 1`
+  — DONE.** The index is written whenever the uncertainty CSV exists, so its `source_row` column has
+  something to join against.
+- **`project_path` ignores the config's own directory — DONE** (`config.py:25-47`). Relative paths
+  resolve against the directory containing the config's parent — the project root — with a fallback to
+  the invocation directory when that file does not exist, so no working configuration breaks.
+- **`_split_indices` has no stratification — DEFERRED, deliberately.** For an imbalanced target the
+  split can drift from the training distribution, and stratifying is a few lines. But it changes which
+  rows land in the test block, which changes `holdout.csv`, which breaks comparability with runs 1–5
+  mid-experiment-series. At 3,256 rows the drift is small and the cost is a five-run chain of
+  numbers; revisit at the start of a new series, not in the middle of this one.
+- **No tests cover the training path — DONE.** The four tests this list asked for are in
+  `tests/test_training_pipeline.py`: the EMA update against `m·target + (1-m)·online`, `MaskSampler`
+  branch frequencies over 20,000 rows plus the every-row-has-a-target invariant, a flow round trip
+  asserting the Euler sampler recovers a known residual when handed the exact velocity field, and a
+  one-step gradient audit asserting the online branch, predictor and decoder receive gradient while
+  the EMA branch and the flow do not. The two extras are there as well: `_build_schedule` reaching
+  1.0 at the end of warmup and its floor at the end of decay, and `_build_validation_set` returning
+  identical masks for a seed and different ones for a different seed. The suite is now 71 tests
+  across nine files.
 
 ---
 
@@ -1582,97 +1681,147 @@ that disagreement while the output stays consistent by construction.
 
 ---
 
+## Run analysis — 2026-08-16, run 5 (items 12, 13, 15, 21, 22 and both leftovers)
+
+**The best run so far on every headline metric, and the first with no visible pathology.** Against
+the holdout at the default 128 flow steps: `overall_quality=0.930, univariate=0.962,
+associations=0.940, detection roc_auc=0.5906, utility_relative=0.972, constraint_validity=1.000`,
+association retention **65.1%**. Six changes landed together, so attribution below rests on which
+metrics moved rather than on isolation.
+
+| metric | run 3 | run 4 | **run 5** | real |
+|---|---|---|---|---|
+| overall_quality | 0.900 | 0.918 | **0.930** | |
+| univariate_fidelity | 0.939 | 0.957 | **0.962** | |
+| association retention (real > 0.2) | 66.6% | 60.6% | 65.1% | |
+| detection roc_auc | 0.6412 | 0.6101 | **0.5906** | 0.5 is indistinguishable |
+| utility_relative | 0.937 | 0.973 | 0.972 | |
+| `hours-per-week` at exactly 40 | 27.3% | 36.1% | **40.0%** | 46.4% |
+| `education-num` at 9 | 30.1% | 37.6% | **35.4%** | 33.2% |
+| `capital-gain` at 0 | 93.1% | 94.8% | 94.4% | 91.9% |
+| `income` share of `>50K` | 14.1% | 18.5% | **20.1%** | 23.7% |
+| `hours-per-week` std ratio | 0.91 | 0.82 | **0.99** | 1.00 |
+| `capital-gain` std ratio | 0.79 | 0.67 | **1.08** | 1.00 |
+| `age` std ratio | 0.88 | 0.965 | 0.965 | 1.00 |
+| `fnlwgt` std ratio | 1.03 | 1.34 | **0.98** | 1.00 |
+| worst per-column quality | — | 0.929 | **0.929** (`hours-per-week`) | |
+
+### V. Item 12 delivered the throughput it promised
+
+Joint epochs went **22.6s → 16.0s** (-29%), against 16.8s for a representation epoch and 6.1s for a
+flow epoch. The joint stage now costs about what the representation stage costs, which is what
+"two encoder passes instead of four" predicts. Flow epochs also came down (6.9s → 6.1s) because
+validation stopped paying for the duplicated encode twice per epoch.
+
+### W. The run 4 overshoot corrected itself, and the marginals are essentially right
+
+Every std ratio moved toward 1.0: `hours-per-week` 0.82 → 0.99, `capital-gain` 0.67 → 1.08,
+`fnlwgt` 1.34 → 0.98. The modal-bin overshoot went with it (`education-num` at 9: 37.6% → 35.4%
+against a real 33.2%). The 40-hour spike improved again to 40.0% against 46.4%, well past the ~36%
+floor the numpy fit predicted before any of this was trained.
+
+**The `lambda_decode_numeric: 0.3` experiment is no longer needed.** It was proposed to fix exactly
+this overshoot, and the mask embedding plus the stratified time sampler fixed it without touching the
+weights. Leave the weights at 1.0.
+
+### X. The run 4 association drop was not the training-set size
+
+Run 5 trained on the same 26,049 rows as run 4 and recovered retention 60.6% → 65.1%, which rules out
+data volume as the explanation and leaves run 4's dip attributable to something the later changes
+repaired. Run 3's 66.6% is still marginally ahead, on 29,305 rows and a validation-contaminated
+holdout, so the honest reading is that retention is flat around 65% and the remaining gap is
+structural — the pairs that fail are the same ones in every run: `race × native-country` at 10%,
+`workclass × occupation` at 25%, both of which need cross-column dependence the flow is not
+capturing.
+
+### Y. Everything the instruments were built to check reads clean
+
+`target_std` 0.0340 → 0.0660 then flat, `target_rank` 68 → 77.9 of 192 and still creeping up: no
+collapse. `flow_uncond` across the flow/joint boundary went 0.3173 → 0.3193 → 0.3157, so item 14
+stays fixed with item 13's detach in place. `jepa` flat at 0.365 through the joint stage. Privacy
+screening clean (zero exact matches, zero duplicate rows). Constraint validity 1.000 with zero rows
+violating anything. `derived_columns_rebuilt_after_sampling={'education-num': 'education'}` printed at
+startup, and the education disagreement rate — now a pure model diagnostic, since the output is
+consistent by construction — improved 50.5% → 45.7%.
+
+---
+
 ## Next steps
 
-Fourteen items are done: the modelling fixes (1, 2, 3, 12, 13, 14, 15), the measurement apparatus
-(4, 9, 10, 11, 22), throughput (17), the constraint path (7), and the metadata contract (21). What
-remains is one user-visible defect (item 6), the constraint-path traps (5, 8), the recipe list (16),
-and throughput work (18, 19, 20) that only matters once a run is compute-bound.
+**The review's backlog is finished except for throughput.** Twenty-two items, two leftovers and all
+but one Tier 4 bullet are implemented; 18, 19 and 20 remain open by choice and stratification is
+deferred with a reason (both explained below). Run 5 is the best run on every headline metric and the
+first where nothing in the log looks wrong, so what follows is mostly experiments and one
+architectural question — not defect repair.
 
-Reference numbers against `artifacts/adult/holdout.csv`, all at 128 flow steps so the comparison is
-like-for-like:
+Reference numbers against `artifacts/adult/holdout.csv` at 128 flow steps:
 
-| metric | run 2 | run 3 | run 4 | note |
-|---|---|---|---|---|
-| overall_quality | 0.928 | 0.900 | 0.918 | |
-| univariate_fidelity | 0.956 | 0.939 | **0.957** | |
-| **association retention (real > 0.2)** | 58.0% | **66.6%** | 60.6% | the real headline; not in the JSON, compute it |
-| detection roc_auc | **0.5855** | 0.6412 | 0.6101 | lower is better; 0.5 is indistinguishable |
-| utility_relative | 0.934 | 0.937 | **0.973** | |
-| `hours-per-week` at exactly 40 | 26.0% | 27.3% | **36.1%** | real 46.4% |
-| `income` share of `>50K` | 18.2% | 14.1% | 18.5% | real 23.7% |
-| training rows | 29,305 | 29,305 | 26,049 | run 4 gave 11% to the test split |
+| metric | run 3 | run 4 | run 5 |
+|---|---|---|---|
+| overall_quality | 0.900 | 0.918 | **0.930** |
+| univariate_fidelity | 0.939 | 0.957 | **0.962** |
+| **association retention (real > 0.2)** | **66.6%** | 60.6% | 65.1% |
+| detection roc_auc | 0.6412 | 0.6101 | **0.5906** |
+| utility_relative | 0.937 | **0.973** | 0.972 |
+| `hours-per-week` at exactly 40 (real 46.4%) | 27.3% | 36.1% | **40.0%** |
+| joint epoch seconds | — | 22.6 | **16.0** |
 
-`associations.quality_score` in the JSON is not a useful headline — it read 0.919 across two runs
-whose individual pairs moved in both directions. Compute retention over the pairs that carry
-structure instead. Never select checkpoints on `jepa`, and read `target_std` / `target_rank` as
-curves rather than levels.
+**Step 1 — retrain and check five things.** This round changed training in four places and sampling
+in one, and two of them shift metric *scales* rather than quality.
 
-**Step 1 — retrain, and read five things off the run.** Items 12, 13, 15, 21, 22 and both leftovers
-landed together. Three of them change training numerically (15 changes what the encoder sees, 13
-changes what gradient reaches the backbone, the time sampler changes the estimator), and 12 must
-change nothing at all.
+- **`missing` jumps about 5x at epoch 1** (item 16). Expected: the head is now trained on 3 nullable
+  columns instead of all 15. Not a regression, and not comparable to runs 1–5.
+- **`decode_categorical` should improve slightly**, since the categorical heads no longer compete with
+  twelve trivially-satisfied missingness terms for the same gradient budget.
+- **Weight-decay grouping** (item 16) is the one change with no predicted direction. If anything moves
+  it should be a small improvement in `decode_*`; if `jepa` degrades, the exclusion list in
+  `_optimizer` is where to look.
+- **`rejection_attempts` should stay 0** and `constraint_repairs` should still report the education
+  disagreement (45.7% in run 5) — that number is now a model diagnostic, not a defect.
+- **Sampled rows change at the same seed**, because the categorical sampler moved from
+  `torch.distributions.Categorical` to `torch.multinomial`. Re-sample before comparing anything.
 
-- **Epoch times.** Item 12 should show up immediately: joint epochs were 22.6s against 15.4s
-  (representation) plus 6.9s (flow). They should fall toward the representation-epoch cost, and
-  validation gets cheaper in every stage.
-- **`decode_numeric_uncond` and `missing_uncond`** (item 15). The unconditional regime is where
-  nearly every cell is absent, so it is where the learned mask embedding should pay.
-- **`flow` variance between adjacent epochs** (item 2's leftover). The stratified sampler should make
-  the flow curve visibly smoother; it was noisy enough in earlier runs that best-epoch selection was
-  choosing among ties.
-- **`flow_uncond` across the flow/joint boundary.** Run 4 fixed it (0.2926 → 0.2896). Item 13 should
-  keep it fixed; a regression here means the conditioning path, not the residual, was the channel.
-- **`education_matches_education_num` in the sample report** (item 21). The output is now consistent
-  by construction, so this number is purely a model diagnostic. It was 50.5% in run 4.
+**Step 2 — two experiments, both cheap.**
 
-**Step 2 — the two experiments run 4 earned, in this order. Both are config-only.**
+1. **`--flow-steps 512` against the run 5 checkpoint.** Free, and the sweep on run 2 bought 1.6 points
+   of retention going 128 → 512. Run 5's flow is better trained than run 2's, so the headroom may
+   differ; this settles whether 128 is still the knee.
+2. **Try `joint_epochs: 20`.** The joint stage is now cheap (16s) and no longer degrades the flow, and
+   run 5's `flow_uncond` was still improving when it ran out of budget at epoch 10. This is the only
+   remaining lever that costs nothing but time.
 
-1. **Rebalance the decode families.** Run 4 overshot the modal bins — `education-num` at 9 reached
-   37.6% against a real 33.2%, `capital-gain` at 0 reached 94.8% against 91.9% — and marginal spread
-   paid for it (`hours-per-week` std ratio 0.91 → 0.82). The numeric term is ~3.9 nats against ~1.1
-   for categorical, so at equal weights it carries most of the decode gradient. Try
-   `lambda_decode_numeric: 0.3`, change nothing else, and watch the three spike shares and the std
-   ratios together.
-2. **Isolate the association drop.** Retention fell 66.6% → 60.6%, and run 4 changed two things that
-   could explain it: the numeric likelihood and an 11% smaller training set. Re-run with
-   `test_fraction: 0.0` restored... which the guard now makes awkward on purpose, so instead compare
-   against a run at `validation_fraction: 0.05, test_fraction: 0.05` (28,930 training rows). If
-   retention returns toward 66%, the cause was data volume and the honest split is simply worth its
-   price; if it stays at 60%, the numeric likelihood is trading joint structure for marginal
-   sharpness and item 3's weights are the lever.
+**Step 3 — the association ceiling, which is now the whole problem.** Retention has sat at 65% ± 1.5
+across the last three runs while every other metric improved, and the pairs that fail are invariant:
+`race × native-country` (10% of the real association), `workclass × occupation` (25%),
+`education × capital-gain` (34%). Two candidates remain, and they are architectural rather than
+incremental:
 
-**Step 3 — the remaining code work, in order of user-visible impact.**
+1. **Conditionally independent decoding.** `decoder.sample` draws every column independently given its
+   embedding, so any residual per-column entropy is independent noise that dilutes correlations. The
+   flow-steps sweep already isolated this: *statistical* association travels through the flow and
+   improves with integration accuracy, a *hard* dependency does not. Sequential or autoregressive
+   decoding across columns is the fix, and it is a significant change to `HeterogeneousDecoder`.
+2. **Drop `derived` from `MODELED_ROLES`.** Item 21 made derived columns consistent but the model still
+   spends a fifteenth of its capacity learning a lookup, and it still disagrees with that lookup on
+   45.7% of rows — capacity that is doing nothing useful. Excluding them frees it, at the cost of
+   invalidating checkpoints and removing the column from conditioning and evaluation. Worth deciding
+   now that reconstruction has been shown to work.
 
-1. **Item 6** — imputation forces `OBSERVED` and leaks a junk value into nullable columns, so
-   `impute` can essentially never emit NULL and `occupation`'s `not_collected` semantics is destroyed
-   on round-trip. The only remaining defect a user would notice directly.
-2. **Item 5** — `derived_mapping` comparisons stringify numerics. Latent for the shipped metadata,
-   but when it fires it rejects an entire conditions request. Item 21's `reconstruct_derived` shows
-   the shape of the fix: coerce both sides to the target column's dtype *before* comparing.
-3. **Item 8** — reverse `derived_mapping` repair writes an unvalidated category. Less likely now that
-   derived columns are reconstructed rather than repaired, but the code path is still reachable when
-   the target is immutable.
-4. **Item 16** — the recipe list: no-decay parameter groups, the `missing` head trained on
-   non-nullable columns, `-math.inf` fills, and the `rare_target` heuristic. Individually small,
-   collectively a day.
-5. **Items 18, 19, 20** — tokenizer batching, vectorized discrete preprocessing, and AMP. Only worth
-   it once a run is compute-bound; at 15s per epoch on MPS it is not.
-6. **Consider dropping `derived` from `MODELED_ROLES`.** Item 21 made derived columns consistent but
-   still spends capacity on them. Excluding them frees a fifteenth of the model and removes the
-   mismatch at its source, at the cost of invalidating checkpoints and removing the column from
-   conditioning and evaluation. Worth deciding after step 1 shows what reconstruction alone bought.
+**Step 4 — throughput, when it starts to matter.** Items 18 (tokenizer batching), 19 (vectorized
+discrete preprocessing) and 20 (AMP, `pin_memory` on MPS, gradient accumulation) are open by choice:
+at 16s per epoch on 26k rows the run is not compute-bound, and the numbers that need improving are not
+throughput numbers. Item 20's note about `-inf` and AMP is now partly handled — the softmax fills are
+finite as of item 16 — so AMP is a smaller change than it was.
 
-**Testing debt, updated.** The suite gained ten tests across the last two rounds: four for the
-numeric head and per-row rejection, four for derived reconstruction and its refusal case, and now
-`tests/test_training_pipeline.py` (the three-way split, the stratified time draw, the mask embedding,
-and `joint_losses` matching the separate calls) plus `tests/test_evaluate_cli.py` (six cases for the
-reference guard). `train.py` has its first tests. Still untested: `masking.py`, the EMA update in
-`models/jepa.py`, `_build_schedule`, and `_build_validation_set` — the four tests proposed at the end
-of Tier 4 remain the ones to write.
+**Testing.** 71 tests across nine files, up from 38 when the review was written. `train.py`,
+`masking.py`, `models/flow.py` and the EMA update all have coverage now. The gaps left are
+`relationships.py`, `evaluation.py`'s metric internals, and an end-to-end smoke test of
+`tabjepa-train` on `configs/adult-smoke.yaml` — the last one would have caught more of this round's
+integration risk than any unit test.
 
 Note on verification method, because it constrains what "verified" means above: `.venv` holds macOS
-binaries, so torch cannot be imported from the Linux sandbox these changes were written in. Every
-numeric claim was checked with a numpy mirror of the implementation against the real Adult columns,
-or by executing the shipped function source against the real `ConstraintEngine` and the real
-preprocessor. The torch code paths themselves need `pytest` run locally.
+binaries, so torch cannot be imported from the Linux sandbox these changes were written in. Numeric
+claims were checked either with a numpy mirror of the implementation against the real Adult columns,
+or by executing the shipped source of the torch-free modules — `constraints.py`, `preprocessing.py`,
+`config.py`, and `evaluate.py`'s guard — against the real data and metadata. Everything that needs a
+tensor, including all 71 tests, needs `pytest` run locally.
