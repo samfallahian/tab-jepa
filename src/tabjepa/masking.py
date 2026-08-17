@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import torch
 import torch.nn.functional as F
 
+from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.schema import DatasetSchema, ValueState
 
 
@@ -21,7 +22,12 @@ class MaskingConfig:
 
 
 class MaskSampler:
-    def __init__(self, schema: DatasetSchema, config: MaskingConfig):
+    def __init__(
+        self,
+        schema: DatasetSchema,
+        config: MaskingConfig,
+        preprocessor: TabularPreprocessor | None = None,
+    ):
         self.schema = schema
         self.config = config
         column_count = len(schema.features)
@@ -39,12 +45,54 @@ class MaskSampler:
             group_matrix[row, list(indices)] = True
         self._group_matrix = group_matrix
         self._discrete_columns = torch.as_tensor(list(self.discrete_indices), dtype=torch.long)
-        self._cache: dict[torch.device, tuple[torch.Tensor, torch.Tensor]] = {}
+        self._rarity = self._build_rarity(schema, preprocessor)
+        self._cache: dict[torch.device, tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = {}
 
-    def _lookups(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
+    def _build_rarity(
+        self,
+        schema: DatasetSchema,
+        preprocessor: TabularPreprocessor | None,
+    ) -> torch.Tensor:
+        """A ``(discrete columns, ids)`` table scoring how rare each category is.
+
+        The rare-target branch is supposed to mask an *uncommon* categorical value, and
+        it used to pick the column whose encoded id was largest. That only works when
+        ids are assigned by descending frequency, which happens for a learned
+        vocabulary but not for a declared one: ``metadata/adult.yaml`` declares
+        ``sex: [Female, Male]``, so the largest id was ``Male`` -- the majority class,
+        the exact opposite of the intent. Scoring on fitted frequency makes the
+        intent explicit and correct for both cases.
+
+        Without a preprocessor the table is empty and ``sample`` falls back to the old
+        id-magnitude heuristic, which keeps the sampler usable on its own.
+        """
+
+        if preprocessor is None or not self.discrete_indices:
+            return torch.zeros((0, 0))
+        widths = [
+            preprocessor.cardinality(schema.features[index].name)
+            for index in self.discrete_indices
+        ]
+        rarity = torch.zeros((len(self.discrete_indices), max(widths)))
+        for row, index in enumerate(self.discrete_indices):
+            name = schema.features[index].name
+            frequencies = preprocessor.category_frequencies(name)
+            for offset, frequency in enumerate(frequencies):
+                # Missing and unknown ids keep a score of zero: they are never the
+                # interesting target.
+                rarity[row, offset + TabularPreprocessor.CATEGORY_OFFSET] = 1.0 - frequency
+        return rarity
+
+    def _lookups(
+        self, device: torch.device
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cached = self._cache.get(device)
         if cached is None:
-            cached = (self._group_matrix.to(device), self._discrete_columns.to(device))
+            cached = (
+                self._group_matrix.to(device),
+                self._discrete_columns.to(device),
+                self._rarity.to(device),
+            )
             self._cache[device] = cached
         return cached
 
@@ -68,7 +116,7 @@ class MaskSampler:
                 f"values has {column_count} columns; schema declares {self.column_count}"
             )
         device = values.device
-        group_matrix, discrete_columns = self._lookups(device)
+        group_matrix, discrete_columns, rarity = self._lookups(device)
 
         def random_uniform(*shape: int) -> torch.Tensor:
             return torch.rand(*shape, device=device, generator=generator)
@@ -114,9 +162,16 @@ class MaskSampler:
             )
             result = torch.where(use_group.unsqueeze(1), group_matrix[chosen_groups], result)
         if self.discrete_indices:
-            # Prefer a categorical value from the high end of its fitted ID space.
-            # Frequency-aware IDs can replace this heuristic without changing the API.
-            rarest = discrete_columns[values[:, discrete_columns].argmax(dim=1)]
+            candidate_values = values[:, discrete_columns]
+            if rarity.numel():
+                ids = candidate_values.long().clamp_(0, rarity.shape[1] - 1)
+                columns = torch.arange(rarity.shape[0], device=device).unsqueeze(0)
+                score = rarity[columns, ids]
+            else:
+                # No fitted frequencies available: fall back to id magnitude, which is
+                # rarity-ordered only for learned vocabularies.
+                score = candidate_values
+            rarest = discrete_columns[score.argmax(dim=1)]
             result = torch.where(
                 use_rare.unsqueeze(1), F.one_hot(rarest, column_count).bool(), result
             )

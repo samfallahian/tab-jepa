@@ -7,6 +7,8 @@ import math
 import torch
 from torch import nn
 
+from tabjepa.device import random_normal
+
 
 class TimeEmbedding(nn.Module):
     """Sinusoidal features for the flow time variable.
@@ -172,8 +174,11 @@ class ResidualFlow(nn.Module):
         memory: torch.Tensor,
         memory_padding: torch.Tensor,
         steps: int,
+        generator: torch.Generator | None = None,
     ) -> torch.Tensor:
-        residual = torch.randn_like(predicted)
+        residual = random_normal(
+            tuple(predicted.shape), predicted.device, generator, predicted.dtype
+        )
         step_size = 1.0 / steps
         for step in range(steps):
             time = torch.full(

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import math
 from dataclasses import dataclass
 
 import torch
@@ -10,7 +9,20 @@ import torch.nn.functional as F
 from torch import nn
 
 from tabjepa.data.preprocessing import TabularPreprocessor
+from tabjepa.device import random_categorical, random_uniform
 from tabjepa.schema import DatasetSchema, ValueState
+
+
+def _forbidden_logit(logits: torch.Tensor) -> float:
+    """The value used to exclude a category from a softmax.
+
+    ``-inf`` works in fp32 and is a liability everywhere else: under bf16/AMP an all-
+    ``-inf`` row produces NaN rather than a uniform distribution, and any arithmetic on
+    the filled entries propagates. The smallest finite value of the dtype excludes the
+    category just as effectively -- ``exp`` of it underflows to zero.
+    """
+
+    return float(torch.finfo(logits.dtype).min)
 
 
 class MixtureLogisticHead(nn.Module):
@@ -172,7 +184,12 @@ class MixtureLogisticHead(nn.Module):
         nonzero_log_prob = -F.softplus(zero_logits) + binned_log_probability
         return -torch.where(is_zero, zero_log_prob, nonzero_log_prob)
 
-    def sample(self, hidden: torch.Tensor, zero_value: float) -> torch.Tensor:
+    def sample(
+        self,
+        hidden: torch.Tensor,
+        zero_value: float,
+        generator: torch.Generator | None = None,
+    ) -> torch.Tensor:
         """Draw from the mixture truncated to the encoded range ``[-1, 1]``.
 
         The quantile transform makes every numeric marginal uniform on ``[-1, 1]``,
@@ -190,7 +207,7 @@ class MixtureLogisticHead(nn.Module):
 
         parameters = self.distribution_parameters(hidden)
         logits, means, log_scales = parameters[:3]
-        components = torch.distributions.Categorical(logits=logits).sample()
+        components = random_categorical(torch.softmax(logits, dim=-1), generator)
         selected_means = means.gather(-1, components.unsqueeze(-1)).squeeze(-1)
         selected_log_scales = log_scales.gather(-1, components.unsqueeze(-1)).squeeze(-1)
         scale = selected_log_scales.exp()
@@ -199,10 +216,16 @@ class MixtureLogisticHead(nn.Module):
         # ``clamp_min`` guards a component whose mass lies entirely outside the
         # range; such a component degenerates to its nearest edge, as before.
         span = (high - low).clamp_min(1e-6)
-        uniform = (low + span * torch.rand_like(selected_means)).clamp(1e-6, 1.0 - 1e-6)
+        noise = random_uniform(
+            tuple(selected_means.shape), selected_means.device, generator, selected_means.dtype
+        )
+        uniform = (low + span * noise).clamp(1e-6, 1.0 - 1e-6)
         result = selected_means + scale * (torch.log(uniform) - torch.log1p(-uniform))
         if self.zero_inflated:
-            choose_zero = torch.rand_like(result) < torch.sigmoid(parameters[3])
+            zero_noise = random_uniform(
+                tuple(result.shape), result.device, generator, result.dtype
+            )
+            choose_zero = zero_noise < torch.sigmoid(parameters[3])
             result = torch.where(
                 choose_zero,
                 torch.as_tensor(zero_value, device=result.device, dtype=result.dtype),
@@ -279,7 +302,11 @@ class HeterogeneousDecoder(nn.Module):
         missing_losses: list[torch.Tensor] = []
         for index, feature in enumerate(self.schema.features):
             selected = selection[:, index]
-            if bool(selected.any()):
+            # The missingness head is only meaningful for a nullable column. For the
+            # rest the BCE target is all zeros, so the loss is trivially minimized and
+            # then averaged in alongside the columns that matter -- on Adult that
+            # diluted the signal by a factor of five (3 nullable columns of 15).
+            if feature.nullable and bool(selected.any()):
                 natural_missing = (
                     target_states[:, index] == int(ValueState.NATURAL_MISSING)
                 ).float()
@@ -336,7 +363,9 @@ class HeterogeneousDecoder(nn.Module):
                 if trigger not in categories:
                     continue
                 source_logits = self.value_heads[source_index](hidden[:, source_index]).clone()
-                source_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = -math.inf
+                source_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = _forbidden_logit(
+                    source_logits
+                )
                 source_probability = torch.softmax(source_logits, dim=-1)[
                     :, categories.index(trigger) + TabularPreprocessor.CATEGORY_OFFSET
                 ]
@@ -358,8 +387,12 @@ class HeterogeneousDecoder(nn.Module):
                     continue
                 source_logits = self.value_heads[source_index](hidden[:, source_index]).clone()
                 target_logits = self.value_heads[target_index](hidden[:, target_index]).clone()
-                source_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = -math.inf
-                target_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = -math.inf
+                source_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = _forbidden_logit(
+                    source_logits
+                )
+                target_logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = _forbidden_logit(
+                    target_logits
+                )
                 source_probability = torch.softmax(source_logits, dim=-1)
                 target_probability = torch.softmax(target_logits, dim=-1)
                 valid_probability = hidden.new_zeros(hidden.shape[0])
@@ -386,6 +419,7 @@ class HeterogeneousDecoder(nn.Module):
         self,
         hidden: torch.Tensor,
         categorical_allowed: dict[int, torch.Tensor] | None = None,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         batch_size, column_count, _ = hidden.shape
         values = torch.zeros((batch_size, column_count), device=hidden.device)
@@ -400,14 +434,23 @@ class HeterogeneousDecoder(nn.Module):
                 missing_probability = torch.sigmoid(
                     self.missing_heads[index](hidden[:, index]).squeeze(-1)
                 )
-                missing = torch.rand_like(missing_probability) < missing_probability
+                noise = random_uniform(
+                    tuple(missing_probability.shape),
+                    missing_probability.device,
+                    generator,
+                    missing_probability.dtype,
+                )
+                missing = noise < missing_probability
                 states[missing, index] = int(ValueState.NATURAL_MISSING)
             head = self.value_heads[index]
             if feature.is_numeric:
-                values[:, index] = head.sample(hidden[:, index], self.zero_values[index])
+                values[:, index] = head.sample(
+                    hidden[:, index], self.zero_values[index], generator=generator
+                )
             else:
                 logits = head(hidden[:, index]).clone()
-                logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = -math.inf
+                forbidden = _forbidden_logit(logits)
+                logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = forbidden
                 if categorical_allowed is not None and index in categorical_allowed:
                     allowed = categorical_allowed[index]
                     if allowed.shape != logits.shape or allowed.dtype is not torch.bool:
@@ -420,10 +463,16 @@ class HeterogeneousDecoder(nn.Module):
                             f"categorical support for {feature.name!r} must be on "
                             f"device {logits.device}"
                         )
-                    logits.masked_fill_(~allowed, -math.inf)
-                    if not bool(torch.isfinite(logits).any(dim=1).all()):
+                    # Checked on the mask, not on the logits: with a finite fill value
+                    # an empty support is no longer detectable after masking.
+                    permitted = allowed.clone()
+                    permitted[:, : TabularPreprocessor.CATEGORY_OFFSET] = False
+                    if not bool(permitted.any(dim=1).all()):
                         raise ValueError(
                             f"categorical support for {feature.name!r} is empty for some rows"
                         )
-                values[:, index] = torch.distributions.Categorical(logits=logits).sample().float()
+                    logits.masked_fill_(~allowed, forbidden)
+                values[:, index] = random_categorical(
+                    torch.softmax(logits, dim=-1), generator
+                ).float()
         return values, states

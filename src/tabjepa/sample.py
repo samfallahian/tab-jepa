@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pandas as pd
 
+import torch
+
 from tabjepa.checkpoint import load_checkpoint
 from tabjepa.device import resolve_device, seed_everything
 from tabjepa.synthesis import synthesize
@@ -43,7 +45,12 @@ def main() -> None:
     seed_everything(args.seed)
     device = resolve_device(args.device)
     model, preprocessor, config = load_checkpoint(args.checkpoint, device)
-    steps = args.flow_steps or int(config["sampling"]["flow_steps"])
+    # ``or`` treated an explicit 0 as "unset" and silently substituted the config
+    # value, hiding an input error instead of letting sample_conditional reject it.
+    steps = args.flow_steps if args.flow_steps is not None else int(config["sampling"]["flow_steps"])
+    # A dedicated CPU generator: sampling is then reproducible from --seed alone, on
+    # every backend, without depending on process-global RNG state.
+    generator = torch.Generator().manual_seed(args.seed)
     conditions = None
     if args.conditions is not None:
         conditions = json.loads(args.conditions)
@@ -59,6 +66,7 @@ def main() -> None:
         rows=args.rows,
         device=device,
         max_rejection_attempts=args.max_rejection_attempts,
+        generator=generator,
     )
     output_path = Path(args.output).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)

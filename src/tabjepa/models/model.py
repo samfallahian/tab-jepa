@@ -165,6 +165,7 @@ class TabJEPAFlowModel(nn.Module):
         rows: int,
         device: torch.device,
         flow_steps: int,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Sample complete rows without any observed context."""
 
@@ -179,7 +180,9 @@ class TabJEPAFlowModel(nn.Module):
             device=device,
         )
         condition_mask = torch.zeros((rows, column_count), dtype=torch.bool, device=device)
-        return self.sample_conditional(values, states, condition_mask, flow_steps)
+        return self.sample_conditional(
+            values, states, condition_mask, flow_steps, generator=generator
+        )
 
     @torch.no_grad()
     def sample_conditional(
@@ -192,6 +195,7 @@ class TabJEPAFlowModel(nn.Module):
         support_states: torch.Tensor | None = None,
         support_mask: torch.Tensor | None = None,
         categorical_allowed: dict[int, torch.Tensor] | None = None,
+        generator: torch.Generator | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Complete rows while preserving the cells selected by ``condition_mask``.
 
@@ -248,10 +252,17 @@ class TabJEPAFlowModel(nn.Module):
         )
         predicted, queries = self.jepa.predict_targets(memory, memory_padding)
         sampled_embeddings = self.flow.sample(
-            predicted, queries, memory, memory_padding, steps=flow_steps
+            predicted,
+            queries,
+            memory,
+            memory_padding,
+            steps=flow_steps,
+            generator=generator,
         )
         sampled_values, sampled_states = self.decoder.sample(
-            sampled_embeddings, categorical_allowed=categorical_allowed
+            sampled_embeddings,
+            categorical_allowed=categorical_allowed,
+            generator=generator,
         )
         if support_mask is not None:
             assert support_values is not None and support_states is not None
