@@ -142,3 +142,4 @@ dmypy.json
 /artifacts/
 /outputs/
 /out/
+/latex_output/
