@@ -44,11 +44,83 @@ class ConstraintViolationError(ValueError):
         )
 
 
+def canonical_key(value: object) -> str:
+    """A comparison key under which ``13``, ``13.0`` and ``"13"`` are the same value.
+
+    Every ``derived_mapping`` comparison used to go through ``astype(str)`` on both
+    sides, which is only safe when both sides already have the same dtype -- and they
+    do not. ``Series.map`` with an integer-valued mapping returns ``int64`` only when
+    every source value maps; one NA or one unmapped category upcasts the result to
+    ``float64``, and ``astype(str)`` then yields ``"13.0"`` against an ``Int64``
+    column's ``"13"``. Every row reads as mismatched, which is reachable with the
+    shipped ``metadata/adult.yaml``: one blank ``education-num`` cell in a conditions
+    CSV was enough to reject the whole request.
+    """
+
+    if value is None or value is pd.NA:
+        return ""
+    number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    if pd.notna(number):
+        as_float = float(number)
+        return str(int(as_float)) if as_float.is_integer() else repr(as_float)
+    if pd.isna(value):
+        return ""
+    return str(value).strip()
+
+
+def values_equal(left: pd.Series, right: pd.Series) -> pd.Series:
+    """Element-wise equality that compares numerics as numbers and text as text.
+
+    Missing on both sides counts as equal, missing on one side as unequal, so this is
+    usable directly as a mismatch predicate.
+    """
+
+    left_numeric = pd.to_numeric(left, errors="coerce")
+    right_numeric = pd.to_numeric(right, errors="coerce")
+    both_numeric = left_numeric.notna() & right_numeric.notna()
+    numeric_equal = both_numeric & np.isclose(
+        left_numeric.fillna(0.0).astype(float),
+        right_numeric.fillna(0.0).astype(float),
+        rtol=0.0,
+        atol=1e-9,
+    )
+    left_text = left.map(canonical_key)
+    right_text = right.map(canonical_key)
+    text_equal = ~both_numeric & (left_text == right_text)
+    return numeric_equal | text_equal
+
+
 class ConstraintEngine:
     """Apply schema bounds and dataset-specific deterministic relationships."""
 
-    def __init__(self, schema: DatasetSchema):
+    # Bound on constraint re-passes. A source-side repair can invalidate a constraint
+    # that was already processed, so the loop runs to a fixed point.
+    MAXIMUM_PASSES = 4
+
+    def __init__(
+        self,
+        schema: DatasetSchema,
+        preprocessor: TabularPreprocessor | None = None,
+    ):
         self.schema = schema
+        # The *effective* vocabulary of a discrete column is the fitted one when a
+        # preprocessor is available, and the declared one otherwise. Without this,
+        # ``violation_masks`` emitted no support check at all for columns whose
+        # vocabulary was learned at fit time, so an out-of-vocabulary value written by
+        # the reverse ``derived_mapping`` repair survived ``reject_unresolved=True``
+        # and reached the output CSV.
+        self.preprocessor = preprocessor
+
+    def vocabulary(self, name: str) -> tuple[str, ...]:
+        feature = self.schema.feature(name)
+        if not feature.is_discrete:
+            return ()
+        if self.preprocessor is not None:
+            try:
+                return tuple(self.preprocessor.categories(name))
+            except (KeyError, TypeError):
+                return tuple(feature.categories)
+        return tuple(feature.categories)
 
     def validate_and_repair(
         self,
@@ -97,35 +169,51 @@ class ConstraintEngine:
                 cell_mask[feature.name], values
             )
 
-        for constraint in self.schema.constraints:
-            if constraint.kind == "derived_mapping":
-                source = str(constraint.parameters["source"])
-                target = str(constraint.parameters["target"])
-                mapping = constraint.parameters["mapping"]
-                expected = repaired[source].map(mapping)
-                current = repaired[target]
-                mismatch = expected.notna() & (expected.astype(str) != current.astype(str))
-                violations[constraint.name] = int(mismatch.sum())
-                if constraint.enforcement == "repair":
+        # Repairs run to a fixed point: the reverse ``derived_mapping`` branch edits a
+        # *source* column, which can invalidate a constraint the loop already passed.
+        for _ in range(self.MAXIMUM_PASSES):
+            source_edited = False
+            for constraint in self.schema.constraints:
+                if constraint.enforcement != "repair":
+                    continue
+                if constraint.kind == "derived_mapping":
+                    source = str(constraint.parameters["source"])
+                    target = str(constraint.parameters["target"])
+                    mapping = constraint.parameters["mapping"]
+                    expected = repaired[source].map(mapping)
+                    mismatch = expected.notna() & ~values_equal(expected, repaired[target])
                     repairable = expected.notna() & ~cell_mask[target]
                     repaired.loc[repairable, target] = expected[repairable]
+                    # The target is immutable, so the only way to satisfy the rule is to
+                    # move the source -- and only when the target determines it uniquely.
                     still_mismatched = mismatch & cell_mask[target] & ~cell_mask[source]
                     inverse: dict[str, list[object]] = {}
                     for source_value, target_value in mapping.items():
-                        inverse.setdefault(str(target_value), []).append(source_value)
+                        inverse.setdefault(canonical_key(target_value), []).append(source_value)
+                    allowed_sources = self.vocabulary(source)
                     for row in repaired.index[still_mismatched]:
-                        candidates = inverse.get(str(repaired.at[row, target]), [])
-                        if len(candidates) == 1:
-                            repaired.at[row, source] = candidates[0]
-            elif constraint.kind == "conditional_missing":
-                condition = constraint.parameters["if"]
-                source = str(condition["column"])
-                target = str(constraint.parameters["target"])
-                applies = repaired[source].eq(condition["equals"])
-                violation = applies & repaired[target].notna()
-                violations[constraint.name] = int(violation.sum())
-                if constraint.enforcement == "repair":
+                        candidates = inverse.get(canonical_key(repaired.at[row, target]), [])
+                        if len(candidates) != 1:
+                            continue
+                        candidate = candidates[0]
+                        # A mapping *key* is not necessarily a member of the fitted
+                        # vocabulary. Writing one that is not produces a value the
+                        # model could never generate and that no downstream check used
+                        # to catch.
+                        if allowed_sources and canonical_key(candidate) not in {
+                            canonical_key(value) for value in allowed_sources
+                        }:
+                            continue
+                        repaired.at[row, source] = candidate
+                        source_edited = True
+                elif constraint.kind == "conditional_missing":
+                    condition = constraint.parameters["if"]
+                    source = str(condition["column"])
+                    target = str(constraint.parameters["target"])
+                    applies = repaired[source].eq(condition["equals"])
                     repaired.loc[applies & ~cell_mask[target], target] = pd.NA
+            if not source_edited:
+                break
 
         after_masks = self.violation_masks(repaired)
         after = {name: int(mask.sum()) for name, mask in after_masks.items()}
@@ -169,18 +257,21 @@ class ConstraintEngine:
                 if feature.upper is not None:
                     violation |= numeric > feature.upper
                 masks[f"{feature.name}_bounds"] = violation.fillna(False)
-            elif feature.categories:
-                masks[f"{feature.name}_support"] = (
-                    values.notna() & ~values.astype(str).isin(feature.categories)
-                )
+            else:
+                vocabulary = self.vocabulary(feature.name)
+                if vocabulary:
+                    allowed = {canonical_key(value) for value in vocabulary}
+                    masks[f"{feature.name}_support"] = values.notna() & ~values.map(
+                        canonical_key
+                    ).isin(allowed)
 
         for constraint in self.schema.constraints:
             if constraint.kind == "derived_mapping":
                 source = str(constraint.parameters["source"])
                 target = str(constraint.parameters["target"])
                 expected = frame[source].map(constraint.parameters["mapping"])
-                masks[constraint.name] = expected.notna() & (
-                    frame[target].isna() | (expected.astype(str) != frame[target].astype(str))
+                masks[constraint.name] = expected.notna() & ~values_equal(
+                    expected, frame[target]
                 )
             elif constraint.kind == "conditional_missing":
                 condition = constraint.parameters["if"]
@@ -213,7 +304,7 @@ class ConstraintEngine:
             index = self.schema.column_names.index(column)
             if known[row, index]:
                 current = domain.iat[row, index]
-                equal = (pd.isna(current) and pd.isna(value)) or str(current) == str(value)
+                equal = canonical_key(current) == canonical_key(value)
                 if not equal:
                     raise ValueError(
                         f"Observed value for {column!r} conflicts with a hard constraint at row {row}"
@@ -266,7 +357,9 @@ class ConstraintEngine:
                         if known[row, target_index] and pd.notna(domain.iat[row, target_index]):
                             target_value = domain.iat[row, target_index]
                             inverse = [
-                                key for key, value in mapping.items() if str(value) == str(target_value)
+                                key
+                                for key, value in mapping.items()
+                                if canonical_key(value) == canonical_key(target_value)
                             ]
                             if inverse:
                                 restrict_discrete(row, source, inverse)
@@ -329,7 +422,7 @@ class ConstraintEngine:
                 names.add(f"{feature.name}_nonnullable")
             if feature.is_numeric:
                 names.add(f"{feature.name}_bounds")
-            elif feature.categories:
+            elif self.vocabulary(feature.name):
                 names.add(f"{feature.name}_support")
         names.update(
             constraint.name
