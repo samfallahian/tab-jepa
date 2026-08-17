@@ -52,7 +52,7 @@ training:
   # stopping will cut them back if these are now too generous.
   representation_epochs: 40
   flow_epochs: 60
-  joint_epochs: 20
+  joint_epochs: 30
   learning_rate: 0.0003
   joint_learning_rate: 0.00003
   weight_decay: 0.01
@@ -98,6 +98,21 @@ sampling:
   # 24.1%). Returns flatten after 128 and train-on-synthetic utility drifts down
   # slightly by 512, so 128 is the knee. Sampling is cheap relative to training.
   flow_steps: 128
+  # Re-decode the generated cells in N passes, each conditioned on the values the other
+  # passes produced. Off by default because it has not been measured yet -- the same
+  # standard flow_steps was held to. It is the only remaining lever aimed at the one
+  # metric that has not moved in five runs: association retention has sat at 65% while
+  # marginals, detection and utility all reached near-real. Test it on an existing
+  # checkpoint, no retraining needed:
+  #   for R in 0 2 4; do
+  #     tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
+  #       --refinement-rounds $R --output outputs/refine-$R.csv
+  #     tabjepa-evaluate --real artifacts/adult/holdout.csv --generated outputs/refine-$R.csv \
+  #       --metadata metadata/adult.yaml --output outputs/eval-refine-$R.json
+  #   done
+  # Then compute retention over the pairs with real association > 0.2. Sampling cost is
+  # (rounds + 1) flow integrations; 2-4 is the useful range.
+  refinement_rounds: 0
 
 output:
   directory: artifacts/adult
