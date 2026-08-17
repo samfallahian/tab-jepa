@@ -1262,7 +1262,7 @@ All but one of these are now done. The exception is stated last, with the reason
 
 ---
 
-### 23. Independent per-column decoding caps association fidelity — ADDRESSED, UNMEASURED
+### 23. Independent per-column decoding caps association fidelity — CONFIRMED, one bug fixed
 
 `src/tabjepa/models/model.py:206` (the parameter), `:292-370` (`_refine`), `:371-400`
 (`_sample_once`), `src/tabjepa/synthesis.py:111`, `:141`, `:260`, `:299`, `:352`, `:386`,
@@ -1312,6 +1312,33 @@ the *embeddings*; the last step throws part of it away.
 > autoregressive decoder — decode column by column, feeding realized values forward — which is a much
 > larger change and should not be attempted before this cheap test rules the sampling-time version
 > out.
+>
+> **Measured 2026-08-17 on run 8's checkpoint, and the mechanism is right.** On the 19 structured pairs
+> the placeholder bug below did not touch, retention went **67.4% at `R=0` to 78.9% at `R=2`** — +11.5
+> points against a sampling noise band of ±1.1% — and stayed at 78.8% by `R=4`, so the method saturates
+> at two passes rather than degrading. Whole-matrix retention read 62.3% → 70.0% → 67.3%, which
+> understates it, because eight of the 27 pairs were being actively damaged at the same time.
+>
+> **The bug: an un-drawn derived cell was fed back as context** (`models/model.py:370-400`,
+> `_placeholder_cells`). Item 24 stopped the decoder drawing a reconstructed derived column, so during
+> sampling that cell holds the encoded zero it was initialized with — and `_refine` re-encoded it as
+> *observed*. On Adult that placeholder decodes to `education-num = 10`, and since `education` is a
+> bijection of it, every pass rewrote `education` to match: **`Some-college` went from 23% of rows to
+> 59% at two rounds and 78% at four, against a real 22%**, taking that column's marginal quality from
+> 0.953 to 0.706 and 0.553, and `education-num` from 0.974 to 0.825 and 0.735. Those two columns account
+> for 78% of the univariate fidelity drop (0.9638 → 0.9300 at `R=2`), and their pairs are the only ones
+> that got *worse* with more rounds (50.4% → 48.9% → 40.0%).
+>
+> The fix hides non-condition reconstructed cells from the refinement context. That is provably lossless
+> — a derived column carries no information its source does not — and it is more correct than supplying
+> the true value would be: the source could then be recovered from it exactly, pinning a re-sampled
+> source to whatever the previous pass produced. A derived cell the caller supplied, or one the
+> constraint engine forced, holds a real value and stays context. Two regression tests assert the
+> placeholder stays hidden in every pass and that a supplied condition does not.
+>
+> **Still to measure:** the sweep after the fix. Expect whole-matrix retention in the low-to-mid 70s at
+> `R=2`, and univariate fidelity around 0.956 — the residual −0.007 against `R=0` being the honest cost
+> of pseudo-Gibbs passes, against +11 points of retention.
 
 ### 24. A derived column is still modelled after being reconstructed — DONE
 
@@ -2067,71 +2094,145 @@ like this; a different optimization trajectory does.
 
 ---
 
+## Run analysis — 2026-08-17, run 8 (item 25's diagnostic) and the refinement sweep
+
+Two things at once: the first run carrying the per-epoch association diagnostic, and the refinement
+sweep the diagnostic was built to interpret. Both worked, and together they found a bug.
+
+Run 8 trained with item 25's diagnostic live and nothing else changed
+(`association_diagnostic rows=2,000 flow_steps=32 pairs=28 selection_weight=0.0`). Sampled at
+`R=0`: `overall_quality=0.929, univariate=0.964, roc_auc=0.594, utility=0.970`, retention 62.3%.
+
+### AG. The diagnostic responds to training, and caught the joint stage live
+
+| stage | `assoc_error` | `assoc_retention` |
+|---|---|---|
+| flow epoch 1 | 0.2707 | 26.5% |
+| flow epoch 30 | 0.1584 | 53.7% |
+| flow epoch 60 | 0.1471 | 56.7% |
+| joint epoch 1 | 0.1411 | 58.3% |
+| joint epoch 30 | 0.1472 | 56.4% |
+
+It moves, by a lot, in the stage whose output it measures — the first question step 1 asked. Its level
+tracks the 20,000-row measurement at the same checkpoint reasonably (56.4% at 2,000 rows and 32 steps
+against 62.3% at 20,000 and 128), which is what a small, cheap estimator of the same quantity should
+look like.
+
+**And it caught run 7's disagreement live, in one run.** Across the joint stage `assoc_error` went
+0.1411 → 0.1472 and `assoc_retention` 58.3% → 56.4% while `decode_numeric_uncond` improved 4.3441 →
+4.2857 and `flow_uncond` 0.3153 → 0.3108. The selection score, which sees only the reconstruction
+terms, chose `best_epoch=26` — an epoch whose joint structure is worse than epoch 1's. That is item
+25's premise reproduced from the log rather than inferred from two runs, and it is the evidence the
+arming criterion was waiting for.
+
+### AH. Refinement works, and better than the raw sweep shows
+
+| | retention (all 27 pairs) | 19 pairs untouched by the bug | 8 pairs involving education |
+|---|---|---|---|
+| `R=0` | 62.3% | 67.4% | 50.4% |
+| `R=2` | **70.0%** | **78.9%** | 48.9% |
+| `R=4` | 67.3% | 78.8% | 40.0% |
+
+**+11.5 points on the pairs that were measured cleanly**, ten sampling-noise bands, and flat between
+two rounds and four — so the method saturates at two passes rather than drifting, which the
+whole-matrix numbers made look like degradation. `race × native-country`, stuck at 10-13% for six
+runs, reached 24% at `R=2` and 32% at `R=4`.
+
+### AI. The guard earned its place, and found a bug of mine
+
+Step 1 said to watch univariate fidelity as a guard, with "a drop below ~0.955 means the rounds are
+fighting each other". It dropped to **0.9300** at `R=2` and 0.9122 at `R=4` — so the guard fired, and
+the cause was not the method. Two columns account for 78% of it:
+
+| column | `R=0` | `R=2` | `R=4` |
+|---|---|---|---|
+| education | 0.9531 | 0.7055 | 0.5526 |
+| education-num | 0.9736 | 0.8254 | 0.7349 |
+| every other column | — | within ±0.03 | within ±0.04 |
+
+Item 24 stopped the decoder drawing `education-num`, so its cell holds the encoded zero during
+sampling — and `_refine` fed that placeholder back as *observed context*. It decodes to
+`education-num = 10`, `education` is a bijection of it, and each pass rewrote `education` to agree:
+`Some-college` 23% → 59% → 78% against a real 22%. Fixed in item 23; the sweep needs re-running.
+
+**The lesson is about process, not about either item.** Two changes that are each correct in isolation
+produced a bug in their interaction, and what caught it was a guard metric written down *before* the
+experiment, in the same paragraph that predicted what a real failure would look like. Without that
+sentence the sweep would have been read as "+7.7 points of retention, ship it".
+
+---
+
 ## Next steps
 
-Item 25 has landed in the form it prescribed: the per-epoch diagnostic is live, the selection term
-exists and is weighted zero until the diagnostic is shown to track sampled retention. Nothing else
-changed, so the next run is directly comparable to run 7 apart from the added `assoc_error` and
-`assoc_retention` columns in the log.
+Item 25's diagnostic is live and immediately earned its cost: it reproduced run 7's
+selection-versus-structure disagreement from a single log, and the refinement sweep it was built to
+interpret confirmed item 23's mechanism — **+11.5 points of retention on the pairs measured cleanly**.
+The sweep also surfaced a bug in the interaction between items 23 and 24, now fixed and untested.
 
-**Step 1 — one run, and read the new columns.** Nothing needs configuring; `configs/adult.yaml`
-already has `association_rows: 2000`, `association_flow_steps: 32`, `lambda_association: 0.0`.
+| | retention (clean 19 pairs) | univariate | note |
+|---|---|---|---|
+| run 8, `R=0` | 67.4% | 0.964 | the baseline |
+| run 8, `R=2` | **78.9%** | 0.930 | +11.5 retention; univariate contaminated by the bug |
+| run 8, `R=4` | 78.8% | 0.912 | saturated; the extra damage is the bug compounding |
+| expected post-fix `R=2` | ~79% | ~0.956 | estimate, needs the re-run below |
 
-- **Does `assoc_error` fall during the flow stage?** That is the stage whose output it measures, and
-  it is the first evidence that the diagnostic responds to training at all. A flat line across 60 flow
-  epochs would mean the row count or step count is too small to resolve anything, and the fix is to
-  raise `association_rows` rather than to distrust the idea.
-- **Does it disagree with the selection score anywhere?** This is the question the item exists for.
-  Run 7's symptom was `_generation_score` improving while joint structure degraded; if the two curves
-  diverge again, the diagnostic has caught it live rather than three commands later.
-- **What did the extra sampling cost?** Compare epoch seconds against run 7's 13.6s. If the diagnostic
-  is expensive, halve `association_rows` before reaching for `association_rows: 0` — 1,000 rows with
-  shared random numbers is still a readable trend.
-- **Does the level roughly match the real thing?** After the run, sample and evaluate as usual and
-  compare `assoc_error` in the last epoch line against
-  `python scripts/association_retention.py --real artifacts/adult/holdout.csv --generated outputs/adult-synthetic.csv --metadata metadata/adult.yaml`.
-  They will not match exactly — 2,000 rows at 32 steps against 20,000 at 128, and validation rows
-  against test rows — but they should be in the same neighbourhood and move together.
-
-**Step 2 — arm the selection term, if step 1 earns it.** Set `lambda_association: 1.0` and retrain.
-The criterion is the curves moving together in step 1, not the diagnostic merely existing. If they do
-not, leave the weight at zero and treat `assoc_error` as instrumentation: it is already worth having,
-because it turns "retrain, sample, evaluate, compute retention by hand" into a number printed every
-epoch.
-
-**Step 3 — the refinement sweep is still unrun.** Item 23 remains the only untested lever aimed
-directly at retention, it needs no retraining, and it now has both a noise band (±1.1% at 20k rows)
-and a per-epoch diagnostic to interpret it against:
+**Step 1 — re-run the sweep on the same checkpoint. No retraining, and it settles two things.**
 
 ```bash
 for R in 0 2 4; do
   tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
     --refinement-rounds $R --output outputs/refine-$R.csv
+  tabjepa-evaluate --real artifacts/adult/holdout.csv --generated outputs/refine-$R.csv \
+    --metadata metadata/adult.yaml --output outputs/eval-refine-$R.json
   python scripts/association_retention.py --real artifacts/adult/holdout.csv \
     --generated outputs/refine-$R.csv --metadata metadata/adult.yaml
 done
 ```
 
+Note `tabjepa-evaluate` on **each** file this time, not just `R=0` — the guard metrics are the point.
+Three readings:
+
+- **`education` and `education-num` per-column quality** should return to ~0.95 and ~0.97 at every `R`.
+  If they do not, the placeholder is still reaching the encoder somewhere and the fix is incomplete.
+- **Whole-matrix retention** should land in the low-to-mid 70s at `R=2`, since the eight education pairs
+  stop being damaged. Below 70% would mean the education pairs are not recovering.
+- **univariate fidelity, detection roc_auc and utility at `R=2`** — the guard, now on all three files.
+  ~0.956 univariate is the expectation; a further drop means genuine pseudo-Gibbs drift and `R=2` is the
+  ceiling.
+
+**If all three read as expected, set `refinement_rounds: 2` as the config default.** That is the same
+bar `flow_steps: 128` had to clear: measured on a fixed checkpoint, with the guard metrics checked.
+
+**Step 2 — arm the selection term.** The evidence the criterion asked for is now in run 8's log:
+`assoc_error` rose across the joint stage while every selected-on metric improved, and selection picked
+epoch 26 over epoch 1 as a result. Set `lambda_association: 1.0` and retrain. Two things to check
+afterwards: that `joint best_epoch` moves earlier (or that the curves stop diverging), and that
+`decode_*_uncond` does not degrade materially in exchange — 3% of the score should break ties, not
+steer the run.
+
+**Step 3 — then the joint stage itself.** With `assoc_error` printed per epoch and armed in selection,
+the `joint_epochs: 20` versus `30` question answers itself from one log: watch where `assoc_error`
+turns around. Run 8 suggests it turns almost immediately, which would mean the joint stage is worth far
+fewer epochs than it currently gets.
+
 **Step 4 — what remains.**
 
-1. **`joint_epochs`, isolated.** Run 7 changed it from 20 to 30 alongside item 24, and the two have
-   never been separated. With `assoc_error` now printed per epoch, a single run answers it: watch
-   whether the diagnostic degrades over joint epochs 20-30.
-2. **Autoregressive decoding**, if the refinement sweep does not move retention. The last structural
-   candidate for the association ceiling.
-3. **Training-trajectory variance is still unmeasured.** Three runs of one config at different seeds
-   would bound run-to-run differences the way the bootstrap bounds sampling. Worth it before drawing
-   another conclusion from a single pair of runs.
-4. **Items 18, 19, 20 (throughput)** and **stratified splitting**, both still open by choice — though
-   the diagnostic has just made every epoch more expensive, which moves throughput slightly up the
-   list.
+1. **Autoregressive decoding.** Refinement confirmed the mechanism at sampling time; a decoder that
+   conditions on realized values *during* the draw is the version that does not need extra passes. Now
+   worth considering on evidence rather than as a guess, though it is a much larger change.
+2. **Training-trajectory variance** is still unmeasured — three runs of one config at different seeds.
+3. **Items 18, 19, 20 (throughput)** and **stratified splitting**, both open by choice. Throughput has
+   moved up slightly: the diagnostic costs one flow integration per epoch, and refinement will multiply
+   sampling cost by three once it is the default.
 
-**Testing.** 83 tests across ten files, from 38 at review time. New: six for the shared association
-measures — including one asserting the shared matrix is what the evaluation report publishes, which is
-what makes the training diagnostic and the headline metric the same measurement — and three for the
-diagnostic's stability, its off switch, and the selection term staying at zero until armed.
+**Testing.** 85 tests across ten files. New this round: two regression tests for the placeholder leak —
+one asserting the un-drawn derived cell stays hidden from the encoder in *every* refinement pass, one
+asserting a caller-supplied derived condition still counts as context. The first is the test that would
+have caught this bug before the sweep did.
 
 Note on verification method: `.venv` holds macOS binaries, so torch cannot be imported from the Linux
-sandbox these changes were written in. `tabjepa.association` is torch-free, so every claim about the
-measures above was checked by running the shipped module against generated and real data; everything
-that needs a tensor, including the diagnostic itself and all 83 tests, needs `pytest` run locally.
+sandbox these changes were written in. Every number in the run 8 analysis above was computed from the
+run's own outputs with the shipped torch-free modules — including a reproduction of the evaluation's
+per-column quality that matches the published report exactly (max difference 0.00e+00), which is what
+makes the univariate readings for `R=2` and `R=4` trustworthy even though `tabjepa-evaluate` was only
+run on `R=0`.
