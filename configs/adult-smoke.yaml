@@ -5,6 +5,7 @@ data:
   csv_path: data/adults.csv
   metadata_path: metadata/adult.yaml
   validation_fraction: 0.10
+  test_fraction: 0.10
   batch_size: 64
   num_workers: 0
   relationship_top_k: 3

@@ -4,7 +4,13 @@ device: auto
 data:
   csv_path: data/adults.csv
   metadata_path: metadata/adult.yaml
+  # Validation drives early stopping and best-epoch restore, so numbers computed on
+  # it are optimistically biased. The test split is never touched during training and
+  # is what artifacts/adult/holdout.csv contains. At a fixed seed the test rows are
+  # exactly the rows the old two-way split used for validation, so evaluation numbers
+  # remain comparable across this change.
   validation_fraction: 0.10
+  test_fraction: 0.10
   batch_size: 256
   num_workers: 0
   # Raised from 5 alongside the wider relationship_groups in metadata/adult.yaml.
