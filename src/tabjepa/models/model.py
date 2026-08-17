@@ -333,6 +333,7 @@ class TabJEPAFlowModel(nn.Module):
             tuple(sampled_values.shape), sampled_values.device, generator
         )
         groups = (assignment * rounds).long().clamp_(max=rounds - 1)
+        placeholders = self._placeholder_cells(target_mask, support_mask)
         for round_index in range(rounds):
             resample = target_mask & (groups == round_index)
             if not bool(resample.any()):
@@ -343,7 +344,7 @@ class TabJEPAFlowModel(nn.Module):
             # already in ``sampled_values``, so treating them as context is free
             # information. (The overlap check that would reject this lives in
             # ``sample_conditional``, which validates the caller's arguments, not here.)
-            round_condition = ~resample
+            round_condition = ~resample & ~placeholders
             round_values = torch.where(
                 resample, torch.zeros_like(sampled_values), sampled_values
             )
@@ -366,6 +367,44 @@ class TabJEPAFlowModel(nn.Module):
             sampled_values = torch.where(resample, refreshed_values, sampled_values)
             sampled_states = torch.where(resample, refreshed_states, sampled_states)
         return sampled_values, sampled_states
+
+    def _placeholder_cells(
+        self,
+        target_mask: torch.Tensor,
+        support_mask: torch.Tensor | None,
+    ) -> torch.Tensor:
+        """Cells holding a placeholder rather than a value, which must never be context.
+
+        The decoder does not draw a reconstructed derived column -- its value comes from
+        its source after decoding -- so during sampling that cell holds the encoded
+        zero it was initialized with. Feeding it back as observed context is a false
+        signal, and a strong one: on Adult the untouched cell decodes to
+        ``education-num = 10``, and because ``education`` is a bijection of it the
+        refinement passes rewrote ``education`` to match. ``Some-college`` went from 23%
+        of rows to 59% at two rounds and 78% at four, against a real 22%, taking that
+        column's marginal quality from 0.95 to 0.71 and 0.55.
+
+        Hiding these cells costs nothing: a derived column is a deterministic function of
+        its source, so it carries no information the source does not already carry. It
+        would in fact be *wrong* to supply the correct value here -- the source could then
+        be recovered from it exactly, and a re-sampled source would be pinned to the value
+        the previous pass produced instead of being free to move.
+
+        A derived cell the caller supplied, or one the constraint engine forced, holds a
+        real value and stays context.
+        """
+
+        reconstructed = getattr(self.decoder, "reconstructed", frozenset())
+        if not reconstructed:
+            return torch.zeros_like(target_mask)
+        columns = torch.zeros(
+            (1, target_mask.shape[1]), dtype=torch.bool, device=target_mask.device
+        )
+        columns[0, sorted(reconstructed)] = True
+        placeholders = target_mask & columns
+        if support_mask is not None:
+            placeholders = placeholders & ~support_mask
+        return placeholders
 
     @torch.no_grad()
     def _sample_once(

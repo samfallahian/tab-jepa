@@ -662,3 +662,88 @@ def test_a_reconstructed_derived_column_is_not_modelled(
     # Reconstruction happens before the constraint pass, so it is no longer reported as
     # a repair.
     assert report.repairs.get("education_matches_education_num", 0) == 0
+
+
+def test_refinement_never_feeds_an_undrawn_derived_cell_back_as_context(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """The regression test for the items 23 and 24 interaction.
+
+    A reconstructed derived column is not drawn by the decoder, so during sampling its
+    cell holds the encoded zero it was initialized with. The first refinement
+    implementation re-encoded that placeholder as *observed context*, and because
+    ``education`` is a bijection of ``education-num`` the passes rewrote education to
+    match it: ``Some-college`` went from 23% of rows to 59% at two rounds and 78% at
+    four, against a real 22%.
+    """
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    ).eval()
+    education_num = schema.column_names.index("education-num")
+    assert education_num in model.decoder.reconstructed
+    columns = len(schema.features)
+    rows = 4
+    hidden_per_pass: list[torch.Tensor] = []
+    original_encode = model.jepa.encode_online
+
+    def recording_encode(values, states, hidden_features=None):
+        hidden_per_pass.append(hidden_features.clone())
+        return original_encode(values, states, hidden_features=hidden_features)
+
+    model.jepa.encode_online = recording_encode  # type: ignore[method-assign]
+
+    model.sample_unconditional(
+        rows,
+        torch.device("cpu"),
+        flow_steps=2,
+        generator=torch.Generator().manual_seed(2),
+        refinement_rounds=3,
+    )
+
+    assert len(hidden_per_pass) == 4
+    # In every pass, the un-drawn derived column stays hidden from the encoder.
+    for hidden in hidden_per_pass:
+        assert bool(hidden[:, education_num].all())
+    # Other columns are still context in the refinement passes -- that is the point.
+    others = [index for index in range(columns) if index != education_num]
+    for hidden in hidden_per_pass[1:]:
+        assert not bool(hidden[:, others].all())
+
+
+def test_a_supplied_derived_condition_stays_context_during_refinement(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """Hiding applies to placeholders, not to values the caller actually supplied."""
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    ).eval()
+    education_num = schema.column_names.index("education-num")
+    rows, columns = 3, len(schema.features)
+    condition_mask = torch.zeros((rows, columns), dtype=torch.bool)
+    condition_mask[:, education_num] = True
+    hidden_per_pass: list[torch.Tensor] = []
+    original_encode = model.jepa.encode_online
+
+    def recording_encode(values, states, hidden_features=None):
+        hidden_per_pass.append(hidden_features.clone())
+        return original_encode(values, states, hidden_features=hidden_features)
+
+    model.jepa.encode_online = recording_encode  # type: ignore[method-assign]
+
+    model.sample_conditional(
+        torch.zeros((rows, columns)),
+        torch.full((rows, columns), int(ValueState.OBSERVED), dtype=torch.long),
+        condition_mask,
+        flow_steps=2,
+        generator=torch.Generator().manual_seed(2),
+        refinement_rounds=2,
+    )
+
+    for hidden in hidden_per_pass:
+        assert not bool(hidden[:, education_num].any())
