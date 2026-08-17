@@ -1344,6 +1344,36 @@ the *embeddings*; the last step throws part of it away.
 > and because reconstruction now runs before the constraint pass it correctly reports zero. Do not read
 > its disappearance as a fix; read it as a diagnostic that no longer has a subject.
 
+### 25. The selection score cannot see association fidelity — OPEN
+
+`src/tabjepa/train.py:195-215` (`_generation_score`), `:480-520` (`validate`)
+
+Best-epoch selection and early stopping score on
+`lambda_decode_* x decode_*_uncond + lambda_missing x missing_uncond + lambda_constraint x constraint_uncond`.
+Every term is per-cell reconstruction. Joint structure -- the thing that has been the binding
+constraint on quality for five runs -- appears nowhere, so the score is free to prefer a checkpoint
+with better marginals and worse correlations, and in run 7 it appears to have done exactly that: every
+selected-on metric improved while retention fell 4.8 points, eight standard deviations of sampling
+noise.
+
+This is the same failure as item I in a different costume. There the score included `jepa`, whose floor
+*rises* with representation quality, so minimizing it selected for collapse. Here the score is not
+wrong about what it measures; it is silent about what matters.
+
+**Fix, cheapest first.**
+
+1. **Report it before selecting on it.** Add a validation diagnostic that needs no sampling: on the
+   unconditional mask regime, compare the correlation structure of the *decoded* validation batch
+   against the real batch. A single scalar -- mean absolute difference of the association matrix over
+   the pairs that carry structure -- would have made runs 5, 6 and 7 comparable on the axis that
+   matters, from the log alone, without a 20,000-row sample and an evaluation pass.
+2. **Then add it to `_generation_score`** behind its own weight, once a run has shown the diagnostic
+   tracks the sampled retention. Selecting on an unvalidated proxy is how item I happened.
+
+**Do not skip step 1.** The diagnostic is worth having even if it never enters the score, because it
+turns "retrain and sample and evaluate and compute retention by hand" into a number printed every
+epoch.
+
 ---
 
 ## Run analysis — 2026-08-16, first clean baseline
@@ -1881,90 +1911,152 @@ independently given its embedding, which is what the refinement change below att
 
 ---
 
+## Run analysis — 2026-08-17, run 7 (item 24, plus `joint_epochs: 30`)
+
+`overall_quality 0.939 -> 0.923, univariate 0.965 -> 0.960, detection roc_auc 0.5745 -> 0.6030,
+utility 0.979 -> 0.954, retention 64.9% -> 60.1%`. Small, but worth resolving, because two things
+changed in the same run and one of them was a training-objective change.
+
+### AC. The comparisons finally have a noise band
+
+Every run comparison in this document so far has been made without one. `scripts/association_retention.py`
+now computes retention and bootstraps it; its association measures reproduce the shipped metric to
+3e-16, so it is measuring the same thing the JSON reports.
+
+Resampling the 20,000 generated rows gives retention **sd 0.5-0.6%, a 95% band of ±1.1%**. Both runs
+are scored against the same holdout file, so the real matrix is identical between them and its larger
+estimation error (sd 1.7% when the 3,256 holdout rows are resampled) shifts both levels equally
+without affecting the difference. **A 4.8-point retention move is therefore ~8 standard deviations of
+sampling noise: run 7 really is different, not unluckily sampled.**
+
+What that band does *not* cover is training-trajectory variance, which no run in this series has
+measured — every config has been run exactly once. That is the missing experiment, and it is the
+reason the attribution below stops short of certainty.
+
+### AD. It is not the derived change breaking anything, and `decode_numeric` did not regress
+
+Two things to rule out first.
+
+**Consistency is intact.** All 20,000 sampled rows satisfy the mapping exactly, and
+`constraint_repairs` no longer mentions `education_matches_education_num` because reconstruction now
+happens during decoding rather than as a repair. The logical relationship is stronger than before, not
+weaker: it is now produced by construction rather than by a repair pass cleaning up after a model that
+disagreed with it 45% of the time.
+
+**`decode_numeric` 3.86 -> 4.21 is arithmetic, not quality.** It averages 5 numeric columns instead of
+6, and the removed column was the easy one. Solving `6 x 3.8588 = x + 5 x 4.2061` puts
+`education-num`'s old contribution at about **2.1 nats against ~4.2 for the columns that remain** --
+which is exactly what a deterministic lookup should cost. Every other comparable validation metric
+improved: `jepa` 0.3559 -> 0.3390, `decode_categorical` 1.0861 -> 1.0832, `missing` 0.1601 -> 0.1575,
+`flow_uncond` 0.3146 -> 0.3091, `target_rank` 78.3 -> 78.6.
+
+**And item 24 did not change this column's output structure at all.** Reconstruction landed in item 21,
+before run 5, so runs 5 and 6 already emitted `education-num` as an exact function of `education`. Item
+24 changed what the model *trains on*, not what the sampler *emits* for that column.
+
+### AE. The drop is one column's joint structure, and the selection score cannot see it
+
+Retention splits sharply: the 5 pairs involving `education-num` retain **49.1%** while the other 22
+retain **62.6%**. Since `education-num` is a deterministic image of `education`, those 5 pairs are
+`education`'s pairs measured on a numeric column -- and `education`'s own pairs are weak in this run:
+`education x native-country` 18%, `education x capital-gain` 27%. One column's joint structure degraded
+and the metric counts it twice.
+
+The measurement asymmetry is worth knowing about when reading those pairs. The same dependence scores
+differently depending on the column's type, because the metric switches: `education-num x occupation`
+reads **0.590** as a correlation ratio while `education x occupation` reads **0.196** as Cramér's V,
+and `age x education-num` reads **0.032** as an absolute Pearson correlation against **0.257** for
+`age x education`. Retention for the derived column's pairs is therefore scored against systematically
+larger denominators (mean 0.263 against 0.212) -- part of that 49.1% is the ruler, not the model.
+
+**The more useful finding is what agreed and what did not.** Every metric the run selects on improved,
+and the sampled joint structure got worse. `_generation_score` is
+`decode_uncond + missing_uncond + constraint_uncond`: all per-cell reconstruction terms. **Nothing in
+the selection score measures association fidelity**, so a longer joint stage -- 30 epochs here against
+20, `best_epoch=26` -- can trade joint structure for per-cell accuracy and the score will approve. This
+is the third time in this project that the selection metric and the thing being optimized for have
+disagreed (item I was the first, item 3's overshoot the second), and it is now the most likely
+explanation for run 7. See item 25.
+
+### AF. Marginals moved both ways, which is the trajectory signature
+
+`hours-per-week` column quality 0.922 -> 0.938 and `workclass` 0.947 -> 0.955, against `education`
+0.945 -> 0.934; the 40-hour spike 44.9% -> 40.1% but `capital-loss` std ratio 1.407 -> 1.090 and
+`age` 0.954 -> 0.970, while `capital-gain` went 1.014 -> 1.217. A systematic regression does not look
+like this; a different optimization trajectory does.
+
+---
+
 ## Next steps
 
-**One metric is left.** Twenty-four items are implemented; only the three throughput items (18, 19,
-20) and stratified splitting remain open, both by choice. Run 6 reached `overall_quality 0.939`,
-`univariate 0.965`, `detection roc_auc 0.5745` and `utility 0.979` — near-real on everything except
-**association retention, stuck at 64.9%** across five runs. Everything below is aimed at that number.
+Run 7's small drop is real (eight standard deviations of sampling noise) but not caused by the derived
+change: consistency is intact, `decode_numeric`'s jump is an accounting artefact, and every metric the
+run selects on improved. Two things changed in the same run — item 24 and `joint_epochs: 20 -> 30` —
+and the most likely explanation is item 25: the selection score measures per-cell reconstruction and is
+blind to joint structure, so the longer joint stage was free to trade the second for the first.
 
-| metric | run 4 | run 5 | run 6 | note |
+| metric | run 5 | run 6 | run 7 | sampling noise |
 |---|---|---|---|---|
-| overall_quality | 0.918 | 0.930 | **0.939** | |
-| univariate_fidelity | 0.957 | 0.962 | **0.965** | |
-| **association retention (real > 0.2)** | 60.6% | 65.1% | 64.9% | the only unresolved metric |
-| detection roc_auc | 0.6101 | 0.5906 | **0.5745** | lower is better |
-| utility_relative | 0.973 | 0.972 | **0.979** | |
-| `hours-per-week` at exactly 40 | 36.1% | 40.0% | **44.9%** | real 46.4%; was 26-28% for three runs |
+| overall_quality | 0.930 | **0.939** | 0.923 | |
+| univariate_fidelity | 0.962 | **0.965** | 0.960 | |
+| **association retention (real > 0.2)** | 65.1% | **64.9%** | 60.1% | ±1.1% at 20k rows |
+| detection roc_auc | 0.5906 | **0.5745** | 0.6030 | |
+| utility_relative | 0.972 | **0.979** | 0.954 | |
+| `hours-per-week` at exactly 40 | 40.0% | **44.9%** | 40.1% | real 46.4% |
 
-**Step 1 — the refinement sweep. Free, no retraining, and it is the whole point of this round.**
-Item 23 landed off by default. This is the experiment that decides whether independent per-column
-decoding is really what caps retention:
+**Step 1 — two cheap runs, one variable each. Do these before anything else.**
+
+Retention is now a printed number, so both are quick to read:
 
 ```bash
-for R in 0 2 4; do
-  tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
-    --refinement-rounds $R --output outputs/refine-$R.csv
-  tabjepa-evaluate --real artifacts/adult/holdout.csv --generated outputs/refine-$R.csv \
-    --metadata metadata/adult.yaml --output outputs/eval-refine-$R.json
-done
+python scripts/association_retention.py --real artifacts/adult/holdout.csv \
+  --generated outputs/adult-synthetic.csv --metadata metadata/adult.yaml --bootstrap 60
 ```
 
-Read three things, in this order:
+1. **The refinement sweep, on the run 7 checkpoint.** Still the only untested lever aimed at retention,
+   still free, and now with a band to judge it against — a move of more than ~1.1 points is real.
+   ```bash
+   for R in 0 2 4; do
+     tabjepa-sample --checkpoint artifacts/adult/checkpoint.pt --rows 20000 \
+       --refinement-rounds $R --output outputs/refine-$R.csv
+     python scripts/association_retention.py --real artifacts/adult/holdout.csv \
+       --generated outputs/refine-$R.csv --metadata metadata/adult.yaml
+   done
+   ```
+2. **`joint_epochs` back to 20, nothing else changed.** This is the other variable in run 7. If
+   retention returns to ~65% the longer joint stage is the cause and item 25 is confirmed from the
+   data; if it stays at ~60% the cause is item 24's objective change and the freed capacity is not
+   paying for what it cost.
 
-- **Retention over the pairs with real association above 0.2.** 64.9% at `R=0` is the baseline. The
-  specific pairs to watch are the ones that have never moved: `race × native-country` (12%),
-  `workclass × occupation` (38%), `education-num × native-country` (40%). If refinement works at all,
-  those are where it shows first, because they are the pairs whose dependence has to come from
-  conditioning rather than from the flow.
-- **Univariate fidelity, as a guard.** Pseudo-Gibbs passes can drift the marginals if the conditionals
-  are inconsistent. A drop below ~0.955 means the rounds are fighting each other and 2 is the ceiling.
-- **detection roc_auc.** 0.5745 at `R=0`. Correlations are exactly what a detector keys on, so this
-  should improve alongside retention or the retention gain is an artefact.
+One variable per run from here. Runs 1 through 6 each changed several things and the attributions in
+this document lean on which metrics moved rather than on isolation; that was affordable while every
+run improved, and stopped being affordable the moment one did not.
 
-**If retention moves 5+ points at `R=2`,** set `refinement_rounds: 2` in the config as the new default
-and re-run the flow-steps sweep on top of it — the two act on different mechanisms and may compose the
-way the selection fix and step count did.
+**Step 2 — item 25, the association diagnostic.** Whatever step 1 says, the selection score being blind
+to joint structure is worth fixing, and the cheap half is worth doing regardless: a per-epoch scalar
+comparing the decoded validation batch's association matrix against the real one. It would have made
+runs 5, 6 and 7 comparable on the axis that matters from the log alone. Only put it into
+`_generation_score` after a run shows it tracks sampled retention — selecting on an unvalidated proxy is
+exactly how item I happened.
 
-**If it does not move,** the sampling-time version of the hypothesis is dead and the remaining
-candidate is a genuinely autoregressive decoder: decode columns in sequence, feeding realized values
-forward, which needs a new conditioning path in `HeterogeneousDecoder` and a decode order. That is a
-substantial change and should not be started until this cheap test rules the simpler version out.
+**Step 3 — what remains after that.**
 
-**Step 2 — retrain, and read four things.** Item 24 changed the training objective (a derived column no
-longer has a decode loss, a draw, or a share of the constraint penalty), so this needs a run before it
-can be judged.
+1. **Autoregressive decoding**, if the refinement sweep does not move retention. The last structural
+   candidate: decode columns in sequence, feeding realized values forward, rather than drawing them
+   independently from their embeddings.
+2. **Training-trajectory variance is still unmeasured.** Three runs of the same config at different
+   seeds would put a band on run-to-run differences the way the bootstrap now does for sampling. Worth
+   the three runs before drawing another conclusion from a single pair.
+3. **`capital-gain` std ratio 1.217** in run 7 against 1.014 in run 6 — moving in the wrong direction,
+   and the top-coded 99999 sentinel is the usual suspect. Low priority.
+4. **Items 18, 19, 20 (throughput)** and **stratified splitting**, both still open by choice.
 
-- **`decode_numeric` is on a new scale** — 5 numeric columns instead of 6. Not comparable to runs 1-6.
-- **Does anything improve from the freed capacity?** The honest expectation is "slightly or not at all
-  on Adult" — one column of fifteen — and the change is justified by removing a fake objective rather
-  than by a predicted gain. If `decode_numeric` per-column quality on the *other* five improves, that
-  is the mechanism showing.
-- **`constraint_repairs` for `education_matches_education_num` should read 0**, because reconstruction
-  now happens during decoding. The 44.7% disagreement figure is retired, not fixed.
-- **`joint best_epoch` was 18 of 20** in run 6, so the stage was still improving. If it lands at 20
-  again, `joint_epochs: 30` is worth one more run.
+**Testing.** 74 tests across nine files. `scripts/association_retention.py` is new and self-checking:
+`--verify path/to/evaluation.json` asserts its association measures against the shipped
+implementation, which is how the 3e-16 agreement above was established.
 
-**Step 3 — what is left after that.**
-
-1. **Autoregressive or sequential decoding**, if step 1 fails. The one structural change still on the
-   table for retention.
-2. **`capital-loss` std ratio 1.41.** A column that is 95% zeros, so its variance rides on a few large
-   values; the zero-inflated head models the spike but not the tail's shape. Low priority — it barely
-   moves `overall_quality` — but it is the last visibly wrong marginal.
-3. **Items 18, 19, 20 (throughput).** Still not binding: 13.6s per epoch, and sampling 20,000 rows is
-   seconds. Item 20 is cheaper than it was, since the `-inf` fills that would have broken AMP are now
-   finite.
-4. **Stratified splitting**, at the start of a new experiment series rather than inside this one — it
-   changes `holdout.csv` and breaks comparability with runs 1-6.
-
-**Testing.** 74 tests across nine files, up from 38 at review time. New this round: the refinement
-conditioning pattern (asserting pass 0 sees no context and each later pass hides exactly one group),
-conditions surviving refinement, and the derived column receiving no gradient while its output still
-equals the mapping exactly.
-
-Note on verification method, because it constrains what "verified" means above: `.venv` holds macOS
-binaries, so torch cannot be imported from the Linux sandbox these changes were written in. Numeric
-claims were checked with a numpy mirror of the implementation or by executing the torch-free modules'
-shipped source against the real data. Everything that needs a tensor, including all 74 tests, needs
-`pytest` run locally — and item 23's *effect*, as opposed to its mechanics, needs the sweep in step 1.
+Note on verification method: `.venv` holds macOS binaries, so torch cannot be imported from the Linux
+sandbox these changes were written in. Numeric claims come from a numpy mirror of the implementation or
+from executing the torch-free modules' shipped source against the real data — including the retention
+script and its bootstrap, which ran against run 7's actual outputs. Anything needing a tensor, all 74
+tests included, needs `pytest` run locally.
