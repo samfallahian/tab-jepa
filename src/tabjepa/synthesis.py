@@ -133,9 +133,20 @@ def synthesize(
         )
         return _decode_samples(preprocessor, sampled_values, sampled_states)
 
+    condition_columns = pd.DataFrame(
+        batch.mask, columns=preprocessor.schema.column_names
+    )
+
     def repair(drawn: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
+        # Derived columns are rebuilt from their source before the constraint pass, so
+        # the relationship holds by construction rather than by repair. The violation
+        # counts in the report are computed on ``drawn``, upstream of this, so they
+        # still measure what the model actually produced.
+        rebuilt, _ = preprocessor.reconstruct_derived(
+            drawn, protected=condition_columns.iloc[pending].reset_index(drop=True)
+        )
         repaired, _ = engine.validate_and_repair(
-            drawn,
+            rebuilt,
             immutable_columns=batch.frame.columns,
             reject_unresolved=False,
         )
@@ -253,9 +264,14 @@ def impute(
         return _decode_samples(preprocessor, sampled_values, sampled_states)
 
     def repair(drawn: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
+        protected = immutable_cells.iloc[pending].reset_index(drop=True)
+        # An observed cell is never overwritten: if a user supplies an
+        # education-num that disagrees with the education they also supplied,
+        # that is a conflict for the constraint pass, not for reconstruction.
+        rebuilt, _ = preprocessor.reconstruct_derived(drawn, protected=protected)
         repaired, _ = engine.validate_and_repair(
-            drawn,
-            immutable_cells=immutable_cells.iloc[pending].reset_index(drop=True),
+            rebuilt,
+            immutable_cells=protected,
             reject_unresolved=False,
         )
         return repaired

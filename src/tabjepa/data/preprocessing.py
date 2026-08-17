@@ -8,7 +8,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from tabjepa.schema import DatasetSchema, FeatureSpec, ValueState
+from tabjepa.schema import DatasetSchema, FeatureRole, FeatureSpec, ValueState
 
 
 @dataclass
@@ -27,6 +27,15 @@ class EncodedTable:
         return EncodedTable(self.values[indices], self.states[indices], self.columns)
 
 
+def _coerce_like(values: pd.Series, reference: pd.Series) -> pd.Series:
+    """Cast ``values`` to the reference column's dtype when that is possible."""
+
+    try:
+        return values.astype(reference.dtype)
+    except (TypeError, ValueError):
+        return values
+
+
 @dataclass
 class _NumericState:
     x_knots: np.ndarray
@@ -41,17 +50,33 @@ class _DiscreteState:
     decoder_strategy: str
 
 
+@dataclass
+class _DerivedState:
+    """A deterministic source-to-target lookup for a ``role: derived`` column."""
+
+    source: str
+    mapping: dict[str, Any]
+    determinism: float
+
+
 class TabularPreprocessor:
     """Fit on training data, then reversibly transform mixed-type tables."""
 
     MISSING_ID = 0
     UNKNOWN_ID = 1
     CATEGORY_OFFSET = 2
+    # A column declaring ``role: derived`` is a claim that it is a function of another
+    # column. Below this agreement rate on the training split the claim is false, and
+    # rebuilding the column from its source would destroy information rather than
+    # enforce a rule, so the mapping is not registered.
+    DERIVED_DETERMINISM = 0.99
 
     def __init__(self, schema: DatasetSchema, quantile_knots: int = 257):
         self.schema = schema
         self.quantile_knots = quantile_knots
         self._states: dict[str, _NumericState | _DiscreteState] = {}
+        self._derived: dict[str, _DerivedState] = {}
+        self._rejected_derived: dict[str, float] = {}
         self._fitted = False
 
     def fit(self, frame: pd.DataFrame) -> TabularPreprocessor:
@@ -66,6 +91,7 @@ class TabularPreprocessor:
             else:
                 raise NotImplementedError(f"Unsupported feature kind: {feature.kind.value}")
         self._states = states
+        self._fit_derived(frame)
         self._fitted = True
         return self
 
@@ -129,6 +155,71 @@ class TabularPreprocessor:
             raise TypeError(f"{feature_name} is not discrete")
         return fitted.categories
 
+    def derived_columns(self) -> dict[str, str]:
+        """Registered derived columns, mapping each target to the column it follows."""
+
+        return {name: state.source for name, state in self._derived.items()}
+
+    def rejected_derived_columns(self) -> dict[str, float]:
+        """Columns that declare ``derived_from`` but are not a function of it.
+
+        Keyed by column, valued by the agreement rate measured on the training split.
+        Worth surfacing: it means the metadata and the data disagree.
+        """
+
+        return dict(self._rejected_derived)
+
+    def reconstruct_derived(
+        self,
+        frame: pd.DataFrame,
+        protected: pd.DataFrame | None = None,
+    ) -> tuple[pd.DataFrame, dict[str, int]]:
+        """Rebuild every derived column from its source, returning per-column changes.
+
+        ``metadata/adult.yaml`` declares ``education-num`` as
+        ``role: derived, derived_from: education`` -- a statement that the column is a
+        deterministic lookup, not a random variable. The model was spending capacity
+        learning that lookup and getting it wrong on roughly half the sampled rows,
+        with the constraint repair pass quietly cleaning up afterwards. Reconstructing
+        the column from its source makes the relationship exact by construction, and
+        it works for any dataset that declares ``derived_from``, including ones with
+        no hand-written ``derived_mapping`` constraint.
+
+        ``protected`` marks cells that must not be touched -- a user's conditioning
+        value or an observed cell during imputation. A protected target that
+        disagrees with its source is left for the constraint pass, which knows how to
+        repair the *source* instead.
+        """
+
+        self._require_fitted()
+        counts: dict[str, int] = {}
+        if not self._derived:
+            return frame, counts
+        result = frame.copy()
+        for name, state in self._derived.items():
+            if name not in result.columns or state.source not in result.columns:
+                continue
+            expected = result[state.source].astype("string").map(state.mapping)
+            replaceable = expected.notna()
+            if protected is not None and name in protected.columns:
+                replaceable &= ~protected[name].to_numpy(dtype=bool)
+            if not bool(replaceable.any()):
+                counts[name] = 0
+                continue
+            original = result[name]
+            # Cast after substituting, not before: coercing a mapping that contains
+            # NA (a source value with no entry) to an integer dtype would fail and
+            # silently degrade the whole column to ``object``.
+            updated = _coerce_like(original.where(~replaceable, expected), original)
+            # Both sides carry the target column's dtype before being stringified, so
+            # this cannot repeat the ``13`` vs ``13.0`` comparison bug.
+            changed = replaceable & (
+                original.astype("string").fillna("") != updated.astype("string").fillna("")
+            )
+            result[name] = updated
+            counts[name] = int(changed.sum())
+        return result, counts
+
     def encoded_quantile_knots(self, feature_name: str) -> np.ndarray:
         """The fitted quantile grid of a numeric column, on the encoded scale.
 
@@ -172,6 +263,15 @@ class TabularPreprocessor:
             "schema": self.schema.to_dict(),
             "quantile_knots": self.quantile_knots,
             "states": encoded_states,
+            "derived": {
+                name: {
+                    "source": state.source,
+                    "mapping": state.mapping,
+                    "determinism": state.determinism,
+                }
+                for name, state in self._derived.items()
+            },
+            "rejected_derived": dict(self._rejected_derived),
         }
 
     @classmethod
@@ -197,6 +297,18 @@ class TabularPreprocessor:
                     decoder_strategy=state.get("decoder_strategy", "exact"),
                 )
         instance._states = states
+        # ``.get`` so a state dict written before derived reconstruction still loads.
+        instance._derived = {
+            name: _DerivedState(
+                source=str(item["source"]),
+                mapping=dict(item["mapping"]),
+                determinism=float(item.get("determinism", 1.0)),
+            )
+            for name, item in (payload.get("derived") or {}).items()
+        }
+        instance._rejected_derived = {
+            name: float(value) for name, value in (payload.get("rejected_derived") or {}).items()
+        }
         instance._fitted = True
         return instance
 
@@ -213,6 +325,77 @@ class TabularPreprocessor:
             x_knots = np.asarray([x_knots[0] - 1e-6, x_knots[0] + 1e-6])
             q_knots = np.asarray([-1.0, 1.0])
         return _NumericState(x_knots=x_knots, q_knots=q_knots, transform=feature.transform)
+
+    def _fit_derived(self, frame: pd.DataFrame) -> None:
+        """Learn a lookup for every ``role: derived`` column with a modeled source.
+
+        A declared ``derived_mapping`` constraint is authoritative when present; other
+        columns get a mapping learned from the training split, which is what makes
+        ``derived_from`` useful on datasets that never wrote a mapping by hand.
+        """
+
+        declared: dict[tuple[str, str], dict[str, Any]] = {}
+        for constraint in self.schema.constraints:
+            if constraint.kind != "derived_mapping":
+                continue
+            source = str(constraint.parameters["source"])
+            target = str(constraint.parameters["target"])
+            declared[(source, target)] = {
+                str(key): value for key, value in constraint.parameters["mapping"].items()
+            }
+        modeled = set(self.schema.column_names)
+        self._derived = {}
+        self._rejected_derived = {}
+        for feature in self.schema.features:
+            source = feature.derived_from
+            if feature.role is not FeatureRole.DERIVED or not source or source not in modeled:
+                continue
+            mapping = declared.get((source, feature.name))
+            if mapping is None:
+                mapping, determinism = self._learn_mapping(frame[source], frame[feature.name])
+            else:
+                determinism = self._mapping_agreement(
+                    frame[source], frame[feature.name], mapping
+                )
+            if not mapping:
+                continue
+            if determinism < self.DERIVED_DETERMINISM:
+                self._rejected_derived[feature.name] = determinism
+                continue
+            self._derived[feature.name] = _DerivedState(
+                source=source, mapping=mapping, determinism=determinism
+            )
+
+    @staticmethod
+    def _learn_mapping(
+        source: pd.Series, target: pd.Series
+    ) -> tuple[dict[str, Any], float]:
+        pairs = pd.DataFrame(
+            {"source": source.astype("string"), "target": target}
+        ).dropna()
+        if pairs.empty:
+            return {}, 0.0
+        mapping: dict[str, Any] = {}
+        agreed = 0
+        for key, group in pairs.groupby("source", observed=True)["target"]:
+            counts = group.value_counts()
+            mapping[str(key)] = counts.index[0]
+            agreed += int(counts.iloc[0])
+        return mapping, agreed / len(pairs)
+
+    @staticmethod
+    def _mapping_agreement(
+        source: pd.Series, target: pd.Series, mapping: dict[str, Any]
+    ) -> float:
+        expected = source.astype("string").map(mapping)
+        comparable = expected.notna() & target.notna()
+        if not bool(comparable.any()):
+            return 0.0
+        coerced = _coerce_like(expected, target)
+        matches = comparable & (
+            coerced.astype("string") == target.astype("string")
+        )
+        return float(matches.sum()) / float(comparable.sum())
 
     def _fit_discrete(self, series: pd.Series, feature: FeatureSpec) -> _DiscreteState:
         if feature.categories:
