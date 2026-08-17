@@ -19,10 +19,14 @@ from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.models.tokenizer import TypeAwareTokenizer
 from tabjepa.schema import ValueState
 from tabjepa.train import (
+    _association_term,
+    _build_association_reference,
     _build_schedule,
     _build_validation_set,
+    _generation_score,
     _split_indices,
     _weighted_representation_loss,
+    validate,
 )
 
 
@@ -384,3 +388,92 @@ def test_one_representation_step_reaches_the_intended_parameters_only(
         head = model.decoder.missing_heads[index]
         received = any(parameter.grad is not None for parameter in head.parameters())
         assert received == feature.nullable, feature.name
+
+
+def _validation_pieces(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata, **association: object
+):
+    from torch.utils.data import DataLoader
+
+    from tabjepa.data.dataset import TabularTensorDataset
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    loader = DataLoader(
+        TabularTensorDataset(preprocessor.transform(adult_frame)), batch_size=4, shuffle=False
+    )
+    sampler = MaskSampler(schema, MaskingConfig(), preprocessor)
+    reference = _build_association_reference(preprocessor, adult_frame, dict(association))
+    model = TabJEPAFlowModel(
+        schema, preprocessor, torch.eye(len(schema.features)), _model_config()
+    ).eval()
+    return model, _build_validation_set(loader, sampler, seed=5, association=reference)
+
+
+def test_the_association_diagnostic_is_reported_and_stable(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    """Selection was blind to joint structure; this is the number that can see it.
+
+    It has to be stable epoch to epoch to be readable as a curve, which is why the
+    generator is re-seeded per call -- consecutive epochs then share their random numbers
+    and a difference reflects the model rather than the draw.
+    """
+
+    model, validation = _validation_pieces(
+        adult_frame,
+        adult_metadata,
+        association_rows=8,
+        association_flow_steps=2,
+        association_threshold=0.0,
+    )
+    assert validation.association is not None
+    assert validation.association.rows == 8
+    assert validation.association.pairs
+
+    metrics = validate(model, validation, torch.device("cpu"), sample_associations=True)
+    again = validate(model, validation, torch.device("cpu"), sample_associations=True)
+
+    assert {"assoc_error", "assoc_retention"} <= set(metrics)
+    assert 0.0 <= metrics["assoc_error"] <= 1.0
+    assert 0.0 <= metrics["assoc_retention"] <= 1.0
+    assert metrics["assoc_error"] == pytest.approx(again["assoc_error"])
+    assert metrics["assoc_retention"] == pytest.approx(again["assoc_retention"])
+
+    # Off during the representation stage, where the flow is untrained.
+    without = validate(model, validation, torch.device("cpu"))
+    assert "assoc_error" not in without
+
+
+def test_the_association_diagnostic_can_be_disabled(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
+) -> None:
+    model, validation = _validation_pieces(adult_frame, adult_metadata, association_rows=0)
+
+    assert validation.association is None
+    metrics = validate(model, validation, torch.device("cpu"), sample_associations=True)
+    assert "assoc_error" not in metrics
+
+
+def test_the_association_term_stays_out_of_selection_until_it_is_armed() -> None:
+    metrics = {
+        "decode_numeric_uncond": 4.0,
+        "decode_categorical_uncond": 1.0,
+        "missing_uncond": 0.1,
+        "constraint_uncond": 0.0,
+        "assoc_error": 0.2,
+    }
+    config = {
+        "lambda_decode": 1.0,
+        "lambda_missing": 0.5,
+        "lambda_constraint": 0.5,
+    }
+
+    assert _association_term(metrics, config) == 0.0
+    baseline = _generation_score(metrics, config)
+
+    armed = dict(config, lambda_association=1.5)
+    assert _association_term(metrics, armed) == pytest.approx(0.3)
+    assert _generation_score(metrics, armed) == pytest.approx(baseline + 0.3)
+    # A run without the diagnostic must score identically either way.
+    assert _association_term({"decode_numeric_uncond": 4.0}, armed) == 0.0
