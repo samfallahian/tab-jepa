@@ -1,0 +1,231 @@
+metadata_version: 1
+
+dataset:
+  name: heart_disease
+  version: "1.0"
+  description: >-
+    Cleveland Clinic heart-disease study. One row is one patient; the label is the
+    presence of angiographic coronary disease.
+  source: https://archive.ics.uci.edu/dataset/45/heart+disease
+  license: CC BY 4.0
+  citation: >-
+    Janosi, A., Steinbrunn, W., Pfisterer, M. and Detrano, R. (1989). Heart Disease.
+    UCI Machine Learning Repository.
+  notes: >-
+    Points at data/heart_disease_cleveland.csv, the 302 distinct rows of the widely
+    redistributed 1,025-row Kaggle file. That file is an oversampled copy of Cleveland:
+    723 of its rows are exact duplicates, so a random split puts identical patients on
+    both sides of it and every held-out number -- detection AUC, privacy, utility --
+    becomes meaningless. `tabjepa-evaluate --real` refuses it outright at its 1%
+    train/test overlap guard. Deduplicating recovers the 302 rows that correspond to
+    the original 303-row Cleveland table (one of which is itself a duplicate pair).
+    At 302 rows this is by far the smallest table of the six and should be read as a
+    low-data stress test, not as a fidelity benchmark.
+  snapshot_date: "2026-09-03"
+
+csv:
+  header: true
+  delimiter: ","
+  encoding: utf-8
+  quotechar: '"'
+  skiprows: 0
+  strip_whitespace: true
+  # No sentinel token is global here. The two columns that carry recoded missing
+  # values declare them individually -- see `ca` and `thal`.
+  null_values: []
+  keep_default_na: true
+  allow_extra_columns: false
+  decimal: "."
+
+# Every column in this file is stored as an integer code. The codes are kept as-is
+# rather than decoded to labels so the table stays byte-comparable with the version
+# other papers benchmark on; the meaning of each code is in the comment above it.
+columns:
+  - name: age
+    role: feature
+    type: count
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 18
+      upper: 120
+    relationship_groups: [demographics]
+
+  - name: sex
+    role: feature
+    # 0 = female, 1 = male.
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    # Quoted because the loader compares declared categories against
+    # `Series.astype(str)` on an int64 column, which yields "0" and "1".
+    categories: ["0", "1"]
+    relationship_groups: [demographics]
+
+  - name: cp
+    role: feature
+    # Chest pain type: 0 typical angina, 1 atypical angina, 2 non-anginal pain,
+    # 3 asymptomatic. Nominal -- the codes do not form a severity scale.
+    type: categorical
+    nullable: false
+    transform: vocabulary
+    categories: ["0", "1", "2", "3"]
+    relationship_groups: [symptoms]
+
+  - name: trestbps
+    role: feature
+    # Resting systolic blood pressure, mm Hg on admission.
+    type: count
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 50
+      upper: 300
+    relationship_groups: [vitals]
+
+  - name: chol
+    role: feature
+    # Serum cholesterol, mg/dl.
+    type: count
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 0
+      upper: 700
+    relationship_groups: [laboratory]
+
+  - name: fbs
+    role: feature
+    # Fasting blood sugar > 120 mg/dl.
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    categories: ["0", "1"]
+    relationship_groups: [laboratory]
+
+  - name: restecg
+    role: feature
+    # Resting ECG: 0 normal, 1 ST-T abnormality, 2 probable/definite LV hypertrophy.
+    type: categorical
+    nullable: false
+    transform: vocabulary
+    categories: ["0", "1", "2"]
+    relationship_groups: [ecg]
+
+  - name: thalach
+    role: feature
+    # Maximum heart rate achieved during the exercise test.
+    type: count
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 40
+      upper: 250
+    relationship_groups: [vitals, stress_test]
+
+  - name: exang
+    role: feature
+    # Exercise-induced angina.
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    categories: ["0", "1"]
+    relationship_groups: [symptoms, stress_test]
+
+  - name: oldpeak
+    role: feature
+    # ST depression induced by exercise relative to rest, in mm.
+    type: continuous
+    nullable: false
+    transform: quantile
+    # 98 of 302 patients (32.5%) have exactly 0.0, meaning no ST depression at all --
+    # a clinically distinct state rather than a small measurement, so zero inflation
+    # is the right head. Without it a 5-component logistic mixture spreads that third
+    # of the mass over a neighbourhood of zero and generates impossible values.
+    decoder: zero_inflated_mixture_logistic
+    decimal_places: 1
+    bounds:
+      lower: 0
+      upper: 10
+    relationship_groups: [ecg, stress_test]
+
+  - name: slope
+    role: feature
+    # Slope of the peak exercise ST segment: 0 upsloping, 1 flat, 2 downsloping.
+    # Ordered by prognostic severity, so ordinal rather than nominal.
+    type: ordinal
+    nullable: false
+    transform: ordered_vocabulary
+    categories: ["0", "1", "2"]
+    relationship_groups: [ecg, stress_test]
+
+  - name: thal
+    role: feature
+    # Thallium stress result: 1 normal, 2 fixed defect, 3 reversible defect.
+    #
+    # The original UCI file writes `?` here for 2 patients. The Kaggle redistribution
+    # recoded those cells to 0, which is outside the documented 1-3 vocabulary and is
+    # the only reason a zero appears in this column. Restoring them to nulls is what
+    # the raw data actually says, and the 4 + 2 recoded cells recovered across `ca`
+    # and `thal` match the 6 `?` rows in processed.cleveland.data exactly.
+    #
+    # The categories read "1.0" rather than "1" on purpose, and this is the one place
+    # in these six files where the declared vocabulary does not look like the raw CSV.
+    # `csv_loader` applies `missing_values` by assigning `pd.NA` into the parsed column
+    # (src/tabjepa/data/csv_loader.py:57), which upcasts this int64 column to float64,
+    # and it then validates declared categories against `Series.astype(str)` on the
+    # upcast column -- so the values it actually sees are "1.0", "2.0", "3.0".
+    # Declaring "1", "2", "3" fails ingestion outright.
+    #
+    # This is cosmetic, not semantic: the preprocessor fits its vocabulary from the
+    # same `astype(str)` call, so real and synthetic rows are encoded identically and
+    # every metric is unaffected. It only means generated CSVs spell this column
+    # "1.0". The alternative -- recoding the column to its documented labels
+    # (normal / fixed_defect / reversible_defect) in the derived CSV -- would read
+    # better but would stop the file matching the one other papers benchmark on.
+    #
+    # `ca` below avoids this entirely because it is a count: numeric columns take the
+    # `pd.to_numeric` path and are never string-compared.
+    type: categorical
+    nullable: true
+    missing_semantics: not_collected
+    missing_values: ["0"]
+    transform: vocabulary
+    categories: ["1.0", "2.0", "3.0"]
+    relationship_groups: [imaging]
+
+  - name: ca
+    role: feature
+    # Number of major vessels (0-3) coloured by fluoroscopy. A genuine count, so it
+    # is modeled as one rather than as four unordered codes.
+    #
+    # Same recoding story as `thal`: the original file writes `?` for 4 patients and
+    # the redistribution turned them into 4, one past the documented maximum.
+    type: count
+    nullable: true
+    missing_semantics: not_collected
+    missing_values: ["4"]
+    transform: quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 0
+      upper: 3
+    relationship_groups: [imaging]
+
+  - name: target
+    role: target
+    # 1 = angiographic coronary disease present. Near balanced at 164 / 138.
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    categories: ["0", "1"]
+    relationship_groups: [outcome]
+
+# No cross-column rule holds deterministically in this table. The missingness in `ca`
+# and `thal` is incidental non-response, not structural, so there is nothing for
+# `conditional_missing` to key on.
+constraints: []

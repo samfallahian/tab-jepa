@@ -1,0 +1,324 @@
+metadata_version: 1
+
+dataset:
+  name: creditcard_fraud
+  version: "1.0"
+  description: >-
+    Card-present transactions from European cardholders over two days in September
+    2013. One row is one transaction; the label marks the 492 confirmed frauds.
+  source: https://www.kaggle.com/datasets/mlg-ulb/creditcardfraud
+  license: Open Database License (ODbL) v1.0
+  citation: >-
+    Dal Pozzolo, A., Caelen, O., Johnson, R. A. and Bontempi, G. (2015). Calibrating
+    Probability with Undersampling for Unbalanced Classification. IEEE Symposium
+    Series on Computational Intelligence.
+  notes: >-
+    The largest and most extreme table of the six: 284,807 rows, 30 modeled columns,
+    and a 0.172% positive rate (492 frauds). It is included as a class-imbalance and
+    scale test, not a fidelity test -- expect the minority class to be the thing that
+    breaks first, and check the generated fraud rate before reading any aggregate.
+    Twenty-eight of the columns are unnamed PCA components released in place of the
+    original transaction fields, so there is no domain knowledge to encode: no bounds,
+    no categories, and deliberately no relationship groups (see below). No missing
+    values and no sentinel tokens anywhere. 1,081 rows (0.38%) are exact duplicates.
+
+csv:
+  header: true
+  delimiter: ","
+  encoding: utf-8
+  quotechar: '"'
+  skiprows: 0
+  strip_whitespace: true
+  null_values: []
+  keep_default_na: true
+  allow_extra_columns: false
+  decimal: "."
+
+columns:
+  - name: Time
+    # Seconds elapsed since the first transaction in the file, so it encodes this
+    # file's row order rather than a property of the transaction. The metadata
+    # checklist requires one row to be one independently generated record, and a
+    # monotone index is not that: the model has no notion of ordering and would
+    # generate a timestamp axis with no meaning. Excluded rather than modeled.
+    #
+    # `ignore` still requires the column to be present in the CSV, which is what makes
+    # this an explicit decision rather than a silent drop.
+    role: ignore
+
+  - name: V1
+    role: feature
+    # V1-V28 are the principal components the publishers released in place of the
+    # original transaction attributes. They are already centred and roughly
+    # symmetric, but with very heavy tails (V5 reaches -113.7, V7 reaches +120.6),
+    # which the empirical quantile transform handles directly -- a signed log1p on
+    # top of it would only distort an already-standardised axis.
+    #
+    # No bounds and no `decimal_places`: the source carries up to sixteen decimals,
+    # and declaring any precision would make ingestion reject the file.
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V2
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V3
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V4
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V5
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V6
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V7
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V8
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V9
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V10
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V11
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V12
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V13
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V14
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V15
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V16
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V17
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V18
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V19
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V20
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V21
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V22
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V23
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V24
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V25
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V26
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V27
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: V28
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    relationship_groups: []
+
+  - name: Amount
+    role: feature
+    # Transaction amount in euros. The only column that survived the PCA release with
+    # its meaning intact, and the only one with a usable bound.
+    type: continuous
+    nullable: false
+    transform: log1p_quantile
+    # 1,825 transactions are exactly 0.00. That is a genuine point mass -- zero-value
+    # authorisations, not small purchases -- so it gets the zero-inflated head rather
+    # than being smeared across the bottom of the mixture.
+    decoder: zero_inflated_mixture_logistic
+    decimal_places: 2
+    bounds:
+      lower: 0
+    relationship_groups: [transaction]
+
+  - name: Class
+    role: target
+    # 1 = fraud, 492 of 284,807 rows (0.172%).
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    # Quoted: the loader compares declared categories against `Series.astype(str)` on
+    # an int64 column.
+    categories: ["0", "1"]
+    relationship_groups: [transaction, outcome]
+
+# Deliberately no relationship groups on V1-V28.
+#
+# Group membership is not free. `relationships.py:69` raises every same-group pair to
+# at least 0.25 in the *dense* matrix, and `relationship_top_k` then prunes each row
+# to its strongest few entries -- so the floor is not a guarantee in the returned
+# graph, it is a competitor for a limited number of slots. Putting all 28 components
+# in one `pca_components` group would floor 756 directed entries and leave each
+# column's top-k filled with constants instead of anything measured, which is the
+# opposite of the effect the wider groups in metadata/adult.yaml were added for. With
+# no group declared, the graph for these columns is learned entirely from data, which
+# is the only honest option when the columns are anonymous.
+#
+# The consequence is that `masking.group_mask_probability` only ever selects the
+# two-column `transaction` and `outcome` groups here. `MaskSampler` handles a sparse
+# group set without special-casing (src/tabjepa/masking.py:142), so this is safe, but
+# the group-masking branch is doing far less work on this dataset than on Adult.
+constraints: []

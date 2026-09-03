@@ -1,0 +1,264 @@
+metadata_version: 1
+
+dataset:
+  name: bank_marketing
+  version: "1.0"
+  description: >-
+    Portuguese retail-bank direct marketing calls. One row is one client contacted in
+    one campaign, with the subscription outcome as the label.
+  source: https://archive.ics.uci.edu/dataset/222/bank+marketing
+  license: CC BY 4.0
+  citation: >-
+    Moro, S., Rita, P. and Cortez, P. (2014). Bank Marketing. UCI Machine Learning
+    Repository.
+  notes: >-
+    This is the class-balanced 11,162-row redistribution of the UCI file (5,289 yes /
+    5,873 no), not the 45,211-row original. The table is the most interesting of the
+    six for this model because it carries both kinds of missingness at once: genuine
+    non-response (`job`, `education`, `contact`) and structural not-applicable
+    (`pdays`, `poutcome`, absent for the 8,324 clients with no prior campaign). Both
+    arrive as sentinel tokens in the raw CSV and both are declared as nulls here --
+    see the missing-value convention in METADATA_INSTRUCTION.md.
+
+csv:
+  header: true
+  delimiter: ","
+  encoding: utf-8
+  quotechar: '"'
+  skiprows: 0
+  strip_whitespace: true
+  # `unknown` is NOT declared globally even though four columns use it, because it is
+  # a legitimate category in some tables and because the four columns here mean
+  # different things by it. Each column declares its own token under
+  # `missing_values`, which keeps the intent auditable per column.
+  null_values: []
+  keep_default_na: true
+  allow_extra_columns: false
+  decimal: "."
+
+columns:
+  - name: age
+    role: feature
+    type: count
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 18
+      upper: 120
+    relationship_groups: [demographics]
+
+  - name: job
+    role: feature
+    type: categorical
+    # 70 rows (0.6%) record `unknown`. This is non-response on a question that has a
+    # real answer for every client, so it is a null rather than a thirteenth job.
+    nullable: true
+    missing_semantics: not_collected
+    missing_values: ["unknown"]
+    transform: vocabulary
+    relationship_groups: [employment, demographics]
+
+  - name: marital
+    role: feature
+    type: categorical
+    nullable: false
+    transform: vocabulary
+    categories: [divorced, married, single]
+    relationship_groups: [demographics, household]
+
+  - name: education
+    role: feature
+    # Genuinely ordered, so the ordinal decoder gets to use the ordering rather than
+    # rediscovering it from a nominal softmax.
+    type: ordinal
+    # 497 rows (4.5%) record `unknown`, again non-response.
+    nullable: true
+    missing_semantics: not_collected
+    missing_values: ["unknown"]
+    transform: ordered_vocabulary
+    categories: [primary, secondary, tertiary]
+    relationship_groups: [education, demographics]
+
+  - name: default
+    role: feature
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    # Quoted deliberately: YAML 1.1 resolves a bare `no` to boolean false and a bare
+    # `yes` to boolean true, and the loader stringifies whatever YAML produced, so an
+    # unquoted list here would declare the categories "False" and "True" and reject
+    # every row of the CSV.
+    categories: ["no", "yes"]
+    relationship_groups: [finance]
+
+  - name: balance
+    role: feature
+    type: continuous
+    nullable: false
+    # Average yearly balance in euros, running from -6,847 to 81,204. The transform's
+    # log1p is signed, so it compresses both tails and stays reversible through zero;
+    # a plain quantile fit would spend most of its knots on the dense middle.
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    decimal_places: 0
+    # No bounds: an overdraft has no defined floor and the ceiling is not a rule.
+    relationship_groups: [finance]
+
+  - name: housing
+    role: feature
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    categories: ["no", "yes"]
+    relationship_groups: [finance]
+
+  - name: loan
+    role: feature
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    categories: ["no", "yes"]
+    relationship_groups: [finance]
+
+  - name: contact
+    role: feature
+    type: categorical
+    # 2,346 rows (21%) record `unknown`. Every contacted client was reached somehow,
+    # so the channel exists and simply was not logged: non-response, not a channel.
+    nullable: true
+    missing_semantics: not_collected
+    missing_values: ["unknown"]
+    transform: vocabulary
+    categories: [cellular, telephone]
+    relationship_groups: [campaign]
+
+  - name: day
+    role: feature
+    type: count
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    # Day of month of the last contact. Modeled as a count rather than a categorical
+    # because 1..31 is metric here -- month-end effects are contiguous.
+    bounds:
+      lower: 1
+      upper: 31
+    relationship_groups: [campaign, calendar]
+
+  - name: month
+    role: feature
+    # Calendar order is real and the source uses a closed twelve-value vocabulary.
+    type: ordinal
+    nullable: false
+    transform: ordered_vocabulary
+    categories: [jan, feb, mar, apr, may, jun, jul, aug, sep, oct, nov, dec]
+    relationship_groups: [campaign, calendar]
+
+  - name: duration
+    role: feature
+    type: count
+    nullable: false
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    # Seconds of the last contact. In the *classification* literature this column is
+    # famous leakage -- it is unknown before the call and nearly determines the label.
+    # For unconditional generation that is not a defect, but do not read a strong
+    # duration/deposit association in synthetic output as evidence of anything.
+    bounds:
+      lower: 0
+    relationship_groups: [campaign]
+
+  - name: campaign
+    role: feature
+    type: count
+    nullable: false
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    # Contacts during this campaign, including the last one, so at least 1.
+    bounds:
+      lower: 1
+    relationship_groups: [campaign]
+
+  - name: pdays
+    role: feature
+    type: count
+    # The raw file writes -1 for "this client was never contacted before". That is a
+    # sentinel standing in for the absence of a value, not a number of days, and
+    # leaving it as -1 would hand the quantile fit a fake extreme two orders of
+    # magnitude from the real support (1..854). Declared as a null instead, which is
+    # what makes the constraint below expressible.
+    nullable: true
+    missing_semantics: not_applicable
+    missing_values: ["-1"]
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 0
+    relationship_groups: [previous_campaign]
+
+  - name: previous
+    role: feature
+    type: count
+    nullable: false
+    transform: log1p_quantile
+    # 8,324 of 11,162 rows (74.6%) are exactly zero, and zero means something
+    # categorically different from one -- it is the "no prior relationship" state
+    # that drives the two constraints below. A genuine point mass, so zero inflation.
+    decoder: zero_inflated_mixture_logistic
+    bounds:
+      lower: 0
+    relationship_groups: [previous_campaign]
+
+  - name: poutcome
+    role: feature
+    type: categorical
+    # 8,326 rows record `unknown`, and 8,324 of those are exactly the rows with no
+    # prior campaign, where there is no outcome to record. Structurally
+    # not-applicable rather than unrecorded, hence `not_applicable` semantics.
+    nullable: true
+    missing_semantics: not_applicable
+    missing_values: ["unknown"]
+    transform: vocabulary
+    categories: [failure, other, success]
+    relationship_groups: [previous_campaign]
+
+  - name: deposit
+    role: target
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    categories: ["no", "yes"]
+    relationship_groups: [outcome]
+
+constraints:
+  # Both rules are triggered by `previous`, not by `poutcome`, and the choice is
+  # deliberate. `previous == 0` reproduces both targets' missingness in 100% of rows
+  # (verified: 8,324 of 8,324), whereas the more natural-looking trigger
+  # `poutcome == unknown` is contradicted by 2 real rows that have an unknown outcome
+  # despite a recorded pdays -- declaring that as hard would make the source table
+  # itself invalid.
+  #
+  # The cost of a numeric trigger is that `DecoderHead.constraint_penalty` skips
+  # non-discrete sources (src/tabjepa/models/decoders.py:389), so these two rules
+  # contribute nothing to `lambda_constraint`. They are still enforced everywhere
+  # else: forced missingness before decoder sampling, repair after inverse transform,
+  # and hard-violation validation. Expect the training `constraint` metric to read
+  # near zero for this dataset and judge the rules by the constraint report instead.
+  - name: no_previous_campaign_has_no_pdays
+    type: conditional_missing
+    severity: hard
+    enforcement: repair
+    if:
+      column: previous
+      equals: 0
+    target: pdays
+
+  - name: no_previous_campaign_has_no_outcome
+    type: conditional_missing
+    severity: hard
+    enforcement: repair
+    if:
+      column: previous
+      equals: 0
+    target: poutcome

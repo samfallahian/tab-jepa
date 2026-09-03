@@ -1,0 +1,172 @@
+metadata_version: 1
+
+dataset:
+  name: magic_gamma
+  version: "1.0"
+  description: >-
+    Monte Carlo simulated air-shower images from the MAGIC Cherenkov gamma telescope.
+    One row is one recorded shower, described by ten Hillas parameters of its image
+    ellipse; the label separates gamma signal from hadron background.
+  source: https://archive.ics.uci.edu/dataset/159/magic+gamma+telescope
+  license: CC BY 4.0
+  citation: >-
+    Bock, R. (2004). MAGIC Gamma Telescope. UCI Machine Learning Repository.
+  notes: >-
+    The all-continuous member of the benchmark set: ten real-valued physical
+    measurements and one binary label, no missingness and no sentinel tokens. It is
+    the cleanest test of the numerical decoder in isolation, with none of the
+    categorical or missing-value machinery in play. Three of the ten columns are
+    signed and heavy-tailed on both sides, which is what the signed log1p transform is
+    for. 115 rows (0.6%) are exact duplicates, well inside the evaluation overlap
+    guard, and are left as-is.
+
+csv:
+  header: true
+  delimiter: ","
+  encoding: utf-8
+  quotechar: '"'
+  skiprows: 0
+  strip_whitespace: true
+  null_values: []
+  keep_default_na: true
+  allow_extra_columns: false
+  decimal: "."
+
+# Every measurement is published to four decimals, and declaring that makes ingestion
+# reject a re-exported file that picked up float noise. The relationship groups follow
+# the physics of the Hillas parameterisation rather than observed correlation.
+columns:
+  - name: Flength
+    role: feature
+    # Major axis of the shower ellipse, mm.
+    type: continuous
+    nullable: false
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    bounds:
+      lower: 0
+    relationship_groups: [shower_shape]
+
+  - name: Fwidth
+    role: feature
+    # Minor axis of the ellipse, mm.
+    type: continuous
+    nullable: false
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    bounds:
+      lower: 0
+    relationship_groups: [shower_shape]
+
+  - name: Fsize
+    role: feature
+    # Base-10 log of the total photon count, so already on a log scale -- a second
+    # log1p would flatten a well-behaved 1.94 to 5.32 range into nothing.
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    bounds:
+      lower: 0
+    relationship_groups: [shower_shape, intensity]
+
+  - name: Fconc
+    role: feature
+    # Ratio of the two highest pixels to Fsize, so a proportion.
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    bounds:
+      lower: 0
+      upper: 1
+    relationship_groups: [intensity]
+
+  - name: Fconc1
+    role: feature
+    # Ratio of the highest pixel to Fsize. Fconc1 <= Fconc holds in every row of the
+    # real table, but the constraint engine implements no inequality rule, so this is
+    # an evaluation check rather than a declared constraint.
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    bounds:
+      lower: 0
+      upper: 1
+    relationship_groups: [intensity]
+
+  - name: Fasym
+    role: feature
+    # Signed distance from the highest pixel to the ellipse centre, mm. Runs -458 to
+    # 575 with most mass near zero, so the signed log1p compresses both tails while
+    # staying reversible through the origin.
+    type: continuous
+    nullable: false
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    relationship_groups: [asymmetry]
+
+  - name: Fm3long
+    role: feature
+    # Third moment along the major axis, mm. Signed, heavy-tailed both ways.
+    type: continuous
+    nullable: false
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    relationship_groups: [asymmetry]
+
+  - name: Fm3trans
+    role: feature
+    # Third moment along the minor axis, mm. Signed, heavy-tailed both ways.
+    type: continuous
+    nullable: false
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    relationship_groups: [asymmetry]
+
+  - name: Falpha
+    role: feature
+    # Angle between the major axis and the vector to the camera centre. An unsigned
+    # angle, so hard-bounded at 0 and 90 degrees by construction, and the single most
+    # discriminative column in this table.
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    bounds:
+      lower: 0
+      upper: 90
+    relationship_groups: [orientation]
+
+  - name: Fdist
+    role: feature
+    # Distance from the ellipse centre to the camera centre, mm.
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    bounds:
+      lower: 0
+    relationship_groups: [orientation]
+
+  - name: Class
+    role: target
+    # g = gamma signal (64.8%), h = hadron background (35.2%).
+    type: boolean
+    nullable: false
+    transform: vocabulary
+    categories: [g, h]
+    relationship_groups: [outcome]
+
+constraints: []

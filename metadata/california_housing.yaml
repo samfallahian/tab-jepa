@@ -1,0 +1,177 @@
+metadata_version: 1
+
+dataset:
+  name: california_housing
+  version: "1.0"
+  description: >-
+    1990 U.S. Census block groups in California. One row is one block group, so rows
+    are independently generated records in the sense the metadata contract requires.
+  source: https://www.dcc.fc.up.pt/~ltorgo/Regression/cal_housing.html
+  license: Public domain (derived from the 1990 U.S. Census)
+  citation: >-
+    Pace, R. K. and Barry, R. (1997). Sparse Spatial Autoregressions.
+    Statistics and Probability Letters 33 (3), 291-297.
+  notes: >-
+    The only natural missingness in this table is 207 empty `total_bedrooms` cells
+    (1.0% of rows), which arrive as empty CSV fields and are therefore picked up by
+    pandas' default NA tokens -- no `csv.null_values` entry is needed. Two columns are
+    censored at their upper bound in the source data rather than being genuinely
+    capped populations: `median_house_value` piles 965 rows on exactly 500001 and
+    `housing_median_age` piles 1273 rows on exactly 52. Those spikes are real features
+    of the table, not defects to model away, but they are the first thing to check in
+    generated output.
+
+csv:
+  header: true
+  delimiter: ","
+  encoding: utf-8
+  quotechar: '"'
+  skiprows: 0
+  strip_whitespace: true
+  # Missing `total_bedrooms` cells are empty fields, so pandas' default NA tokens
+  # already cover them. Nothing in this file uses a sentinel string.
+  keep_default_na: true
+  allow_extra_columns: false
+  decimal: "."
+
+columns:
+  - name: longitude
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    # Every observed value has exactly two decimals; declaring it makes ingestion
+    # reject a re-exported file that silently gained float noise.
+    decimal_places: 2
+    # State extent, not the observed range (-124.35 to -114.31).
+    bounds:
+      lower: -125
+      upper: -114
+    relationship_groups: [geography]
+
+  - name: latitude
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    decimal_places: 2
+    bounds:
+      lower: 32
+      upper: 42.5
+    relationship_groups: [geography]
+
+  - name: housing_median_age
+    role: feature
+    type: count
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    # 52 is a hard cap in the source file, not a sample maximum: 1273 block groups
+    # sit on it exactly. Declaring it as the upper bound is correct.
+    bounds:
+      lower: 1
+      upper: 52
+    relationship_groups: [housing]
+
+  - name: total_rooms
+    role: feature
+    type: count
+    nullable: false
+    # Block-group totals span two to thirty-nine thousand rooms and are strongly
+    # right-skewed; the signed log1p before the quantile fit keeps the small blocks
+    # from collapsing into one knot.
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 0
+    relationship_groups: [housing, block_size]
+
+  - name: total_bedrooms
+    role: feature
+    type: count
+    # The one genuinely missing column in this table: 207 rows have no value. They are
+    # spread across four of the five `ocean_proximity` categories, so this reads as
+    # incidental non-response rather than a structural rule -- there is no constraint
+    # to declare, only a nullable column and a learned missingness rate.
+    nullable: true
+    missing_semantics: unknown
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 0
+    relationship_groups: [housing, block_size]
+
+  - name: population
+    role: feature
+    type: count
+    nullable: false
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 0
+    relationship_groups: [block_size, occupancy]
+
+  - name: households
+    role: feature
+    type: count
+    nullable: false
+    transform: log1p_quantile
+    decoder: mixture_logistic
+    bounds:
+      lower: 0
+    relationship_groups: [block_size, occupancy]
+
+  - name: median_income
+    role: feature
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    decimal_places: 4
+    # Source units are tens of thousands of dollars, censored at 15.0001 (49 rows).
+    bounds:
+      lower: 0
+      upper: 15.0001
+    relationship_groups: [economics]
+
+  - name: median_house_value
+    # The standard regression label for this dataset. `target` is a documentation
+    # role here -- the generative model still treats it symmetrically with features.
+    role: target
+    type: continuous
+    nullable: false
+    transform: quantile
+    decoder: mixture_logistic
+    decimal_places: 0
+    # 500001 is the source censoring point, hit by 965 rows exactly. If generated
+    # output does not reproduce that spike, check mass at the bound before trusting
+    # any univariate score -- a KS statistic will not see it.
+    bounds:
+      lower: 0
+      upper: 500001
+    relationship_groups: [economics]
+
+  - name: ocean_proximity
+    role: feature
+    type: categorical
+    nullable: false
+    transform: vocabulary
+    # Closed five-value vocabulary, so declaring it turns any new spelling into an
+    # ingestion error instead of a silently new category. ISLAND appears in 5 of
+    # 20,640 rows and is the natural rare-category stress test for this table.
+    categories:
+      - "<1H OCEAN"
+      - INLAND
+      - ISLAND
+      - NEAR BAY
+      - NEAR OCEAN
+    relationship_groups: [geography, economics]
+
+# No cross-column rule is declared. The obvious candidates -- total_bedrooms <=
+# total_rooms (99.0% of rows) and households <= population (99.99%) -- are
+# inequalities, which the constraint engine does not implement, and neither holds in
+# every row of the real table, so declaring them as hard rules would make the source
+# data itself invalid.
+constraints: []
