@@ -8,8 +8,14 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
+from tabjepa.canonical import canonical_key, values_equal
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.schema import DatasetSchema, ValueState
+
+# Re-exported: these lived here first and ``synthesis`` imports them from this
+# module. They moved to ``tabjepa.canonical`` so the preprocessor's vocabulary
+# lookup can share them without importing this module, which imports it.
+__all__ = ["canonical_key", "values_equal"]
 
 
 @dataclass(frozen=True)
@@ -42,52 +48,6 @@ class ConstraintViolationError(ValueError):
         super().__init__(
             f"Unresolved hard constraint violations: {report.unresolved_hard_violations}"
         )
-
-
-def canonical_key(value: object) -> str:
-    """A comparison key under which ``13``, ``13.0`` and ``"13"`` are the same value.
-
-    Every ``derived_mapping`` comparison used to go through ``astype(str)`` on both
-    sides, which is only safe when both sides already have the same dtype -- and they
-    do not. ``Series.map`` with an integer-valued mapping returns ``int64`` only when
-    every source value maps; one NA or one unmapped category upcasts the result to
-    ``float64``, and ``astype(str)`` then yields ``"13.0"`` against an ``Int64``
-    column's ``"13"``. Every row reads as mismatched, which is reachable with the
-    shipped ``metadata/adult.yaml``: one blank ``education-num`` cell in a conditions
-    CSV was enough to reject the whole request.
-    """
-
-    if value is None or value is pd.NA:
-        return ""
-    number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
-    if pd.notna(number):
-        as_float = float(number)
-        return str(int(as_float)) if as_float.is_integer() else repr(as_float)
-    if pd.isna(value):
-        return ""
-    return str(value).strip()
-
-
-def values_equal(left: pd.Series, right: pd.Series) -> pd.Series:
-    """Element-wise equality that compares numerics as numbers and text as text.
-
-    Missing on both sides counts as equal, missing on one side as unequal, so this is
-    usable directly as a mismatch predicate.
-    """
-
-    left_numeric = pd.to_numeric(left, errors="coerce")
-    right_numeric = pd.to_numeric(right, errors="coerce")
-    both_numeric = left_numeric.notna() & right_numeric.notna()
-    numeric_equal = both_numeric & np.isclose(
-        left_numeric.fillna(0.0).astype(float),
-        right_numeric.fillna(0.0).astype(float),
-        rtol=0.0,
-        atol=1e-9,
-    )
-    left_text = left.map(canonical_key)
-    right_text = right.map(canonical_key)
-    text_equal = ~both_numeric & (left_text == right_text)
-    return numeric_equal | text_equal
 
 
 class ConstraintEngine:
