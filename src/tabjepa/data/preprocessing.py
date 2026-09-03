@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import numpy as np
 import pandas as pd
 
+from tabjepa.canonical import canonical_key
 from tabjepa.schema import DatasetSchema, FeatureRole, FeatureSpec, ValueState
 
 
@@ -53,6 +54,27 @@ class _DiscreteState:
     # rather than infer it from id order, which only encodes frequency when the
     # vocabulary was learned rather than declared.
     frequencies: tuple[float, ...] = ()
+    # Secondary index keyed by ``canonical_key``, so a category survives being
+    # respelled by pandas dtype inference. Derived from ``category_to_id``, never
+    # serialized: ``from_state_dict`` rebuilds ``category_to_id`` from the stored
+    # ``categories``, so every checkpoint -- including ones written before this
+    # existed -- gets the index for free with no format bump.
+    canonical_to_id: dict[str, int] = field(init=False, repr=False, default_factory=dict)
+
+    def __post_init__(self) -> None:
+        index: dict[str, int] = {}
+        ambiguous: set[str] = set()
+        for category, identifier in self.category_to_id.items():
+            key = canonical_key(category)
+            if index.get(key, identifier) != identifier:
+                ambiguous.add(key)
+            index[key] = identifier
+        # A vocabulary that declares both "1" and "1.0" cannot be disambiguated by
+        # canonical key, so those keys are dropped rather than guessed at. The exact
+        # lookup still resolves them; only the fallback loses them.
+        for key in ambiguous:
+            index.pop(key, None)
+        self.canonical_to_id = index
 
 
 @dataclass
@@ -431,8 +453,23 @@ class TabularPreprocessor:
         )
         observed_counts = series.dropna().astype(str).value_counts()
         total = float(observed_counts.sum()) or 1.0
+        # Counting has to tolerate the same respelling the lookup does. Declaring
+        # int-spelled categories for a column pandas typed as float would otherwise
+        # score every frequency at 0 -- silently, and the masking curriculum reads
+        # these to decide which values are rare.
+        canonical_counts: dict[str, float] = {}
+        for spelling, count in observed_counts.items():
+            canonical_counts[canonical_key(spelling)] = canonical_counts.get(
+                canonical_key(spelling), 0.0
+            ) + float(count)
         frequencies = tuple(
-            float(observed_counts.get(category, 0)) / total for category in categories
+            float(
+                observed_counts.get(
+                    category, canonical_counts.get(canonical_key(category), 0)
+                )
+            )
+            / total
+            for category in categories
         )
         return _DiscreteState(
             categories=categories,
@@ -481,12 +518,27 @@ class TabularPreprocessor:
     ) -> tuple[np.ndarray, np.ndarray]:
         missing = series.isna().to_numpy()
         text = series.astype("string")
-        encoded = np.full(len(series), self.UNKNOWN_ID, dtype=np.float32)
-        for row, value in enumerate(text):
-            if missing[row]:
-                encoded[row] = self.MISSING_ID
-            else:
-                encoded[row] = state.category_to_id.get(str(value), self.UNKNOWN_ID)
+        # Resolve each *distinct* spelling once rather than once per row. Beyond the
+        # obvious saving, this is what makes the canonical fallback affordable:
+        # ``canonical_key`` builds a one-element Series per call, which would be
+        # ruinous across 284k rows but is trivial across a handful of categories.
+        filled = np.where(missing, "", text.to_numpy(dtype=object)).astype(str)
+        uniques, inverse = np.unique(filled, return_inverse=True)
+        table = np.empty(len(uniques), dtype=np.float32)
+        for position, spelling in enumerate(uniques):
+            identifier = state.category_to_id.get(spelling)
+            if identifier is None:
+                # Exact match first, so nothing that already resolved can change.
+                # The fallback catches a category respelled by dtype inference:
+                # blanking one cell of an int64 column makes it float64, and every
+                # surviving "0" arrives as "0.0". Without this, an ordinary CSV with
+                # a missing value in an int-coded categorical column is unusable.
+                identifier = state.canonical_to_id.get(
+                    canonical_key(spelling), self.UNKNOWN_ID
+                )
+            table[position] = identifier
+        encoded = table[inverse.reshape(-1)]
+        encoded[missing] = self.MISSING_ID
         unknown = encoded == self.UNKNOWN_ID
         return encoded, unknown
 

@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from tabjepa.canonical import canonical_key
 from tabjepa.data.metadata import DatasetMetadata, MetadataError
 
 
@@ -95,8 +96,21 @@ def load_csv_dataset(path: str | Path, metadata: DatasetMetadata) -> pd.DataFram
                 f"Non-nullable column {feature.name!r} contains {count} missing values"
             )
         if feature.categories:
-            observed = set(frame[feature.name].dropna().astype(str))
-            unknown = sorted(observed - set(feature.categories))
+            # Compared canonically, not by exact spelling. Assigning ``pd.NA`` above
+            # upcasts an int64 column to float64, so a nullable integer-coded
+            # categorical declaring ``["1", "2", "3"]`` would otherwise be rejected
+            # against its own data, which now reads "1.0". The preprocessor resolves
+            # the same way, so accepting it here does not defer a failure.
+            declared = {canonical_key(value) for value in feature.categories}
+            observed = frame[feature.name].dropna().astype(str)
+            unknown = sorted(
+                {
+                    spelling
+                    for spelling in set(observed)
+                    if spelling not in feature.categories
+                    and canonical_key(spelling) not in declared
+                }
+            )
             if unknown:
                 raise MetadataError(
                     f"Column {feature.name!r} contains values outside declared categories: "
