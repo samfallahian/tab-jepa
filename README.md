@@ -260,6 +260,53 @@ and update `data.csv_path` plus `data.metadata_path` in the training configurati
 Identifier and ignored columns may remain in the input CSV but are excluded from
 the modeled output.
 
+## Benchmark datasets
+
+Adult is the reference dataset, and six more are configured so that a change can be
+judged on more than one table. Each has a metadata contract in `metadata/`, a full
+configuration in `configs/`, and a `-smoke.yaml` alongside it for a fast ingestion
+and execution check. They were chosen to vary along the axes that break tabular
+generative models rather than to be numerous.
+
+| Dataset | Rows | Modeled cols | Nullable cols | What it tests |
+|---|---:|---:|---:|---|
+| [`adult`](metadata/adult.yaml) | 32,561 | 15 | 3 | reference: mixed types, a functional dependency, a conditional-missing rule |
+| [`california_housing`](metadata/california_housing.yaml) | 20,640 | 10 | 1 | numeric-heavy, two censored columns with hard mass at the bound |
+| [`bank_marketing`](metadata/bank_marketing.yaml) | 11,162 | 17 | 5 | missingness: non-response and structural absence in one table, two hard rules |
+| [`heart_disease`](metadata/heart_disease.yaml) | 302 | 14 | 2 | low-data regime, two orders of magnitude below Adult |
+| [`online_shoppers`](metadata/online_shoppers.yaml) | 12,330 | 18 | 0 | zero inflation (seven columns) and anonymised codes that look numeric |
+| [`magic_gamma`](metadata/magic_gamma.yaml) | 19,020 | 11 | 0 | all-continuous: the numeric decoder with nothing else in play |
+| [`creditcard_fraud`](metadata/creditcard_fraud.yaml) | 284,807 | 30 | 0 | scale and a 0.172% minority class |
+
+```bash
+# Cheap correctness check first -- proves ingestion, all three stages, and sampling.
+tabjepa-train --config configs/bank_marketing-smoke.yaml
+
+# Then the real run.
+tabjepa-train --config configs/bank_marketing.yaml
+```
+
+Two of the seven point at a derived CSV rather than the file as downloaded, and both
+reasons are recorded in the corresponding metadata `notes`:
+
+- `heart_disease` reads `data/heart_disease_cleveland.csv`, the 302 distinct rows of
+  the 1,025-row redistribution. In that file 723 rows are exact duplicates, so a
+  random split puts identical patients on both sides of it and every held-out number
+  is meaningless; `tabjepa-evaluate --real` refuses it at its 1% overlap guard.
+- `creditcard_fraud` marks `Time` as `role: ignore`. It is seconds elapsed since the
+  first transaction, so it encodes the file's row order rather than a property of the
+  transaction, and one row is supposed to be one independently generated record.
+
+Read each config's comments before changing it. The per-dataset choices that differ
+from `configs/adult.yaml` — `heart_disease` turning the association diagnostic off at
+45 validation rows, `creditcard_fraud` narrowing the model for throughput,
+`creditcard_fraud.yaml`'s metadata declaring no relationship groups for its 28
+anonymous components — each carry their reasoning inline.
+
+The convention these metadata files follow for nulls and sentinel tokens is
+documented in
+[METADATA_INSTRUCTION.md](METADATA_INSTRUCTION.md#6-declaring-missing-values).
+
 ## Device selection
 
 The default `device: auto` checks:
@@ -274,6 +321,27 @@ changing the experiment.
 
 ## Dataset attribution
 
-The Adult dataset is provided by the UCI Machine Learning Repository under CC BY
-4.0: Becker, B. & Kohavi, R. (1996),
-[Adult](https://doi.org/10.24432/C5XW20).
+Adult, Bank Marketing, Heart Disease, Online Shoppers Purchasing Intention, and MAGIC
+Gamma Telescope are provided by the UCI Machine Learning Repository under CC BY 4.0:
+
+- Becker, B. & Kohavi, R. (1996), [Adult](https://doi.org/10.24432/C5XW20).
+- Moro, S., Rita, P. & Cortez, P. (2014),
+  [Bank Marketing](https://doi.org/10.24432/C5K306).
+- Janosi, A., Steinbrunn, W., Pfisterer, M. & Detrano, R. (1989),
+  [Heart Disease](https://doi.org/10.24432/C52P4X).
+- Sakar, C. & Kastro, Y. (2018),
+  [Online Shoppers Purchasing Intention Dataset](https://doi.org/10.24432/C5F88Q).
+- Bock, R. (2004), [MAGIC Gamma Telescope](https://doi.org/10.24432/C52C8B).
+
+California Housing derives from the 1990 U.S. Census and is in the public domain:
+Pace, R. K. & Barry, R. (1997), Sparse Spatial Autoregressions, *Statistics and
+Probability Letters* 33(3), 291-297.
+
+Credit Card Fraud Detection is released by the Université Libre de Bruxelles MLG
+under the Open Database License (ODbL) v1.0: Dal Pozzolo, A., Caelen, O., Johnson,
+R. A. & Bontempi, G. (2015), Calibrating Probability with Undersampling for
+Unbalanced Classification, *IEEE Symposium Series on Computational Intelligence*.
+
+The CSVs under `data/` are the redistributions the project was set up against, and
+they are not always identical to the canonical UCI files — see the `dataset.notes`
+field of each metadata file for the specific differences.

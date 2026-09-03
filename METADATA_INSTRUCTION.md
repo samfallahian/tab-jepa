@@ -458,7 +458,144 @@ A column may belong to multiple groups. These are priors, not causal claims.
 
 Records the primary source of a derived field. To enforce the relationship, also declare a supported constraint. This field alone does not calculate or repair the target.
 
-## 6. Constraints
+## 6. Declaring missing values
+
+Missingness is the part of the contract most often got wrong, because real CSVs
+rarely leave a missing cell empty. They write `?`, `unknown`, `-1`, `999`, `N/A`, or
+a code just outside the documented range, and every one of those looks like a
+legitimate value to a type inferencer. This section is the convention every metadata
+file in `metadata/` follows.
+
+### The rule
+
+> A cell is a **null** when the source file has no value for it. A sentinel token is
+> a null when it stands in for an absent value, and a **category** when it names a
+> state of the world.
+
+Two questions settle almost every case:
+
+1. Could a correct, complete version of this file have a real value here? If yes and
+   the file does not have one, that is a null — the value exists and was not
+   recorded. Adult's `workclass: ?` and Bank Marketing's `job: unknown` are this.
+2. Does the quantity apply to this row at all? If not, that is also a null, of a
+   different kind. Bank Marketing's `pdays: -1` is this: for a client never contacted
+   before, "days since last contact" has no value to record, and -1 is not a number
+   of days.
+
+Everything else stays a declared category. `poutcome: unknown` would be a category if
+it meant "the campaign concluded with an ambiguous result"; it is a null here because
+it means there was no previous campaign.
+
+The cost of getting this wrong is concrete, not stylistic. Left as a number, Bank
+Marketing's `pdays: -1` hands the quantile transform a value two orders of magnitude
+outside the real support (1 to 854) in 75% of rows, so most of the fitted knots
+describe a sentinel. Left as a category, an `unknown` competes with real categories
+in the softmax and the model never learns a missingness rate it can reproduce.
+
+### The three mechanisms
+
+| Mechanism | Scope | Applied |
+|---|---|---|
+| `csv.keep_default_na` | every column | at parse time, by pandas; covers empty fields, `NA`, `NaN`, `null`, and pandas' other standard tokens |
+| `csv.null_values` | every column | at parse time, by pandas |
+| `columns[].missing_values` | one column | after parsing, by the loader |
+
+Prefer `columns[].missing_values`. A global `csv.null_values` entry applies to every
+column in the file, so it silently destroys data the moment a column arrives where
+that token is a legitimate value. Declaring the token per column also records
+*which* columns were expected to carry it, which is what makes the intent auditable
+later. `metadata/adult.yaml` uses the global form because `?` is the whole file's
+convention and is a legitimate value nowhere in it;
+`metadata/bank_marketing.yaml` uses the per-column form because its four `unknown`
+columns do not all mean the same thing by it.
+
+Two further keys complete the declaration:
+
+- `nullable` must be `true` for any column that can end up null. If it is `false` and
+  a null survives parsing, ingestion fails with the offending count rather than
+  training on a silently coerced value.
+- `missing_semantics` records *why* the value is absent. It is descriptive checkpoint
+  metadata and does not change model behavior today, but it is the only place the
+  distinction between "not recorded" and "does not apply" is written down. Use
+  `not_collected` for non-response, `not_applicable` for structural absence, and
+  `unknown` when the reason is genuinely unclear.
+
+### Order of operations
+
+Ingestion applies these in a fixed order, which matters when a sentinel is also
+out of bounds:
+
+1. pandas parses the file, honoring `csv.null_values` and `csv.keep_default_na`;
+2. `columns[].missing_values` tokens become null;
+3. numeric columns are converted, and non-numeric values are rejected;
+4. declared `decimal_places` precision is checked;
+5. declared `bounds` are checked **against the surviving non-null values only**;
+6. non-nullable columns are rejected if any null remains;
+7. declared `categories` are checked against the surviving non-null values.
+
+Step 5 is the useful consequence: because sentinels are already null by then, bounds
+can describe the real domain rather than being widened to admit the sentinel.
+`pdays` declares `lower: 0` even though the raw column contains -1, and `ca` in
+`metadata/heart_disease.yaml` declares `upper: 3` even though the raw column contains
+the recoded 4.
+
+### Structural missingness and constraints
+
+When a column is null because of a rule rather than by accident, declare the rule as
+well. `conditional_missing` forces the target missing before decoder sampling,
+repairs it after inverse transformation, and validates it as a hard violation:
+
+```yaml
+- name: no_previous_campaign_has_no_pdays
+  type: conditional_missing
+  severity: hard
+  enforcement: repair
+  if:
+    column: previous
+    equals: 0
+  target: pdays
+```
+
+The target must be `nullable: true`; the loader rejects the constraint otherwise.
+Pick the trigger by checking it against the data rather than by which column reads
+best — `previous == 0` is used above because it reproduces the missingness in 100% of
+rows, where the more natural-looking `poutcome == unknown` is contradicted by two
+real rows, and a hard rule the source data violates makes the source data invalid.
+
+Note one limitation when choosing: `DecoderHead.constraint_penalty` skips constraints
+whose source column is not discrete, so a numeric trigger contributes nothing to
+`training.lambda_constraint`. The rule is still enforced in support restriction,
+repair, and validation — only the differentiable penalty is unavailable.
+
+### Two traps
+
+**Integer columns upcast when nulled.** Applying `missing_values` assigns `pd.NA`
+into the already-parsed column, which turns an `int64` column into `float64`. Step 7
+above compares declared categories against `Series.astype(str)`, so a nullable
+integer-coded *categorical* sees `"1.0"`, not `"1"`, and declaring `["1", "2", "3"]`
+fails ingestion. `metadata/heart_disease.yaml`'s `thal` column declares
+`["1.0", "2.0", "3.0"]` for exactly this reason. Numeric columns — `continuous` and
+`count` — are unaffected, because they take the `pd.to_numeric` path and are never
+compared as strings; the same file's `ca` column shows the contrast. If the string
+form matters for downstream consumers, model the column as a `count` where that is
+semantically honest, or recode it to labels in a derived CSV.
+
+**YAML resolves bare `yes`/`no` to booleans.** YAML 1.1 treats `yes`, `no`, `on`,
+`off`, `true`, and `false` as boolean literals, and the loader stringifies whatever
+YAML produced. An unquoted `categories: [no, yes]` therefore declares the categories
+`"False"` and `"True"` and rejects every row of a file containing `no` and `yes`.
+Quote them: `categories: ["no", "yes"]`.
+
+### Effect on training metrics
+
+The missingness head trains only on nullable columns, so the reported `missing`
+metric is an average over however many nullable columns a dataset has — three of
+fifteen on Adult, five of seventeen on Bank Marketing, none at all on MAGIC Gamma,
+Online Shoppers, and Credit Card Fraud. Its absolute value is therefore not
+comparable across datasets, and it reads exactly `0.0` for a dataset with no nullable
+column. That is expected, not a failure.
+
+## 7. Constraints
 
 Constraints operate both before decoder sampling and after generated values are
 inverse-transformed. Observed context can imply a deterministic value, structural
@@ -529,7 +666,7 @@ unresolved hard violations, rejection attempts, and an overall validity property
 
 Unsupported constraint types are rejected rather than ignored. Additional algebraic, comparison, uniqueness, and relational constraints remain future extensions.
 
-## 7. Ingestion validation
+## 8. Ingestion validation
 
 Before training, the loader checks:
 
@@ -549,7 +686,7 @@ Before training, the loader checks:
 
 Vocabulary fitting, empirical quantiles, and relationship estimation happen only after the train/validation split, preventing validation leakage.
 
-## 8. Running the attached Adult CSV
+## 9. Running the attached Adult CSV
 
 The supplied file can be run without copying it into the repository:
 
@@ -570,7 +707,7 @@ tabjepa-train \
 
 Command-line paths override the corresponding values in the training YAML. The checkpoint stores the fitted preprocessing state and resolved dataset schema, so the original metadata is not required merely to sample from that checkpoint.
 
-## 9. New-dataset checklist
+## 10. New-dataset checklist
 
 Before training a new dataset:
 
