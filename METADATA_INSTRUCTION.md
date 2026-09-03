@@ -569,16 +569,27 @@ repair, and validation — only the differentiable penalty is unavailable.
 
 ### Two traps
 
-**Integer columns upcast when nulled.** Applying `missing_values` assigns `pd.NA`
-into the already-parsed column, which turns an `int64` column into `float64`. Step 7
-above compares declared categories against `Series.astype(str)`, so a nullable
-integer-coded *categorical* sees `"1.0"`, not `"1"`, and declaring `["1", "2", "3"]`
-fails ingestion. `metadata/heart_disease.yaml`'s `thal` column declares
-`["1.0", "2.0", "3.0"]` for exactly this reason. Numeric columns — `continuous` and
-`count` — are unaffected, because they take the `pd.to_numeric` path and are never
-compared as strings; the same file's `ca` column shows the contrast. If the string
-form matters for downstream consumers, model the column as a `count` where that is
-semantically honest, or recode it to labels in a derived CSV.
+**Integer columns upcast when nulled — no longer a trap, but worth understanding.**
+Applying `missing_values` assigns `pd.NA` into the already-parsed column, which turns
+an `int64` column into `float64`, so a nullable integer-coded *categorical* is read as
+`"1.0"` rather than `"1"`. This **used** to mean declaring `["1", "2", "3"]` failed
+ingestion, which is why `metadata/heart_disease.yaml`'s `thal` column declares
+`["1.0", "2.0", "3.0"]`.
+
+Both spellings are now accepted. Category comparison in step 7 and the preprocessor's
+vocabulary lookup both fall back to `canonical.canonical_key`, under which `1`, `1.0`
+and `"1"` are the same value; the exact spelling is still tried first, so a vocabulary
+that deliberately distinguishes `"1"` from `"1.0"` keeps working and simply loses the
+fallback for those two entries. Declared spelling is what `inverse_transform` emits, so
+it still controls how the column appears in generated output — declare it the way you
+want to read it. Numeric columns — `continuous` and `count` — never took this path at
+all, because they go through `pd.to_numeric`; the same file's `ca` column is the
+contrast case.
+
+This mattered beyond metadata authoring: because the upcast also happens whenever a
+CSV handed to `tabjepa-impute` carries a null in an int-coded categorical column, every
+*observed* cell in that column used to encode as `UNKNOWN` and the request was rejected
+outright. Imputing such a column was impossible before the canonical fallback.
 
 **YAML resolves bare `yes`/`no` to booleans.** YAML 1.1 treats `yes`, `no`, `on`,
 `off`, `true`, and `false` as boolean literals, and the loader stringifies whatever
