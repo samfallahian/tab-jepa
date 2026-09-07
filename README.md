@@ -286,6 +286,44 @@ tabjepa-train --config configs/bank_marketing-smoke.yaml
 tabjepa-train --config configs/bank_marketing.yaml
 ```
 
+### Running the whole set unattended
+
+[`scripts/run_benchmarks.sh`](scripts/run_benchmarks.sh) trains, samples from, and
+evaluates every dataset in sequence, and is built to be started and left alone:
+
+```bash
+scripts/run_benchmarks.sh --smoke            # minutes -- proves the pipeline works
+nohup scripts/run_benchmarks.sh > /dev/null 2>&1 &
+tail -f artifacts/runs/latest/run.log
+cat artifacts/runs/latest/summary.md
+```
+
+Each dataset is isolated, so one failure is recorded and the run continues rather
+than costing you the other six. The summary is rewritten after every dataset, which
+means a run still in progress — or one you killed — is already readable;
+interrupting with `Ctrl-C` or `kill` stops the current step immediately and records
+how far it got. Results land in one timestamped directory:
+
+```text
+artifacts/runs/<timestamp>/
+  summary.md        # metrics table, failures, evaluator warnings
+  summary.csv       # same plus privacy screening columns, machine readable
+  eval/*.json       # full per-column and per-pair evaluation reports
+  synthetic/*.csv   # the generated rows that were scored
+  logs/*.log        # train + sample + evaluate output, one file per dataset
+  status.tsv        # per-stage status and wall clock
+  run.env           # host, commit, torch version, device, seed
+```
+
+Checkpoints stay in each config's own `output.directory`, so `--skip-existing`
+resumes without retraining and deleting a run directory costs nothing. Generation is
+scored at 20,000 rows per dataset (50,000 for Credit Card Fraud, whose 0.172%
+positive rate leaves too few frauds in a smaller sample); `--rows` overrides.
+`--stage evaluate` re-scores existing synthetic CSVs, which is the cheap fix when
+only evaluation failed. `scripts/run_benchmarks.sh --help` lists every option.
+
+This covers unconditional generation only — imputation is not run.
+
 Two of the seven point at a derived CSV rather than the file as downloaded, and both
 reasons are recorded in the corresponding metadata `notes`:
 
