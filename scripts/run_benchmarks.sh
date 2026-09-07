@@ -1,0 +1,721 @@
+#!/usr/bin/env bash
+#
+# Train -> sample -> evaluate every configured benchmark dataset, one at a time.
+#
+# Built to be started and left alone. Each dataset is isolated: a failure is
+# recorded and the run moves on, so one bad dataset does not cost you the other
+# six. Everything a run produces lands in a single timestamped directory with a
+# `latest` symlink, and the summary is regenerated after every dataset rather
+# than only at the end -- so a partial run is still readable, and so is a run you
+# killed.
+#
+#   nohup scripts/run_benchmarks.sh > /dev/null 2>&1 &
+#   tail -f artifacts/runs/latest/run.log
+#   cat artifacts/runs/latest/summary.md
+#
+# Imputation is deliberately not run here; this covers unconditional generation
+# only. See `tabjepa-impute` and scripts/make_imputation_datasets.py for that.
+
+set -Eeuo pipefail
+
+# ---------------------------------------------------------------------------
+# Dataset table: name | config (full) | rows to generate
+#
+# Nothing else is declared here. The metadata path, CSV path and artifact
+# directory are read out of the config itself at run time, so this table cannot
+# drift away from configs/ the way a second copy of those paths would.
+#
+# Row counts: 20,000 is this project's established figure -- it is what the
+# Adult run chain used and what puts association-retention sampling noise at
+# sd 0.5-0.6% (95% band +/-1.1%), which is the resolution needed to call a
+# difference between two runs real. Credit Card Fraud gets 50,000 because at a
+# 0.172% positive rate a 20,000-row sample is expected to contain only ~34
+# frauds, too few to say anything about the minority class.
+#
+# Caveat worth knowing rather than hiding: downstream utility trains a model on
+# *all* candidate rows and compares it with one trained on the real training
+# split. Generating far more rows than the real training set therefore gives the
+# synthetic model a data-quantity advantage, which matters most for Heart
+# Disease (212 real training rows). Read `utility_relative` on that dataset with
+# that in mind, or re-sample it with `--rows 212`.
+# ---------------------------------------------------------------------------
+DATASET_TABLE=(
+  "adult|configs/adult.yaml|20000"
+  "california_housing|configs/california_housing.yaml|20000"
+  "bank_marketing|configs/bank_marketing.yaml|20000"
+  "heart_disease|configs/heart_disease.yaml|20000"
+  "online_shoppers|configs/online_shoppers.yaml|20000"
+  "magic_gamma|configs/magic_gamma.yaml|20000"
+  "creditcard_fraud|configs/creditcard_fraud.yaml|50000"
+)
+
+SMOKE_ROWS=200
+
+# ---------------------------------------------------------------------------
+# Defaults
+# ---------------------------------------------------------------------------
+SMOKE=0
+DEVICE="auto"
+SEED=17
+FLOW_STEPS=""
+ROWS_OVERRIDE=""
+STAGE="all"
+SKIP_EXISTING=0
+FAIL_FAST=0
+ALLOW_OVERLAP=""
+BOOTSTRAP=60
+DRY_RUN=0
+RUN_ROOT=""
+SELECTED=""
+
+usage() {
+  cat <<'USAGE'
+Usage: scripts/run_benchmarks.sh [options]
+
+Trains, samples from, and evaluates each benchmark dataset in sequence.
+
+Options:
+  --datasets a,b,c      Only these datasets, in the order given.
+                        Names: adult california_housing bank_marketing
+                               heart_disease online_shoppers magic_gamma
+                               creditcard_fraud
+  --smoke               Use the -smoke.yaml configs and 200 generated rows.
+                        Proves the pipeline end to end in minutes. Run this
+                        first; it says nothing about quality.
+  --stage STAGE         all (default) | train | sample | evaluate
+                        `--stage evaluate` re-scores existing synthetic CSVs
+                        without retraining, which is what you want after fixing
+                        an evaluation-only failure.
+  --rows N              Override generated rows for every dataset.
+  --device DEV          auto (default) | cuda | mps | cpu. Passed to sampling;
+                        training reads `device:` from its own config.
+  --seed N              Seed for sampling and evaluation (default 17).
+  --flow-steps N        Override sampling.flow_steps from the config.
+  --bootstrap N         Bootstrap draws for the association noise band
+                        (default 60; 0 disables).
+  --skip-existing       Skip training when a checkpoint is already present.
+  --allow-overlap       Pass --allow-training-overlap to tabjepa-evaluate.
+                        Off by default on purpose: that guard catches an
+                        evaluation scored against training rows, which silently
+                        inflates every fidelity number.
+  --fail-fast           Stop at the first failing dataset instead of continuing.
+  --out DIR             Run directory (default artifacts/runs/<timestamp>).
+  --dry-run             Print the commands without running them.
+  -h, --help            This message.
+
+Results land in <run>/summary.md, <run>/summary.csv, <run>/eval/*.json,
+<run>/synthetic/*.csv and <run>/logs/*.log. Checkpoints stay in each config's
+own output.directory so they survive the run directory being deleted.
+USAGE
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --datasets)      SELECTED="${2:?--datasets needs a value}"; shift 2 ;;
+    --smoke)         SMOKE=1; shift ;;
+    --stage)         STAGE="${2:?--stage needs a value}"; shift 2 ;;
+    --rows)          ROWS_OVERRIDE="${2:?--rows needs a value}"; shift 2 ;;
+    --device)        DEVICE="${2:?--device needs a value}"; shift 2 ;;
+    --seed)          SEED="${2:?--seed needs a value}"; shift 2 ;;
+    --flow-steps)    FLOW_STEPS="${2:?--flow-steps needs a value}"; shift 2 ;;
+    --bootstrap)     BOOTSTRAP="${2:?--bootstrap needs a value}"; shift 2 ;;
+    --skip-existing) SKIP_EXISTING=1; shift ;;
+    --allow-overlap) ALLOW_OVERLAP="--allow-training-overlap"; shift ;;
+    --fail-fast)     FAIL_FAST=1; shift ;;
+    --out)           RUN_ROOT="${2:?--out needs a value}"; shift 2 ;;
+    --dry-run)       DRY_RUN=1; shift ;;
+    -h|--help)       usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; echo >&2; usage >&2; exit 2 ;;
+  esac
+done
+
+case "$STAGE" in
+  all|train|sample|evaluate) ;;
+  *) echo "--stage must be all, train, sample or evaluate (got '$STAGE')" >&2; exit 2 ;;
+esac
+case "$DEVICE" in
+  auto|cuda|mps|cpu) ;;
+  *) echo "--device must be auto, cuda, mps or cpu (got '$DEVICE')" >&2; exit 2 ;;
+esac
+for pair in "ROWS_OVERRIDE:$ROWS_OVERRIDE" "FLOW_STEPS:$FLOW_STEPS"; do
+  value="${pair#*:}"
+  if [[ -n "$value" && ! "$value" =~ ^[0-9]+$ ]]; then
+    echo "${pair%%:*} must be a nonnegative integer (got '$value')" >&2; exit 2
+  fi
+done
+if [[ ! "$SEED" =~ ^[0-9]+$ ]] || [[ ! "$BOOTSTRAP" =~ ^[0-9]+$ ]]; then
+  echo "--seed and --bootstrap must be nonnegative integers" >&2; exit 2
+fi
+
+# ---------------------------------------------------------------------------
+# Repo root and environment
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd -- "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+# Python writes through a pipe here, and an unattended run whose log is hours
+# behind the work is useless for telling "slow" from "hung".
+export PYTHONUNBUFFERED=1
+
+if ! command -v tabjepa-train >/dev/null 2>&1; then
+  if [[ -f "$REPO_ROOT/.venv/bin/activate" ]]; then
+    # shellcheck disable=SC1091
+    source "$REPO_ROOT/.venv/bin/activate"
+  fi
+fi
+if ! command -v tabjepa-train >/dev/null 2>&1; then
+  cat >&2 <<'MISSING'
+tabjepa-train is not on PATH and no usable .venv was found.
+
+Install the package into the environment you intend to run in:
+
+    python -m venv .venv && source .venv/bin/activate
+    pip install -e '.[dev]'
+
+Note that a .venv created on macOS will not work on a Linux server -- build a
+fresh one there.
+MISSING
+  exit 1
+fi
+
+# Line-buffer the child processes when coreutils is available, so `tail -f`
+# tracks progress instead of showing 4KB blocks.
+STDBUF=()
+if command -v stdbuf >/dev/null 2>&1; then
+  STDBUF=(stdbuf -oL -eL)
+fi
+
+# ---------------------------------------------------------------------------
+# Run directory
+# ---------------------------------------------------------------------------
+TIMESTAMP="$(date +%Y%m%d-%H%M%S)"
+if [[ -z "$RUN_ROOT" ]]; then
+  RUN_ROOT="artifacts/runs/$TIMESTAMP"
+  [[ "$SMOKE" -eq 1 ]] && RUN_ROOT="artifacts/runs/$TIMESTAMP-smoke"
+fi
+mkdir -p "$RUN_ROOT"/{logs,eval,synthetic}
+RUN_ROOT="$(cd -- "$RUN_ROOT" && pwd)"
+RUN_LOG="$RUN_ROOT/run.log"
+STATUS_TSV="$RUN_ROOT/status.tsv"
+printf 'dataset\tstage\tstatus\tseconds\tdetail\n' > "$STATUS_TSV"
+
+# `latest` is what you tail and cat without having to look up the timestamp. Not
+# moved on a dry run -- pointing it at an empty directory would be worse than
+# leaving it on the last real run.
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  ln -sfn "$(basename "$RUN_ROOT")" "$REPO_ROOT/artifacts/runs/latest" 2>/dev/null || true
+fi
+
+log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$RUN_LOG"; }
+rule() { printf '%s\n' "------------------------------------------------------------------" | tee -a "$RUN_LOG"; }
+
+record() {
+  # dataset, stage, status, seconds, detail
+  printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5:-}" >> "$STATUS_TSV"
+}
+
+# ---------------------------------------------------------------------------
+# Config reader: single source of truth for paths
+# ---------------------------------------------------------------------------
+read_config() {
+  # Emits three tab-separated fields: metadata_path, csv_path, output_directory.
+  python3 - "$1" <<'PY'
+import sys, yaml
+config = yaml.safe_load(open(sys.argv[1])) or {}
+data = config.get("data") or {}
+output = config.get("output") or {}
+missing = [k for k, v in (("data.metadata_path", data.get("metadata_path")),
+                          ("data.csv_path", data.get("csv_path")),
+                          ("output.directory", output.get("directory"))) if not v]
+if missing:
+    sys.exit(f"{sys.argv[1]} is missing: {', '.join(missing)}")
+print("\t".join([data["metadata_path"], data["csv_path"], output["directory"]]))
+PY
+}
+
+# ---------------------------------------------------------------------------
+# Build the plan
+# ---------------------------------------------------------------------------
+declare -a PLAN_NAME PLAN_CONFIG PLAN_META PLAN_CSV PLAN_ARTIFACT PLAN_ROWS
+
+table_lookup() {
+  local want="$1" entry
+  for entry in "${DATASET_TABLE[@]}"; do
+    [[ "${entry%%|*}" == "$want" ]] && { printf '%s\n' "$entry"; return 0; }
+  done
+  return 1
+}
+
+ORDER=()
+if [[ -n "$SELECTED" ]]; then
+  IFS=',' read -r -a ORDER <<< "$SELECTED"
+else
+  for entry in "${DATASET_TABLE[@]}"; do ORDER+=("${entry%%|*}"); done
+fi
+
+for name in "${ORDER[@]}"; do
+  name="${name// /}"
+  [[ -z "$name" ]] && continue
+  if ! entry="$(table_lookup "$name")"; then
+    echo "Unknown dataset '$name'. Known: $(printf '%s ' "${DATASET_TABLE[@]%%|*}")" >&2
+    exit 2
+  fi
+  IFS='|' read -r _ config rows <<< "$entry"
+  if [[ "$SMOKE" -eq 1 ]]; then
+    config="${config%.yaml}-smoke.yaml"
+    rows="$SMOKE_ROWS"
+  fi
+  [[ -n "$ROWS_OVERRIDE" ]] && rows="$ROWS_OVERRIDE"
+
+  [[ -f "$config" ]] || { echo "Missing config: $config" >&2; exit 1; }
+  if ! fields="$(read_config "$config")"; then
+    echo "Could not read $config" >&2; exit 1
+  fi
+  IFS=$'\t' read -r meta csv artifact <<< "$fields"
+  [[ -f "$meta" ]] || { echo "Missing metadata for $name: $meta" >&2; exit 1; }
+  [[ -f "$csv"  ]] || { echo "Missing CSV for $name: $csv" >&2; exit 1; }
+
+  PLAN_NAME+=("$name"); PLAN_CONFIG+=("$config"); PLAN_META+=("$meta")
+  PLAN_CSV+=("$csv"); PLAN_ARTIFACT+=("$artifact"); PLAN_ROWS+=("$rows")
+done
+
+if [[ "${#PLAN_NAME[@]}" -eq 0 ]]; then
+  echo "Nothing to run." >&2; exit 2
+fi
+
+# ---------------------------------------------------------------------------
+# Provenance
+# ---------------------------------------------------------------------------
+{
+  echo "timestamp=$TIMESTAMP"
+  echo "host=$(hostname 2>/dev/null || echo unknown)"
+  echo "repo_root=$REPO_ROOT"
+  echo "git_commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+  echo "git_dirty=$(test -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" && echo yes || echo no)"
+  echo "python=$(python3 --version 2>&1)"
+  echo "torch=$(python3 -c 'import torch; print(torch.__version__)' 2>/dev/null || echo unavailable)"
+  echo "smoke=$SMOKE"
+  echo "stage=$STAGE"
+  echo "device=$DEVICE"
+  echo "seed=$SEED"
+  echo "flow_steps=${FLOW_STEPS:-from-config}"
+  echo "bootstrap=$BOOTSTRAP"
+  echo "allow_training_overlap=$([[ -n "$ALLOW_OVERLAP" ]] && echo yes || echo no)"
+  echo "datasets=${PLAN_NAME[*]}"
+} > "$RUN_ROOT/run.env"
+
+log "TabJEPA-Flow benchmark run $TIMESTAMP"
+log "run directory: $RUN_ROOT"
+log "stage=$STAGE smoke=$SMOKE device=$DEVICE seed=$SEED"
+rule
+printf '%-22s %-38s %8s\n' "DATASET" "CONFIG" "ROWS" | tee -a "$RUN_LOG"
+for i in "${!PLAN_NAME[@]}"; do
+  printf '%-22s %-38s %8s\n' "${PLAN_NAME[$i]}" "${PLAN_CONFIG[$i]}" "${PLAN_ROWS[$i]}" | tee -a "$RUN_LOG"
+done
+rule
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  log "DRY RUN -- commands only"
+  for i in "${!PLAN_NAME[@]}"; do
+    name="${PLAN_NAME[$i]}"
+    printf '\n# %s\n' "$name"
+    [[ "$STAGE" == all || "$STAGE" == train ]] && \
+      printf 'tabjepa-train --config %s\n' "${PLAN_CONFIG[$i]}"
+    [[ "$STAGE" == all || "$STAGE" == sample ]] && \
+      printf 'tabjepa-sample --checkpoint %s/checkpoint.pt --rows %s --output %s --device %s --seed %s%s\n' \
+        "${PLAN_ARTIFACT[$i]}" "${PLAN_ROWS[$i]}" "$RUN_ROOT/synthetic/$name.csv" "$DEVICE" "$SEED" \
+        "$([[ -n "$FLOW_STEPS" ]] && printf ' --flow-steps %s' "$FLOW_STEPS")"
+    [[ "$STAGE" == all || "$STAGE" == evaluate ]] && \
+      printf 'tabjepa-evaluate --real %s/holdout.csv --generated %s --metadata %s --output %s --seed %s %s\n' \
+        "${PLAN_ARTIFACT[$i]}" "$RUN_ROOT/synthetic/$name.csv" "${PLAN_META[$i]}" \
+        "$RUN_ROOT/eval/$name.json" "$SEED" "$ALLOW_OVERLAP"
+  done
+  echo
+  # Leave no trace: the directory was only created so the printed paths are real.
+  rm -f "$RUN_LOG" "$STATUS_TSV" "$RUN_ROOT/run.env"
+  rmdir "$RUN_ROOT"/{logs,eval,synthetic} "$RUN_ROOT" 2>/dev/null || true
+  exit 0
+fi
+
+# ---------------------------------------------------------------------------
+# Summary generation. Called after every dataset so a killed run is still
+# readable, and again at the end.
+# ---------------------------------------------------------------------------
+write_summary() {
+  python3 - "$RUN_ROOT" <<'PY' || echo "(summary generation failed)" >&2
+import csv, json, sys
+from pathlib import Path
+
+run = Path(sys.argv[1])
+env = {}
+env_file = run / "run.env"
+if env_file.exists():
+    for line in env_file.read_text().splitlines():
+        if "=" in line:
+            key, _, value = line.partition("=")
+            env[key] = value
+
+rows_by_dataset, order = {}, []
+status_file = run / "status.tsv"
+if status_file.exists():
+    with status_file.open() as handle:
+        for row in csv.DictReader(handle, delimiter="\t"):
+            name = row["dataset"]
+            if name not in rows_by_dataset:
+                rows_by_dataset[name] = {}
+                order.append(name)
+            rows_by_dataset[name][row["stage"]] = row
+
+
+def num(value):
+    return value if isinstance(value, (int, float)) else None
+
+
+def fmt(value, spec="{:.4f}"):
+    return spec.format(value) if isinstance(value, (int, float)) else "n/a"
+
+
+records = []
+for name in order:
+    stages = rows_by_dataset[name]
+    record = {"dataset": name}
+    for stage in ("train", "sample", "evaluate", "associations"):
+        entry = stages.get(stage)
+        record[f"{stage}_status"] = entry["status"] if entry else "skipped"
+        record[f"{stage}_seconds"] = entry["seconds"] if entry else ""
+    detail = (stages.get("associations") or {}).get("detail", "")
+    record["retention"] = detail or ""
+
+    payload = None
+    report = run / "eval" / f"{name}.json"
+    if report.exists():
+        try:
+            payload = json.loads(report.read_text())
+        except (json.JSONDecodeError, OSError):
+            payload = None
+    if payload:
+        aggregate = payload.get("aggregate") or {}
+        utility = payload.get("utility") or {}
+        detection = payload.get("detection") or {}
+        privacy = payload.get("privacy") or {}
+        overview = payload.get("overview") or {}
+        record.update(
+            overall=num(aggregate.get("overall_quality")),
+            univariate=num(aggregate.get("univariate_fidelity")),
+            associations=num(aggregate.get("association_fidelity")),
+            detection_quality=num(aggregate.get("detection_quality")),
+            constraint_validity=num(aggregate.get("constraint_validity")),
+            roc_auc=num(detection.get("roc_auc")),
+            utility_relative=num(utility.get("relative_score")),
+            exact_match_rate=num(privacy.get("exact_match_rate")),
+            candidate_duplicate_rate=num(privacy.get("candidate_duplicate_row_rate")),
+            real_rows=num(overview.get("real_rows")),
+            candidate_rows=num(overview.get("candidate_rows")),
+            warnings="; ".join(payload.get("warnings") or []),
+        )
+    records.append(record)
+
+columns = [
+    "dataset", "train_status", "train_seconds", "sample_status", "sample_seconds",
+    "evaluate_status", "evaluate_seconds", "real_rows", "candidate_rows",
+    "overall", "univariate", "associations", "detection_quality", "roc_auc",
+    "utility_relative", "constraint_validity", "exact_match_rate",
+    "candidate_duplicate_rate", "retention", "warnings",
+]
+with (run / "summary.csv").open("w", newline="") as handle:
+    # Rows are rebuilt key by key from `columns` below, so no extras can reach
+    # the writer and no `extrasaction` is needed.
+    writer = csv.DictWriter(handle, fieldnames=columns)
+    writer.writeheader()
+    for record in records:
+        writer.writerow({key: record.get(key, "") for key in columns})
+
+
+def hms(seconds):
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        return "-"
+    return f"{total // 3600:d}h{total % 3600 // 60:02d}m{total % 60:02d}s" if total >= 3600 \
+        else f"{total // 60:d}m{total % 60:02d}s"
+
+
+lines = [
+    f"# Benchmark run {env.get('timestamp', '?')}",
+    "",
+    f"- host: `{env.get('host', '?')}`  ",
+    f"- commit: `{env.get('git_commit', '?')}` (dirty: {env.get('git_dirty', '?')})  ",
+    f"- torch: `{env.get('torch', '?')}`  device: `{env.get('device', '?')}`  seed: `{env.get('seed', '?')}`  ",
+    f"- stage: `{env.get('stage', '?')}`  smoke: `{env.get('smoke', '?')}`  ",
+    f"- training-overlap guard overridden: **{env.get('allow_training_overlap', '?')}**",
+    "",
+    "## Results",
+    "",
+    "| Dataset | Status | Overall | Univariate | Assoc | Detect AUC | Utility | Constraints | Retention | Train |",
+    "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+]
+for record in records:
+    statuses = [record.get(f"{s}_status") for s in ("train", "sample", "evaluate")]
+    if all(s in ("ok", "skipped", "reused") for s in statuses):
+        status = "ok"
+    else:
+        failed = [s for s in ("train", "sample", "evaluate")
+                  if record.get(f"{s}_status") not in ("ok", "skipped", "reused")]
+        status = "FAILED: " + ",".join(failed)
+    lines.append(
+        "| `{dataset}` | {status} | {overall} | {univ} | {assoc} | {auc} | {util} | {cons} | {ret} | {train} |".format(
+            dataset=record["dataset"], status=status,
+            overall=fmt(record.get("overall")), univ=fmt(record.get("univariate")),
+            assoc=fmt(record.get("associations")), auc=fmt(record.get("roc_auc")),
+            util=fmt(record.get("utility_relative")),
+            cons=fmt(record.get("constraint_validity")),
+            ret=record.get("retention") or "n/a",
+            train=hms(record.get("train_seconds")),
+        )
+    )
+
+lines += [
+    "",
+    "`Overall`, `Univariate`, `Assoc`, `Utility` and `Constraints` are higher-is-better.",
+    "`Detect AUC` is a real-vs-synthetic classifier: **0.5 is the target**, 1.0 means",
+    "trivially distinguishable. `Retention` is the share of association strength kept",
+    "over the column pairs whose real association exceeds 0.2 -- the metric whole-matrix",
+    "`Assoc` is known to hide, so read it first when comparing runs.",
+    "",
+]
+
+problems = [r for r in records if any(
+    r.get(f"{s}_status") not in ("ok", "skipped", "reused")
+    for s in ("train", "sample", "evaluate"))]
+if problems:
+    lines += ["## Failures", ""]
+    for record in problems:
+        # `associations` is deliberately absent: it is non-fatal by design and a
+        # table with no pair above the threshold reports nothing, which is not a
+        # failure of the run.
+        for stage in ("train", "sample", "evaluate"):
+            state = record.get(f"{stage}_status")
+            if state not in ("ok", "skipped", "reused", None):
+                lines.append(
+                    f"- `{record['dataset']}` failed at **{stage}** ({state}). "
+                    f"Log: `logs/{record['dataset']}.log`"
+                )
+    lines.append("")
+
+warned = [r for r in records if r.get("warnings")]
+if warned:
+    lines += ["## Evaluator warnings", ""]
+    for record in warned:
+        lines.append(f"- `{record['dataset']}`: {record['warnings']}")
+    lines.append("")
+
+lines += [
+    "## Files", "",
+    "- `summary.csv` -- the table above plus privacy screening columns, machine readable",
+    "- `eval/<dataset>.json` -- full evaluation report, per column and per pair",
+    "- `synthetic/<dataset>.csv` -- the generated rows that were scored",
+    "- `logs/<dataset>.log` -- train/sample/evaluate output for one dataset",
+    "- `status.tsv` -- per-stage status and wall clock",
+    "",
+]
+(run / "summary.md").write_text("\n".join(lines) + "\n")
+PY
+}
+
+CHILD_PID=""
+CURRENT_DATASET=""
+CURRENT_STAGE=""
+CURRENT_STARTED=0
+on_signal() {
+  # Stop the training/sampling process first. Without this the signal is only
+  # handled once the foreground child exits on its own, so `kill` on a run that
+  # is 20 minutes into a training stage looks like a hang.
+  if [[ -n "$CHILD_PID" ]]; then
+    log "!! interrupted -- stopping current step (pid $CHILD_PID)"
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+    wait "$CHILD_PID" 2>/dev/null || true
+    # Record the stage that was cut off, or the summary of a killed run comes
+    # out empty and says nothing about how far the run got.
+    [[ -n "$CURRENT_DATASET" ]] && \
+      record "$CURRENT_DATASET" "$CURRENT_STAGE" interrupted \
+        "$((SECONDS - CURRENT_STARTED))" "stopped by signal"
+  else
+    log "!! interrupted"
+  fi
+  write_summary || true
+  log "partial results in $RUN_ROOT"
+  exit 130
+}
+trap on_signal INT TERM
+
+# ---------------------------------------------------------------------------
+# Stage runner. Isolates failures so the loop can continue.
+# ---------------------------------------------------------------------------
+run_stage() {
+  local dataset="$1" stage="$2" logfile="$3"; shift 3
+  local started elapsed status=0
+
+  log "  $stage: $*"
+  started=$SECONDS
+  CURRENT_DATASET="$dataset"; CURRENT_STAGE="$stage"; CURRENT_STARTED=$started
+  # Backgrounded and waited on rather than run in the foreground, so that a
+  # trapped INT/TERM is handled immediately: bash defers traps until a
+  # foreground child exits, but `wait` is interruptible.
+  set +e
+  "${STDBUF[@]}" "$@" >> "$logfile" 2>&1 &
+  CHILD_PID=$!
+  wait "$CHILD_PID"
+  status=$?
+  set -e
+  CHILD_PID=""; CURRENT_DATASET=""; CURRENT_STAGE=""
+  elapsed=$((SECONDS - started))
+
+  if [[ $status -eq 0 ]]; then
+    record "$dataset" "$stage" ok "$elapsed"
+    log "  $stage: ok (${elapsed}s)"
+  else
+    record "$dataset" "$stage" "exit-$status" "$elapsed"
+    log "  $stage: FAILED (exit $status, ${elapsed}s) -- see $logfile"
+  fi
+  return $status
+}
+
+# ---------------------------------------------------------------------------
+# Main loop
+# ---------------------------------------------------------------------------
+FAILED=()
+RUN_STARTED=$SECONDS
+
+for i in "${!PLAN_NAME[@]}"; do
+  name="${PLAN_NAME[$i]}"
+  config="${PLAN_CONFIG[$i]}"
+  meta="${PLAN_META[$i]}"
+  artifact="${PLAN_ARTIFACT[$i]}"
+  rows="${PLAN_ROWS[$i]}"
+  logfile="$RUN_ROOT/logs/$name.log"
+  synthetic="$RUN_ROOT/synthetic/$name.csv"
+  report="$RUN_ROOT/eval/$name.json"
+  checkpoint="$artifact/checkpoint.pt"
+  holdout="$artifact/holdout.csv"
+
+  rule
+  log "[$((i + 1))/${#PLAN_NAME[@]}] $name  (config $config, $rows rows)"
+  {
+    echo "=============================================================="
+    echo "dataset:   $name"
+    echo "config:    $config"
+    echo "metadata:  $meta"
+    echo "artifacts: $artifact"
+    echo "rows:      $rows"
+    echo "started:   $(date)"
+    echo "=============================================================="
+  } > "$logfile"
+
+  dataset_ok=1
+
+  # -- train ---------------------------------------------------------------
+  if [[ "$STAGE" == all || "$STAGE" == train ]]; then
+    if [[ "$SKIP_EXISTING" -eq 1 && -f "$checkpoint" ]]; then
+      log "  train: reusing existing checkpoint ($checkpoint)"
+      record "$name" train reused 0
+    elif ! run_stage "$name" train "$logfile" tabjepa-train --config "$config"; then
+      dataset_ok=0
+    fi
+  else
+    record "$name" train skipped 0
+  fi
+
+  # -- sample --------------------------------------------------------------
+  if [[ "$dataset_ok" -eq 1 && ( "$STAGE" == all || "$STAGE" == sample ) ]]; then
+    if [[ ! -f "$checkpoint" ]]; then
+      log "  sample: FAILED -- no checkpoint at $checkpoint"
+      record "$name" sample no-checkpoint 0
+      dataset_ok=0
+    else
+      sample_cmd=(tabjepa-sample --checkpoint "$checkpoint" --rows "$rows"
+                  --output "$synthetic" --device "$DEVICE" --seed "$SEED")
+      [[ -n "$FLOW_STEPS" ]] && sample_cmd+=(--flow-steps "$FLOW_STEPS")
+      if ! run_stage "$name" sample "$logfile" "${sample_cmd[@]}"; then
+        dataset_ok=0
+      fi
+    fi
+  elif [[ "$STAGE" != all && "$STAGE" != sample ]]; then
+    record "$name" sample skipped 0
+  fi
+
+  # -- evaluate ------------------------------------------------------------
+  if [[ "$dataset_ok" -eq 1 && ( "$STAGE" == all || "$STAGE" == evaluate ) ]]; then
+    if [[ ! -f "$holdout" ]]; then
+      log "  evaluate: FAILED -- no holdout at $holdout (train writes it)"
+      record "$name" evaluate no-holdout 0
+      dataset_ok=0
+    elif [[ ! -f "$synthetic" ]]; then
+      log "  evaluate: FAILED -- no synthetic CSV at $synthetic"
+      record "$name" evaluate no-synthetic 0
+      dataset_ok=0
+    else
+      eval_cmd=(tabjepa-evaluate --real "$holdout" --generated "$synthetic"
+                --metadata "$meta" --output "$report" --seed "$SEED")
+      [[ -n "$ALLOW_OVERLAP" ]] && eval_cmd+=("$ALLOW_OVERLAP")
+      if ! run_stage "$name" evaluate "$logfile" "${eval_cmd[@]}"; then
+        dataset_ok=0
+        # The most likely cause is the >1% training-overlap guard, which is
+        # cheap to recover from: the checkpoint and synthetic CSV both exist.
+        log "  evaluate: rerun just this step with"
+        log "    scripts/run_benchmarks.sh --datasets $name --stage evaluate --out $RUN_ROOT"
+      fi
+    fi
+  elif [[ "$STAGE" != all && "$STAGE" != evaluate ]]; then
+    record "$name" evaluate skipped 0
+  fi
+
+  # -- association retention (non-fatal) -----------------------------------
+  # The metric whole-matrix association_fidelity hides. Non-fatal on purpose:
+  # it returns nothing meaningful for a table with no pair above the 0.2
+  # threshold, which is the expected case for Credit Card Fraud's orthogonal
+  # PCA components, and that must not mark an otherwise good dataset failed.
+  if [[ -f "$synthetic" && -f "$holdout" && -f "scripts/association_retention.py" ]]; then
+    started=$SECONDS
+    set +e
+    retention_out="$("${STDBUF[@]}" python3 scripts/association_retention.py \
+      --real "$holdout" --generated "$synthetic" --metadata "$meta" \
+      --seed "$SEED" --bootstrap "$BOOTSTRAP" 2>&1)"
+    retention_status=$?
+    set -e
+    printf '\n--- association retention ---\n%s\n' "$retention_out" >> "$logfile"
+    if [[ $retention_status -eq 0 ]]; then
+      headline="$(printf '%s\n' "$retention_out" | sed -n 's/^retention=\([0-9.]*%\).*/\1/p' | head -1)"
+      record "$name" associations ok "$((SECONDS - started))" "${headline:-n/a}"
+      log "  associations: retention=${headline:-n/a}"
+    else
+      record "$name" associations "exit-$retention_status" "$((SECONDS - started))" ""
+      log "  associations: not available (see log) -- not treated as a failure"
+    fi
+  fi
+
+  if [[ "$dataset_ok" -eq 0 ]]; then
+    FAILED+=("$name")
+    if [[ "$FAIL_FAST" -eq 1 ]]; then
+      log "--fail-fast: stopping after $name"
+      write_summary
+      log "results in $RUN_ROOT"
+      exit 1
+    fi
+  fi
+
+  # Rewritten every dataset, so `cat summary.md` is useful mid-run.
+  write_summary
+done
+
+rule
+write_summary
+TOTAL=$((SECONDS - RUN_STARTED))
+log "finished ${#PLAN_NAME[@]} dataset(s) in $((TOTAL / 3600))h$((TOTAL % 3600 / 60))m$((TOTAL % 60))s"
+if [[ "${#FAILED[@]}" -gt 0 ]]; then
+  log "FAILED: ${FAILED[*]}"
+  log "summary: $RUN_ROOT/summary.md"
+  exit 1
+fi
+log "all datasets ok"
+log "summary: $RUN_ROOT/summary.md"
