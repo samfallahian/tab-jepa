@@ -143,3 +143,8 @@ dmypy.json
 /outputs/
 /out/
 /latex_output/
+
+# Baseline run outputs: synthetic CSVs, fitted models, the MOSTLY AI local server's
+# home directory. The generated *configs* under baselines/*/configs/ and
+# baselines/tabsyn/info/ are NOT ignored -- they are inputs and belong in the repo.
+/baselines/output/
