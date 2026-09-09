@@ -37,8 +37,11 @@ Verified against mostlyai 6.1.4 / mostlyai-engine 2.7.0. Notes that drove this c
 from __future__ import annotations
 
 import argparse
+import importlib
+import importlib.metadata
 import json
 import logging
+import sys
 import time
 from pathlib import Path
 
@@ -78,13 +81,71 @@ def load_config(name: str) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def _diagnose_local_mode() -> str:
+    """Reproduce the import the SDK swallowed, and report what actually broke.
+
+    `check_local_mode_available` wraps the local-mode import in a bare
+    `except ImportError` and always reports "additional packages need to be installed"
+    -- but ModuleNotFoundError subclasses ImportError, so a *broken* dependency looks
+    identical to a *missing* one. The usual real cause is the torch stack: the chain
+    runs mostlyai.sdk._local.server -> mostlyai/engine/_language/lstm.py ->
+    `from transformers import PreTrainedModel`, and transformers re-raises anything
+    out of `transformers.modeling_utils` (including RuntimeError) as the opaque
+    "Could not import module 'PreTrainedModel'".
+    """
+    lines: list[str] = []
+
+    for label, module in (
+        ("torch", "torch"),
+        ("torchvision", "torchvision"),
+        ("transformers.modeling_utils", "transformers.modeling_utils"),
+        ("mostlyai.qa", "mostlyai.qa"),
+        ("mostlyai.sdk._local.server", "mostlyai.sdk._local.server"),
+    ):
+        try:
+            importlib.import_module(module)
+        except BaseException as error:  # noqa: BLE001 - reporting, not handling
+            lines.append(f"  {label}: {type(error).__name__}: {error}")
+            cause = error.__cause__ or error.__context__
+            while cause is not None:
+                lines.append(f"      caused by {type(cause).__name__}: {cause}")
+                cause = cause.__cause__ or cause.__context__
+        else:
+            version = getattr(sys.modules[module], "__version__", None)
+            lines.append(f"  {label}: ok" + (f" ({version})" if version else ""))
+
+    installed = []
+    for name in ("mostlyai", "mostlyai-engine", "mostlyai-qa", "transformers", "torch"):
+        try:
+            installed.append(f"{name}=={importlib.metadata.version(name)}")
+        except importlib.metadata.PackageNotFoundError:
+            installed.append(f"{name}=<not installed>")
+
+    return (
+        "\n[tabularargn] The SDK reported 'LOCAL mode requires additional packages', "
+        "but that message is emitted for ANY ImportError, including a dependency that\n"
+        "is installed but broken. Actual import results:\n"
+        + "\n".join(lines)
+        + f"\n\n  interpreter: {sys.executable}\n"
+        + "  installed:   "
+        + ", ".join(installed)
+        + "\n"
+    )
+
+
 def connect():
     from mostlyai.sdk import MostlyAI
+    from mostlyai.sdk.client.exceptions import APIError
 
     LOCAL_DIR.mkdir(parents=True, exist_ok=True)
     # local=True is explicit even though v6 defaults to LOCAL, so the intent survives
     # a future default change.
-    return MostlyAI(local=True, local_dir=str(LOCAL_DIR))
+    try:
+        return MostlyAI(local=True, local_dir=str(LOCAL_DIR))
+    except APIError as error:
+        if "LOCAL mode requires additional packages" not in str(error):
+            raise
+        raise SystemExit(str(error) + _diagnose_local_mode()) from error
 
 
 def train(dataset_name: str) -> str:
