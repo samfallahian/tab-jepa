@@ -27,16 +27,71 @@ pip install -e '.[dev]'          # from the repo root, for tabjepa
 exist on PyPI. Without the extra you get
 `APIError: LOCAL mode requires additional packages to be installed`.
 
+**That error does not actually mean the packages are missing.**
+`check_local_mode_available` wraps the local-mode import in a bare `except ImportError`,
+and `ModuleNotFoundError` subclasses `ImportError` — so a dependency that is installed
+but *broken* produces the identical message, and re-running the install fixes nothing.
+The import chain is `mostlyai.sdk._local.server` -> `mostlyai/engine/_language/lstm.py`
+-> `from transformers import PreTrainedModel`, and transformers itself re-raises
+anything out of `transformers.modeling_utils` — including `RuntimeError` — as the
+opaque `Could not import module 'PreTrainedModel'`. The real culprit is almost always
+the torch stack. To see it:
+
+```bash
+.venv-argn/bin/python -c 'import transformers.modeling_utils'
+```
+
+The runner does this for you: `connect()` catches that `APIError` and prints which
+module actually failed, with the full cause chain, the interpreter path and the
+installed versions.
+
+Never run `-U` **without the version pin**. `mostlyai-engine` pins `torch>=2.13,<2.14`
+but `transformers>=5.5.3` with no upper bound, so `pip install -U 'mostlyai[local]'`
+upgrades the whole tree and can leave `torchvision`/`torchaudio` built against a
+different torch than the one it just resolved — exactly the `RuntimeError` case above.
+`-U` with `==6.1.4` (as in the install block) is fine. To repair a tree already broken
+this way, reinstall the torch trio as one resolution:
+
+```bash
+pip install --force-reinstall 'mostlyai[local]==6.1.4'
+```
+
 You do **not** need `mostlyai[local-gpu]`. The only difference between the two extras
 is `mostlyai-engine[gpu]`, whose contents are `bitsandbytes` and `vllm` — both only
 relevant to LLM fine-tuning, not to TabularARGN. Plain `mostlyai[local]` pulls
 `torch>=2.13,<2.14` and will use CUDA if a CUDA wheel is installed.
 
-CPU-only on Linux:
+**Install `torch`, `torchvision` and `torchaudio` in a single resolution, from a
+single index.** All three ship a compiled extension linked against a specific libtorch
+ABI, so a CPU torch next to a CUDA torchvision imports fine and then fails at first use
+with `RuntimeError: operator torchvision::nms does not exist` — which surfaces here as
+the bogus "additional packages" error, because `transformers.modeling_utils` imports
+torchvision. Note the trio is needed even though TabularARGN uses none of it.
+
+GPU (the default Linux wheels are CUDA-enabled):
 
 ```bash
-pip install -U torch==2.13.0+cpu 'mostlyai[local]==6.1.4' \
-    --extra-index-url https://download.pytorch.org/whl/cpu
+pip uninstall -y torch torchvision torchaudio
+pip install 'torch>=2.13,<2.14' 'torchvision>=0.28,<0.29' 'torchaudio>=2.11,<2.12'
+```
+
+CPU-only on Linux — pin **all three** to `+cpu`, and use `--index-url`, not
+`--extra-index-url`. The latter is additive: it leaves default PyPI in play, so
+torchvision silently resolves to a CUDA build and you get the mismatch above.
+
+```bash
+pip uninstall -y torch torchvision torchaudio
+pip install torch==2.13.0+cpu torchvision==0.28.0+cpu torchaudio==2.11.0+cpu \
+    --index-url https://download.pytorch.org/whl/cpu
+pip install -U 'mostlyai[local]==6.1.4'
+```
+
+Verify the trio agrees before training:
+
+```bash
+.venv-argn/bin/python -c 'import torch, torchvision, torchaudio; \
+    print(torch.__version__, torchvision.__version__, torch.cuda.is_available()); \
+    import torchvision.ops; print(torchvision.ops.nms)'
 ```
 
 Pin the version. 6.1.2, 6.1.3 and 6.1.4 all shipped within about ten hours of each

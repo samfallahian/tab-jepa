@@ -22,14 +22,14 @@ It wants **Python 3.10**, which is why it cannot share an environment with the
 TabularARGN baseline (3.11–3.13).
 
 ```bash
-git clone https://github.com/amazon-science/tabsyn.git ~/src/tabsyn
-cd ~/src/tabsyn
+git clone https://github.com/amazon-science/tabsyn.git ~/sources/tabsyn
+cd ~/sources/tabsyn
 
 conda create -n tabsyn python=3.10 -y && conda activate tabsyn
 # or: python3.10 -m venv .venv && source .venv/bin/activate
 
 pip install torch torchvision torchaudio     # match your CUDA target
-pip install -r requirements.txt
+pip install -r requirements.txt              # often fails; see pitfalls below
 pip install 'scikit-learn<1.4'               # see pitfalls below
 
 # and, so the wrapper can reach tabjepa for the schema/split/evaluator
@@ -38,13 +38,74 @@ pip install -e /path/to/tab-jepa
 
 Known pitfalls, all read from the repo:
 
-- **`sklearn<1.4`.** `src/data.py:308` uses `OneHotEncoder(..., sparse=False)`;
+- **`sklearn<1.4`.** `src/data.py:315` uses `OneHotEncoder(..., sparse=False)`;
   `sparse` was renamed in 1.2 and removed in 1.4. Only the SMOTE path reaches it, but
   `OrdinalEncoder`'s NaN handling is version-sensitive too, so pin it.
-- **`zero`** is an obsolete PyPI package imported eagerly by `src/__init__.py`. If
-  `import src` fails, that is usually why.
+- **`requirements.txt` pins `sdmetrics==0.11.1` and `peft==0.9.0`**, which commonly
+  fail to co-resolve on a current pip — and when resolution fails, pip installs
+  *nothing*, so you end up with an empty environment and no obvious error. Only these
+  are needed for the training path; the rest (`kaggle`, `sdmetrics`, `prdc`, `rdt`,
+  `xlrd`) serve upstream's `eval/` and `baselines/` scripts, which we do not use:
+
+  ```bash
+  pip install icecream tomli tomli-w category_encoders 'scikit-learn<1.4' scipy tqdm
+  pip install libzero --no-deps 'pynvml<12'      # the `zero` module; read the next bullet
+  ```
+
+- **Do not `pip install zero`, and do not install `libzero` with its dependencies.**
+  `requirements.txt` lists `zero`, but the package under that name on PyPI is a
+  *linear circuit simulator* (0.9.2) — unrelated to the `zero.random` / `zero.iter_batches`
+  API that `src/deep.py:135-146` calls. The package upstream actually means is
+  **`libzero`** (0.0.8), which installs as the module `zero`. Its own metadata pins
+  `torch>=1.7,<2` and `numpy>=1.18,<2`, so a plain `pip install libzero` silently
+  *downgrades torch below 2.0* and breaks the environment — hence `--no-deps`. With
+  `--no-deps` you must add `pynvml` yourself, because `zero/__init__.py` does
+  `from . import hardware` and `zero/hardware.py:6` imports it at module level; pin
+  `<12`, since 11.5.3 is the last self-contained release (12+ is a shim over
+  `nvidia-ml-py`).
+
+  Nothing on our path ever *calls* the `zero` API — it is only reached through
+  `src/__init__.py`'s `from .deep import *`, and the three call sites live in a
+  function the VAE and diffusion stages never invoke. The import just has to resolve.
+
+- **`Module tabsyn.vae.main not found.` does not mean the module is missing.**
+  `utils.py::execute_function` catches `ModuleNotFoundError` around the *whole
+  transitive import* and prints only the top-level name, then `exit(1)`. Anything
+  missing several levels down reports as this. The chain is `tabsyn/vae/main.py` ->
+  `utils_train.py` -> `import src` -> `src/__init__.py`, which eagerly pulls
+  `icecream` and then star-imports `src.data` (`category_encoders`), `src.deep`
+  (`zero`) and `src.util` (`tomli`, `tomli_w`). To see the real error:
+
+  ```bash
+  cd ~/sources/tabsyn && python -c 'import tabsyn.vae.main'
+  ```
+
+  Note `process_dataset.py` succeeds regardless — it never imports `src` — so a broken
+  environment first shows up at the VAE stage.
 - **`src/__init__.py` calls `torch.set_num_threads(1)`** at import time, which
-  materially slows CPU runs and is invisible unless you know to look.
+  materially slows CPU runs and is invisible unless you know to look. The same file
+  calls `icecream.install()`, injecting `ic` into builtins.
+- **The clone needs one two-character patch to train on modern torch.** Both training
+  stages construct `ReduceLROnPlateau(..., verbose=True)` — `tabsyn/vae/main.py:115`
+  and `tabsyn/main.py:54` — and `verbose` was deprecated and then removed from the LR
+  schedulers, so a current torch raises
+  `TypeError: ReduceLROnPlateau.__init__() got an unexpected keyword argument 'verbose'`.
+  Patch both before starting, or the diffusion stage dies the same way *after* the
+  VAE's 4000 epochs:
+
+  ```bash
+  cd ~/sources/tabsyn
+  sed -i 's/, verbose=True)/)/' tabsyn/vae/main.py tabsyn/main.py
+  grep -n 'ReduceLROnPlateau(' tabsyn/vae/main.py tabsyn/main.py
+  ```
+
+  This is the **only** upstream edit the pipeline requires, and it is safe to report as
+  a faithful run: `verbose` merely printed a line whenever the LR was reduced, feeding
+  no schedule, loss or gradient. (The no-modification guarantee in §3 is about
+  *sampling*, which still touches nothing.) The other executed files — both trainers,
+  their models, `diffusion_utils`, `latent_utils`, `utils_train`, `src/data.py`,
+  `src/deep.py` — were scanned for numpy-2 removals and legacy `torch.cuda.amp` use
+  and are clean; `verbose` is the only blocker.
 - `eval/eval_quality.py` needs a *separate* `synthcity` environment. We do not use it
   — scoring goes through TabJEPA's evaluator.
 
@@ -52,17 +113,55 @@ Known pitfalls, all read from the repo:
 
 ```bash
 # 1. write our training split + Info JSON into the clone
-python -m baselines.tabsyn.prepare_tabsyn --dataset bank_marketing --tabsyn-root ~/src/tabsyn
+python -m baselines.tabsyn.prepare_tabsyn --dataset bank_marketing --tabsyn-root ~/sources/tabsyn
 
 # 2. from the clone root: preprocess, then the two training stages
-cd ~/src/tabsyn
+cd ~/sources/tabsyn
 python process_dataset.py --dataname bank_marketing
 python main.py --dataname bank_marketing --method vae    --mode train
 python main.py --dataname bank_marketing --method tabsyn --mode train
 
 # 3. back in tab-jepa: sample at the shared row count, then evaluate
 cd /path/to/tab-jepa
-python -m baselines.tabsyn.sample_tabsyn --dataset bank_marketing --tabsyn-root ~/src/tabsyn
+python -m baselines.tabsyn.sample_tabsyn --dataset bank_marketing --tabsyn-root ~/sources/tabsyn
+
+
+for d in adult california_housing bank_marketing heart_disease \
+         online_shoppers magic_gamma creditcard_fraud; do
+  python -m baselines.tabsyn.prepare_tabsyn --dataset "$d" --tabsyn-root ~/sources/tabsyn || echo "FAILED: $d"
+done
+
+cd ~/sources/tabsyn
+
+for d in adult california_housing bank_marketing heart_disease \
+         online_shoppers magic_gamma creditcard_fraud; do
+  python process_dataset.py --dataname "$d" || echo "FAILED: $d"
+done
+
+for d in adult california_housing bank_marketing heart_disease \
+         online_shoppers magic_gamma creditcard_fraud; do
+  python main.py --dataname "$d" --method vae    --mode train
+done
+
+for d in adult california_housing bank_marketing heart_disease \
+         online_shoppers magic_gamma creditcard_fraud; do
+  python main.py --dataname "$d" --method tabsyn    --mode train
+done
+
+cd /path/to/tab-jepa
+
+for d in adult california_housing bank_marketing heart_disease \
+         online_shoppers magic_gamma creditcard_fraud; do
+  python -m baselines.tabsyn.sample_tabsyn --dataset "$d" --tabsyn-root ~/sources/tabsyn
+done
+
+
+
+for d in adult california_housing heart_disease \
+         online_shoppers magic_gamma creditcard_fraud; do
+  python main.py --dataname "$d" --method tabsyn    --mode train
+done
+
 ```
 
 Every command must run from the directory shown — TabSyn resolves `data/<name>` and
