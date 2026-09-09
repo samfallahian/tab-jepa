@@ -540,6 +540,10 @@ def train_joint(
     )
     schedule = _build_schedule(optimizer, max(1, epochs * len(loader)), config)
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
+    # Joint tuning is optional: retain the incoming flow checkpoint when every
+    # fine-tuning epoch makes the same validation objective worse.
+    initial_metrics = validate(model, validation, device, sample_associations=True)
+    best.update(_joint_score(initial_metrics, config), 0)
     for epoch in range(1, epochs + 1):
         model.train()
         # The flow was fitted against a *deterministic* backbone: ``train_flow``
@@ -576,9 +580,7 @@ def train_joint(
                 }
             )
         validation_metrics = validate(model, validation, device, sample_associations=True)
-        score = _generation_score(validation_metrics, config) + float(config["lambda_flow"]) * (
-            validation_metrics["flow"] + validation_metrics["flow_uncond"]
-        )
+        score = _joint_score(validation_metrics, config)
         exhausted = best.update(score, epoch)
         _report_epoch("joint", epoch, epochs, started, _average(metrics), validation_metrics)
         if exhausted:
@@ -586,6 +588,12 @@ def train_joint(
             break
     best.restore()
     print(f"joint best_epoch={best.best_epoch} score={best.best_score:.4f}")
+
+
+def _joint_score(metrics: dict[str, float], config: dict) -> float:
+    return _generation_score(metrics, config) + float(config["lambda_flow"]) * (
+        metrics["flow"] + metrics["flow_uncond"]
+    )
 
 
 @torch.no_grad()
@@ -815,7 +823,7 @@ def run(config: dict) -> Path:
             "test_indices": [int(index) for index in test_indices],
             "holdout_csv": str(holdout_path),
             "source_csv": str(csv_path),
-            "source_rows": int(len(frame)),
+            "source_rows": len(frame),
         },
     )
 

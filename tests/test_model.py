@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from itertools import pairwise
 from types import SimpleNamespace
 
 import numpy as np
@@ -195,7 +196,7 @@ def test_rejection_sampling_keeps_valid_rows_and_redraws_only_the_failures() -> 
     assert drawn_sizes[0] == 400
     # The failing subset shrinks; the old behaviour redrew all 400 every time.
     assert all(
-        later < earlier for earlier, later in zip(drawn_sizes, drawn_sizes[1:], strict=True)
+        later < earlier for earlier, later in pairwise(drawn_sizes)
     )
 
 
@@ -320,6 +321,10 @@ def test_adult_arbitrary_cell_imputation_preserves_all_observed_values(
     preprocessor = TabularPreprocessor(schema).fit(adult_frame)
     relationships = torch.eye(len(schema.features))
     model = TabJEPAFlowModel(schema, preprocessor, relationships, _model_config()).eval()
+    # Test value imputation independently of the untrained missingness heads.
+    for head in model.decoder.missing_heads:
+        torch.nn.init.zeros_(head.weight)
+        torch.nn.init.constant_(head.bias, -100.0)
     incomplete = adult_frame.iloc[:3].copy()
     incomplete.index = pd.Index([10, 20, 30], name="source_row")
     incomplete.loc[10, "age"] = np.nan
@@ -572,8 +577,10 @@ def test_refinement_rounds_condition_each_pass_on_the_others(
     assert len(hidden_per_pass) == 4
     assert bool(hidden_per_pass[0].all()), "the first pass has no context by construction"
     refinement = torch.stack(hidden_per_pass[1:])
-    # Each later pass hides one group, so together they partition the row exactly once.
-    assert torch.equal(refinement.sum(dim=0), torch.ones((rows, columns), dtype=torch.long))
+    # Generated columns partition once; reconstructed placeholders stay hidden.
+    expected = torch.ones((rows, columns), dtype=torch.long)
+    expected[:, sorted(model.decoder.reconstructed)] = 3
+    assert torch.equal(refinement.sum(dim=0), expected)
     # Every pass leaves the rest of the row visible as context.
     for hidden in hidden_per_pass[1:]:
         assert not bool(hidden.all())

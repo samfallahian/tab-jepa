@@ -212,13 +212,14 @@ def test_mask_sampler_branch_frequencies_match_the_configuration(
 
     schema = adult_metadata.schema
     preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    # A fixed half-mask rate makes accidental all/single outcomes negligible.
     config = MaskingConfig(
         all_mask_probability=0.30,
         single_target_probability=0.10,
         group_mask_probability=0.10,
         rare_target_probability=0.05,
-        minimum_random_mask_rate=0.10,
-        maximum_random_mask_rate=1.00,
+        minimum_random_mask_rate=0.50,
+        maximum_random_mask_rate=0.50,
     )
     sampler = MaskSampler(schema, config, preprocessor)
     encoded = preprocessor.transform(adult_frame)
@@ -236,7 +237,9 @@ def test_mask_sampler_branch_frequencies_match_the_configuration(
     assert abs(all_masked - config.all_mask_probability) < 0.02
     # Single-target rows come from their own branch plus the rare-target branch, which
     # also masks exactly one column.
-    expected_single = config.single_target_probability + config.rare_target_probability
+    singleton_groups = sum(len(group) == 1 for group in sampler.groups) / len(sampler.groups)
+    expected_single = (config.single_target_probability + config.rare_target_probability
+                       + config.group_mask_probability * singleton_groups)
     assert abs(single - expected_single) < 0.02
 
 
@@ -481,3 +484,106 @@ def test_the_association_term_stays_out_of_selection_until_it_is_armed() -> None
     assert _generation_score(metrics, armed) == pytest.approx(baseline + 0.3)
     # A run without the diagnostic must score identically either way.
     assert _association_term({"decode_numeric_uncond": 4.0}, armed) == 0.0
+
+
+def test_flow_cannot_read_observed_target_embeddings() -> None:
+    """Observed EMA tokens encode hidden values and must not enter the flow input."""
+    torch.manual_seed(7)
+    flow = ResidualFlow(_model_config()).eval()
+    predicted = torch.randn(3, 4, 32)
+    target = torch.randn_like(predicted)
+    queries = torch.randn_like(predicted)
+    memory = torch.randn(3, 5, 32)
+    padding = torch.zeros(3, 5)
+    mask = torch.tensor([[True, False, True, False]]).expand(3, -1)
+
+    def loss(embeddings):
+        return flow.loss(embeddings, predicted, queries, memory, padding, mask,
+                         generator=torch.Generator().manual_seed(11))
+
+    changed = target.clone()
+    changed[~mask] += 100
+    torch.testing.assert_close(loss(target), loss(changed), rtol=0, atol=0)
+    # The network must still learn the genuinely unobserved targets.
+    changed[mask] += 5
+    assert not torch.isclose(loss(target), loss(changed))
+
+
+@pytest.mark.parametrize('solver', ['euler', 'heun'])
+def test_flow_clamps_observed_residuals_throughout_sampling(solver: str) -> None:
+    flow = ResidualFlow({**_model_config(), 'flow_solver': solver})
+    predicted = torch.randn(2, 3, 32)
+    mask = torch.tensor([[True, False, True], [False, True, False]])
+    calls = []
+
+    def velocity(residual, time, *args):
+        assert torch.count_nonzero(residual[~mask]) == 0
+        calls.append(time.clone())
+        return torch.ones_like(residual)
+
+    flow.velocity = velocity
+    result = flow.sample(predicted, predicted, predicted, torch.zeros(2, 3),
+                         steps=4, target_mask=mask)
+    torch.testing.assert_close(result[~mask], predicted[~mask])
+    assert len(calls) == (8 if solver == 'heun' else 4)
+
+
+def test_heun_improves_state_dependent_integration_at_equal_compute() -> None:
+    """For dx/dt=x, compare both solvers to x(1)=e*x(0), using eight calls."""
+    errors = {}
+    predicted = torch.zeros(2, 3, 32)
+    seed = 23
+    initial = torch.randn(predicted.shape, generator=torch.Generator().manual_seed(seed))
+    for solver, steps in [('euler', 8), ('heun', 4)]:
+        flow = ResidualFlow({**_model_config(), 'flow_solver': solver})
+        flow.velocity = lambda residual, time, *args: residual
+        result = flow.sample(predicted, predicted, predicted, torch.zeros(2, 3), steps,
+                             generator=torch.Generator().manual_seed(seed))
+        errors[solver] = (result - np.e * initial).square().mean()
+    assert errors['heun'] < errors['euler'] / 10
+
+
+def test_clean_reconstruction_trains_value_encoder_on_all_masked_rows(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata,
+) -> None:
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    encoded = preprocessor.transform(adult_frame)
+    values = torch.from_numpy(encoded.values[:8])
+    states = torch.from_numpy(encoded.states[:8])
+    for weight in (0.0, 0.5):
+        model = TabJEPAFlowModel(
+            adult_metadata.schema, preprocessor, torch.eye(values.shape[1]),
+            {**_model_config(), 'clean_reconstruction_weight': weight},
+        ).eval()
+        losses = model.representation_losses(values, states, torch.ones_like(states).bool())
+        sum(losses.values()).backward()
+        gradients = [p.grad for p in model.jepa.online_tokenizer.value_modules.parameters()]
+        magnitude = sum(float(g.abs().sum()) for g in gradients if g is not None)
+        assert (magnitude > 0) == (weight > 0)
+        assert all(p.grad is None for p in model.jepa.target_encoder.parameters())
+
+
+def test_joint_restores_incoming_checkpoint_when_finetuning_regresses(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata, monkeypatch,
+) -> None:
+    from torch.utils.data import DataLoader, TensorDataset
+
+    import tabjepa.train as training
+    from tabjepa.config import load_config
+
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    encoded = preprocessor.transform(adult_frame)
+    values, states = torch.from_numpy(encoded.values), torch.from_numpy(encoded.states)
+    model = TabJEPAFlowModel(adult_metadata.schema, preprocessor,
+                            torch.eye(values.shape[1]), _model_config())
+    initial = {name: value.clone() for name, value in model.state_dict().items()}
+    scores = iter([0.0, 1.0])
+    monkeypatch.setattr(training, 'validate', lambda *args, **kwargs: {'score': next(scores)})
+    monkeypatch.setattr(training, '_joint_score', lambda metrics, config: metrics['score'])
+    config = load_config('configs/adult-smoke.yaml')['training']
+    config['joint_epochs'] = 1
+    training.train_joint(model, DataLoader(TensorDataset(values, states), batch_size=4),
+                         MaskSampler(adult_metadata.schema, MaskingConfig(), preprocessor),
+                         torch.device('cpu'), config, None)
+    for name, value in model.state_dict().items():
+        torch.testing.assert_close(value, initial[name], rtol=0, atol=0)

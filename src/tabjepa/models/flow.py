@@ -48,13 +48,16 @@ class ResidualFlow(nn.Module):
     def __init__(self, model_config: dict):
         super().__init__()
         embedding_dim = int(model_config["embedding_dim"])
+        self.solver = str(model_config.get("flow_solver", "euler"))
+        if self.solver not in {"euler", "heun"}:
+            raise ValueError("flow_solver must be 'euler' or 'heun'")
         self.input_projection = nn.Linear(embedding_dim * 3, embedding_dim)
         self.time_embedding = TimeEmbedding(embedding_dim)
         layer = nn.TransformerDecoderLayer(
             d_model=embedding_dim,
             nhead=int(model_config["attention_heads"]),
             dim_feedforward=embedding_dim * int(model_config["feedforward_multiplier"]),
-            dropout=float(model_config["dropout"]),
+            dropout=float(model_config.get("flow_dropout", model_config["dropout"])),
             activation="gelu",
             batch_first=True,
             norm_first=True,
@@ -154,6 +157,10 @@ class ResidualFlow(nn.Module):
         residual_1 = target_embeddings.detach() - predicted.detach()
         residual_0, time = self._draw(residual_1, generator)
         residual_t = (1.0 - time[:, None, None]) * residual_0 + time[:, None, None] * residual_1
+        # Observed columns are supplied through memory. Their clean target residuals
+        # depend on the *entire* row and would leak hidden values through self-attention.
+        # Clamp these tokens identically in training and integration.
+        residual_t = residual_t.masked_fill(~target_mask.unsqueeze(-1), 0.0)
         target_velocity = residual_1 - residual_0
         predicted_velocity = self.velocity(
             residual_t,
@@ -175,23 +182,39 @@ class ResidualFlow(nn.Module):
         memory_padding: torch.Tensor,
         steps: int,
         generator: torch.Generator | None = None,
+        target_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if steps <= 0:
+            raise ValueError("steps must be positive")
+        active = (
+            torch.ones_like(predicted[..., 0], dtype=torch.bool)
+            if target_mask is None else target_mask
+        ).unsqueeze(-1)
         residual = random_normal(
             tuple(predicted.shape), predicted.device, generator, predicted.dtype
-        )
+        ).masked_fill(~active, 0.0)
         step_size = 1.0 / steps
         for step in range(steps):
             time = torch.full(
                 (predicted.shape[0],),
-                (step + 0.5) / steps,
+                step / steps,
                 device=predicted.device,
+                dtype=predicted.dtype,
             )
-            residual = residual + step_size * self.velocity(
+            velocity = self.velocity(
                 residual,
                 time,
                 predicted,
                 queries,
                 memory,
                 memory_padding,
-            )
+            ).masked_fill(~active, 0.0)
+            proposal = residual + step_size * velocity
+            if self.solver == "heun":
+                next_velocity = self.velocity(
+                    proposal, time + step_size, predicted, queries, memory, memory_padding
+                ).masked_fill(~active, 0.0)
+                residual = residual + 0.5 * step_size * (velocity + next_velocity)
+            else:
+                residual = proposal
         return predicted + residual

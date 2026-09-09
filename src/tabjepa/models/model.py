@@ -27,6 +27,12 @@ class TabJEPAFlowModel(nn.Module):
         self.jepa = TabJEPA(schema, preprocessor, relationship_matrix, model_config)
         self.flow = ResidualFlow(model_config)
         self.decoder = HeterogeneousDecoder(schema, preprocessor, model_config)
+        # Zero preserves the objective of configurations saved in older checkpoints.
+        self.clean_reconstruction_weight = float(
+            model_config.get("clean_reconstruction_weight", 0.0)
+        )
+        if self.clean_reconstruction_weight < 0:
+            raise ValueError("clean_reconstruction_weight must be nonnegative")
 
     def _encode(
         self,
@@ -70,6 +76,17 @@ class TabJEPAFlowModel(nn.Module):
             "missing": predicted_loss.missing + target_loss.missing,
             "constraint": self.decoder.constraint_penalty(predicted),
         }
+        if self.clean_reconstruction_weight > 0:
+            # Unlike the detached EMA branch, this path teaches the value tokenizer
+            # and encoder to preserve the detail the generative decoder must recover.
+            clean, _ = self.jepa.encode_online(values, states)
+            clean_loss = self.decoder.loss(clean[:, 1:], values, states)
+            weight = self.clean_reconstruction_weight
+            losses["decode_numeric"] = losses["decode_numeric"] + weight * clean_loss.numeric
+            losses["decode_categorical"] = (
+                losses["decode_categorical"] + weight * clean_loss.categorical
+            )
+            losses["missing"] = losses["missing"] + weight * clean_loss.missing
         if diagnostics:
             losses.update(self.jepa.collapse_diagnostics(target, target_mask))
         return losses
@@ -88,7 +105,10 @@ class TabJEPAFlowModel(nn.Module):
         near-identity task -- each column token carries its own value embedding
         straight through the pre-LN residual stream -- and would leave the
         decoder untrained on the predictor/target space the flow generates into.
-        Both decode terms are therefore restricted to masked positions.
+        Both primary decode terms are therefore restricted to masked positions.
+        The optional clean reconstruction term is auxiliary: it directly trains
+        the online value encoder on all columns, while retaining supervision on
+        the predictor/EMA space that generation consumes.
 
         ``decode_numeric`` and ``decode_categorical`` are reported apart because
         they are separate likelihood families with separate failure modes; see
@@ -433,6 +453,7 @@ class TabJEPAFlowModel(nn.Module):
             memory_padding,
             steps=flow_steps,
             generator=generator,
+            target_mask=target_mask,
         )
         sampled_values, sampled_states = self.decoder.sample(
             sampled_embeddings,
