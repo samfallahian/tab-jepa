@@ -822,4 +822,12 @@ Before starting a long run, verify:
 The current loader converts values with `int(...)` and `float(...)` but does not yet perform a complete configuration-schema validation before model construction. Invalid combinations may therefore fail inside PyTorch. Follow this checklist when creating a new YAML file.
 
 
-Model review additions (2026-09-09): `model.clean_reconstruction_weight` weights a clean online-encoder reconstruction loss added to the existing decoder losses (default 0 for older configs; new configs use 0.5). `model.flow_dropout` overrides dropout only in the velocity transformer (defaults to `model.dropout`; new configs use 0). `model.flow_solver` accepts `euler` (default) or `heun`; Heun uses two velocity evaluations per `sampling.flow_steps` step. See [MODEL_REVIEW.md](MODEL_REVIEW.md) for evidence, costs, and the proposed validation ablations.
+Follow-up model settings (2026-09-09):
+
+- `model.clean_reconstruction_weight` weights an auxiliary online reconstruction loss. It defaults to 0 and is now 0 in the supplied configs after the September 9 regression.
+- `model.flow_dropout` optionally overrides `model.dropout`. The override has been removed from supplied configs to restore the earlier setting.
+- `model.flow_solver` accepts `euler` (default) or `heun`. Heun uses two velocity evaluations per step.
+- `model.flow_normalize_residuals` defaults to false. Housing and MAGIC enable it: training calibrates residual location and per-coordinate scale on training rows after representation selection. These statistics are checkpointed and reused for generation.
+- `model.flow_residual_scale_floor` defaults to 0.05 and must be finite and positive. It bounds amplification of nearly constant latent coordinates.
+
+See [TRAINING_REVIEW_20260909.md](TRAINING_REVIEW_20260909.md) for measured learning curves, best epochs, regressions, and the new diagnostics. Absolute flow losses are not comparable across normalized and unnormalized runs.

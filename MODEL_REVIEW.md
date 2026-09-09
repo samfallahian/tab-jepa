@@ -1,5 +1,7 @@
 # Architecture and training review — 2026-09-09
 
+**Follow-up:** The subsequent full run regressed on joint structure. The .5 clean-reconstruction and zero-flow-dropout defaults below have been rolled back. Read [the follow-up review](TRAINING_REVIEW_20260909.md) for the actual learning curves, selected epochs, corrected log availability, and current configuration. The remainder records the earlier review.
+
 The main weakness is preservation of joint structure, not hard-constraint validity.
 The changes below fix a conditional-flow mismatch and add a direct information-preserving
 objective. They have passed mechanism tests and short training runs; **a new full benchmark
