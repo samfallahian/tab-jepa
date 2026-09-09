@@ -820,3 +820,6 @@ Before starting a long run, verify:
 - each experiment uses a distinct `output.directory` or checkpoint name.
 
 The current loader converts values with `int(...)` and `float(...)` but does not yet perform a complete configuration-schema validation before model construction. Invalid combinations may therefore fail inside PyTorch. Follow this checklist when creating a new YAML file.
+
+
+Model review additions (2026-09-09): `model.clean_reconstruction_weight` weights a clean online-encoder reconstruction loss added to the existing decoder losses (default 0 for older configs; new configs use 0.5). `model.flow_dropout` overrides dropout only in the velocity transformer (defaults to `model.dropout`; new configs use 0). `model.flow_solver` accepts `euler` (default) or `heun`; Heun uses two velocity evaluations per `sampling.flow_steps` step. See [MODEL_REVIEW.md](MODEL_REVIEW.md) for evidence, costs, and the proposed validation ablations.

@@ -38,6 +38,12 @@ data:
   # max_validation_rows: 8192
 
 model:
+  # Directly train the clean encoder to retain decodable values (ablate 0 / 0.5 / 1).
+  clean_reconstruction_weight: 0.5
+  # Deterministic velocity field; keep backbone dropout below for regularization.
+  flow_dropout: 0.0
+  # Second-order integration; two velocity evaluations per step.
+  flow_solver: heun
   # 128 with 8 heads keeps 16 dimensions per head, the same ratio as Adult's 192/6.
   # 128 x 30 columns is a 3840-dimensional flow, still larger than Adult's 2880.
   embedding_dim: 128
