@@ -48,6 +48,18 @@ class ResidualFlow(nn.Module):
     def __init__(self, model_config: dict):
         super().__init__()
         embedding_dim = int(model_config["embedding_dim"])
+        self.normalize_residuals = bool(model_config.get("flow_normalize_residuals", False))
+        self.scale_floor = float(model_config.get("flow_residual_scale_floor", 0.05))
+        if not math.isfinite(self.scale_floor) or self.scale_floor <= 0:
+            raise ValueError("flow_residual_scale_floor must be finite and positive")
+        # Scalar defaults broadcast until training calibrates per-column/dimension
+        # statistics. Legacy configs have no extra state-dict keys.
+        self.register_buffer(
+            "residual_location", torch.tensor(0.0), persistent=self.normalize_residuals
+        )
+        self.register_buffer(
+            "residual_scale", torch.tensor(1.0), persistent=self.normalize_residuals
+        )
         self.solver = str(model_config.get("flow_solver", "euler"))
         if self.solver not in {"euler", "heun"}:
             raise ValueError("flow_solver must be 'euler' or 'heun'")
@@ -66,6 +78,26 @@ class ResidualFlow(nn.Module):
         self.output = nn.Sequential(
             nn.LayerNorm(embedding_dim), nn.Linear(embedding_dim, embedding_dim)
         )
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        # Calibration expands scalar defaults to (columns, embedding_dim).
+        for name in ("residual_location", "residual_scale"):
+            key = prefix + name
+            if key in state_dict:
+                setattr(
+                    self, name,
+                    torch.empty_like(state_dict[key], device=self.output[0].weight.device),
+                )
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    @torch.no_grad()
+    def set_residual_statistics(self, location: torch.Tensor, scale: torch.Tensor) -> None:
+        if location.shape != scale.shape or location.ndim != 2:
+            raise ValueError("residual statistics must have equal (columns, dimensions) shapes")
+        if not bool(torch.isfinite(location).all() & torch.isfinite(scale).all()):
+            raise ValueError("residual statistics must be finite")
+        self.residual_location = location.to(self.residual_location).detach().clone()
+        self.residual_scale = scale.to(self.residual_scale).clamp_min(self.scale_floor).detach().clone()
 
     def velocity(
         self,
@@ -154,7 +186,9 @@ class ResidualFlow(nn.Module):
         # and at ``lambda_flow: 1.0`` it was not down-weighted. The backbone can still
         # adapt to the flow through the conditioning path, which is the deliberate
         # channel for it.
-        residual_1 = target_embeddings.detach() - predicted.detach()
+        residual_1 = (
+            target_embeddings.detach() - predicted.detach() - self.residual_location
+        ) / self.residual_scale
         residual_0, time = self._draw(residual_1, generator)
         residual_t = (1.0 - time[:, None, None]) * residual_0 + time[:, None, None] * residual_1
         # Observed columns are supplied through memory. Their clean target residuals
@@ -217,4 +251,5 @@ class ResidualFlow(nn.Module):
                 residual = residual + 0.5 * step_size * (velocity + next_velocity)
             else:
                 residual = proposal
-        return predicted + residual
+        generated = predicted + self.residual_location + self.residual_scale * residual
+        return torch.where(active, generated, predicted)

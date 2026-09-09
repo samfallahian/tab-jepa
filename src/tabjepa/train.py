@@ -292,6 +292,18 @@ class _BestWeights:
             self.model.load_state_dict(self._state)
 
 
+def _report_selection(
+    stage: str, epoch: int, epochs: int, score: float,
+    best: _BestWeights, optimizer: torch.optim.Optimizer,
+) -> None:
+    print(
+        f"{stage} selection epoch={epoch} score={score:.6f} "
+        f"best_epoch={best.best_epoch} best_score={best.best_score:.6f} "
+        f"next_lr={optimizer.param_groups[0]['lr']:.8f} "
+        f"budget_reached={epoch == epochs}"
+    )
+
+
 def _decode_weights(config: dict) -> tuple[float, float]:
     """Weights for the numeric and categorical reconstruction terms.
 
@@ -454,7 +466,9 @@ def train_representation(
         # No sampled association diagnostic here: the flow is untrained until its own
         # stage, so generated rows would be noise and must not enter selection.
         metrics = validate(model, validation, device)
-        exhausted = best.update(_generation_score(metrics, config), epoch)
+        score = _generation_score(metrics, config)
+        exhausted = best.update(score, epoch)
+        _report_selection("representation", epoch, epochs, score, best, optimizer)
         _report_epoch(
             "representation", epoch, epochs, started, _average(epoch_metrics), metrics
         )
@@ -463,6 +477,48 @@ def train_representation(
             break
     best.restore()
     print(f"representation best_epoch={best.best_epoch} score={best.best_score:.4f}")
+
+
+@torch.no_grad()
+def _calibrate_flow_residuals(
+    model: TabJEPAFlowModel, loader: DataLoader, device: torch.device,
+) -> None:
+    """Fit latent units on training rows only, after selecting representation weights.
+
+    The unconditional predictor is constant in eval mode. Centering its residual
+    and scaling by target variation makes unit Gaussian noise commensurate with
+    the data-bearing directions, rather than the arbitrary encoder coordinates.
+    Keep these units fixed throughout flow and joint optimization.
+    """
+    if not model.flow.normalize_residuals:
+        return
+    model.eval()
+    count = 0
+    mean = second = None
+    for values, states in loader:
+        values, states = values.to(device), states.to(device)
+        mask = torch.ones_like(states, dtype=torch.bool)
+        _, _, predicted, _, target = model._encode(values, states, mask)
+        residual = (target - predicted).cpu().double()
+        batch_mean = residual.mean(dim=0)
+        batch_second = ((residual - batch_mean) ** 2).sum(dim=0)
+        rows = len(values)
+        if mean is None:
+            mean, second = batch_mean, batch_second
+        else:
+            delta = batch_mean - mean
+            second += batch_second + delta.square() * count * rows / (count + rows)
+            mean += delta * rows / (count + rows)
+        count += rows
+    if count < 2:
+        raise ValueError("flow normalization requires at least two training rows")
+    scale = (second / count).clamp_min(0).sqrt()
+    model.flow.set_residual_statistics(mean.float(), scale.float())
+    print(
+        f"flow calibration rows={count} scale_min={scale.min():.4f} "
+        f"scale_median={scale.median():.4f} scale_max={scale.max():.4f} "
+        f"floor={model.flow.scale_floor:.4f}"
+    )
 
 
 def train_flow(
@@ -476,6 +532,7 @@ def train_flow(
     epochs = int(config["flow_epochs"])
     if epochs <= 0:
         return
+    _calibrate_flow_residuals(model, loader, device)
     model.jepa.eval()
     model.decoder.eval()
     parameters = list(model.flow.parameters())
@@ -507,10 +564,9 @@ def train_flow(
         # unconditional synthesis, and the curriculum metric alone is dominated by
         # easy partially-observed rows. The association term is the flow's own product
         # and is weighted zero until it has been validated -- see ``_association_term``.
-        exhausted = best.update(
-            metrics["flow"] + metrics["flow_uncond"] + _association_term(metrics, config),
-            epoch,
-        )
+        score = metrics["flow"] + metrics["flow_uncond"] + _association_term(metrics, config)
+        exhausted = best.update(score, epoch)
+        _report_selection("flow", epoch, epochs, score, best, optimizer)
         _report_epoch(
             "flow", epoch, epochs, started, {"flow": float(np.mean(losses))}, metrics
         )
@@ -582,6 +638,7 @@ def train_joint(
         validation_metrics = validate(model, validation, device, sample_associations=True)
         score = _joint_score(validation_metrics, config)
         exhausted = best.update(score, epoch)
+        _report_selection("joint", epoch, epochs, score, best, optimizer)
         _report_epoch("joint", epoch, epochs, started, _average(metrics), validation_metrics)
         if exhausted:
             print(f"joint early stop epoch={epoch} best_epoch={best.best_epoch}")
@@ -673,6 +730,39 @@ def _association_metrics(
 
 
 @torch.no_grad()
+def _oracle_metrics(
+    model: TabJEPAFlowModel, validation: ValidationSet, device: torch.device,
+) -> dict[str, float]:
+    """Decode true EMA latents to distinguish reconstruction loss from flow error."""
+    reference = validation.association
+    if reference is None:
+        return {}
+    generator = torch.Generator().manual_seed(validation.noise_seed)
+    sampled_values, sampled_states = [], []
+    remaining = reference.rows
+    for values, states in validation.loader:
+        values, states = values[:remaining].to(device), states[:remaining].to(device)
+        target = model.jepa.encode_target(values, states)
+        drawn_values, drawn_states = model.decoder.sample(target, generator=generator)
+        sampled_values.append(drawn_values.cpu().numpy())
+        sampled_states.append(drawn_states.cpu().numpy())
+        remaining -= len(values)
+        if remaining <= 0:
+            break
+    encoded = EncodedTable(
+        np.concatenate(sampled_values), np.concatenate(sampled_states),
+        tuple(reference.preprocessor.schema.column_names),
+    )
+    frame = reference.preprocessor.inverse_transform(encoded)
+    frame, _ = reference.preprocessor.reconstruct_derived(frame)
+    candidate = association_matrix(frame, reference.preprocessor.schema)
+    return {
+        "oracle_assoc_error": mean_absolute_error(reference.real_matrix, candidate, reference.pairs),
+        "oracle_assoc_retention": retention(reference.real_matrix, candidate, reference.pairs),
+    }
+
+
+@torch.no_grad()
 def validate(
     model: TabJEPAFlowModel,
     validation: ValidationSet,
@@ -702,6 +792,7 @@ def validate(
         "flow",
     ):
         metrics[f"{name}_uncond"] = unconditional[name]
+    metrics.update(_oracle_metrics(model, validation, device))
     if sample_associations and validation.association is not None:
         metrics.update(
             _association_metrics(

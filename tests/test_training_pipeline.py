@@ -587,3 +587,66 @@ def test_joint_restores_incoming_checkpoint_when_finetuning_regresses(
                          torch.device('cpu'), config, None)
     for name, value in model.state_dict().items():
         torch.testing.assert_close(value, initial[name], rtol=0, atol=0)
+
+
+def test_normalized_flow_uses_matching_units_in_loss_and_sampling() -> None:
+    torch.manual_seed(43)
+    plain = ResidualFlow(_model_config()).eval()
+    torch.manual_seed(43)
+    normalized = ResidualFlow({**_model_config(), 'flow_normalize_residuals': True}).eval()
+    predicted = torch.randn(4, 3, 32)
+    residual = torch.randn_like(predicted)
+    location, scale = torch.randn(3, 32), torch.rand(3, 32) + 0.1
+    normalized.set_residual_statistics(location, scale)
+    queries, memory, padding = predicted.clone(), torch.randn(4, 4, 32), torch.zeros(4, 4)
+    mask = torch.ones(4, 3, dtype=torch.bool)
+    plain_loss = plain.loss(predicted + residual, predicted, queries, memory, padding, mask,
+                           generator=torch.Generator().manual_seed(1))
+    scaled_loss = normalized.loss(predicted + location + scale * residual, predicted,
+                                  queries, memory, padding, mask,
+                                  generator=torch.Generator().manual_seed(1))
+    torch.testing.assert_close(plain_loss, scaled_loss)
+    plain_draw = plain.sample(predicted, queries, memory, padding, 3,
+                              generator=torch.Generator().manual_seed(1))
+    scaled_draw = normalized.sample(predicted, queries, memory, padding, 3,
+                                    generator=torch.Generator().manual_seed(1))
+    torch.testing.assert_close(scaled_draw, predicted + location + scale * (plain_draw - predicted))
+
+
+def test_normalized_checkpoint_restores_fitted_statistics(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata, tmp_path,
+) -> None:
+    from tabjepa.checkpoint import load_checkpoint, save_checkpoint
+
+    prep = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    config = {**_model_config(), 'flow_normalize_residuals': True}
+    relationship = np.eye(len(adult_metadata.schema.features), dtype=np.float32)
+    model = TabJEPAFlowModel(adult_metadata.schema, prep, torch.from_numpy(relationship), config)
+    location = torch.randn(len(relationship), 32)
+    model.flow.set_residual_statistics(location, torch.zeros_like(location))
+    path = save_checkpoint(tmp_path / 'model.pt', model, prep, relationship, {'model': config})
+    restored, _, _ = load_checkpoint(path, torch.device('cpu'))
+    torch.testing.assert_close(restored.flow.residual_location, location)
+    torch.testing.assert_close(restored.flow.residual_scale, torch.full_like(location, 0.05))
+
+
+def test_calibration_uses_training_residual_statistics(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata,
+) -> None:
+    from torch.utils.data import DataLoader, TensorDataset
+
+    from tabjepa.train import _calibrate_flow_residuals
+
+    prep = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    encoded = prep.transform(adult_frame)
+    values, states = torch.from_numpy(encoded.values), torch.from_numpy(encoded.states)
+    model = TabJEPAFlowModel(adult_metadata.schema, prep, torch.eye(values.shape[1]),
+                            {**_model_config(), 'flow_normalize_residuals': True}).eval()
+    with torch.no_grad():
+        _, _, predicted, _, target = model._encode(values, states, torch.ones_like(states).bool())
+        residual = target - predicted
+    _calibrate_flow_residuals(model, DataLoader(TensorDataset(values, states), batch_size=3),
+                             torch.device('cpu'))
+    torch.testing.assert_close(model.flow.residual_location, residual.mean(0), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(model.flow.residual_scale,
+                               residual.std(0, unbiased=False).clamp_min(0.05), atol=1e-6, rtol=1e-5)

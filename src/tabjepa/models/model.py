@@ -88,6 +88,14 @@ class TabJEPAFlowModel(nn.Module):
             )
             losses["missing"] = losses["missing"] + weight * clean_loss.missing
         if diagnostics:
+            # A pooled decoder loss hid whether prediction, EMA reconstruction,
+            # or the new online reconstruction path was actually improving.
+            for prefix, terms in (("predictor", predicted_loss), ("target", target_loss)):
+                losses[f"{prefix}_decode_numeric"] = terms.numeric.detach()
+                losses[f"{prefix}_decode_categorical"] = terms.categorical.detach()
+            if self.clean_reconstruction_weight > 0:
+                losses["clean_decode_numeric"] = clean_loss.numeric.detach()
+                losses["clean_decode_categorical"] = clean_loss.categorical.detach()
             losses.update(self.jepa.collapse_diagnostics(target, target_mask))
         return losses
 
