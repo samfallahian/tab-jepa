@@ -1,0 +1,68 @@
+# Encoder candidate; compare with the existing dataset config as control.
+# A short MAGIC pilot favored shared heads; separate_decoder_heads remains an ablation.
+# Keep the latent target fixed after representation training for this first comparison.
+# Width, learning rate, mask curriculum, and full flow budget match the control.
+seed: 17
+device: auto
+data:
+  csv_path: data/california_housing.csv
+  metadata_path: metadata/california_housing.yaml
+  validation_fraction: 0.1
+  test_fraction: 0.1
+  batch_size: 64
+  num_workers: 0
+  relationship_top_k: 3
+  max_train_rows: 512
+  max_validation_rows: 128
+model:
+  flow_normalize_residuals: true
+  flow_residual_scale_floor: 0.05
+  clean_reconstruction_weight: 0.25
+  flow_solver: heun
+  embedding_dim: 64
+  context_layers: 2
+  predictor_layers: 1
+  flow_layers: 2
+  attention_heads: 4
+  feedforward_multiplier: 2
+  dropout: 0.05
+  numerical_rbf_bins: 16
+  continuous_mixture_components: 3
+  relationship_bias_strength: 0.5
+  separate_decoder_heads: false
+  independent_transformer_init: true
+masking:
+  all_mask_probability: 0.1
+  single_target_probability: 0.15
+  group_mask_probability: 0.15
+  rare_target_probability: 0.05
+  minimum_random_mask_rate: 0.1
+  maximum_random_mask_rate: 0.9
+training:
+  representation_epochs: 1
+  flow_epochs: 1
+  joint_epochs: 0
+  learning_rate: 0.0005
+  joint_learning_rate: 5.0e-05
+  weight_decay: 0.01
+  gradient_clip_norm: 1.0
+  warmup_fraction: 0.03
+  min_lr_fraction: 0.05
+  early_stopping_patience: 0
+  ema_start: 0.99
+  ema_end: 0.999
+  lambda_jepa: 1.0
+  lambda_decode: 1.0
+  lambda_missing: 0.5
+  lambda_constraint: 0.0
+  lambda_flow: 1.0
+  association_rows: 64
+  association_flow_steps: 4
+  association_refinement_rounds: 1
+  lambda_association: 0.0
+sampling:
+  flow_steps: 4
+  refinement_rounds: 1
+output:
+  directory: artifacts/california-housing-smoke-encoder
+  checkpoint_name: checkpoint.pt
