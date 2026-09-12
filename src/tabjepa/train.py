@@ -425,7 +425,7 @@ def train_representation(
         model.jepa.online_encoder,
         model.jepa.predictor,
         model.decoder,
-    )
+    ) + tuple(module for module in (model.predictor_decoder, model.clean_decoder) if module is not None)
     parameters = [
         parameter for module in trained_modules for parameter in module.parameters()
     ]

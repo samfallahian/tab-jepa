@@ -754,3 +754,81 @@ def test_a_supplied_derived_condition_stays_context_during_refinement(
 
     for hidden in hidden_per_pass:
         assert not bool(hidden[:, education_num].any())
+
+
+@pytest.mark.parametrize('mean', [-2.0, 2.0])
+def test_truncated_logistic_sampling_matches_tail_probability(mean: float) -> None:
+    import math
+
+    head = MixtureLogisticHead(1, 1, False, torch.linspace(-1, 1, 101))
+    with torch.no_grad():
+        head.projection.weight.zero_()
+        head.projection.bias.copy_(torch.tensor([0.0, mean, math.log(0.05)]))
+    draws = head.sample(torch.zeros(30000, 1), 0.0,
+                        generator=torch.Generator().manual_seed(17))
+    # In these far tails the truncated logistic is almost exponential:
+    # P(distance from the near boundary > .05) = exp(-1).
+    interior = draws > -0.95 if mean < 0 else draws < 0.95
+    assert float(interior.float().mean()) == pytest.approx(math.exp(-1), abs=0.012)
+    assert float(((draws == -1) | (draws == 1)).float().mean()) < 0.001
+    assert torch.isfinite(draws).all()
+
+
+def test_separate_clean_head_trains_encoder_without_changing_generation_head(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata,
+) -> None:
+    prep = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    encoded = prep.transform(adult_frame)
+    values, states = torch.from_numpy(encoded.values), torch.from_numpy(encoded.states)
+    model = TabJEPAFlowModel(adult_metadata.schema, prep, torch.eye(values.shape[1]),
+                            {**_model_config(), 'separate_decoder_heads': True,
+                             'clean_reconstruction_weight': 0.25}).eval()
+    clean, _ = model.jepa.encode_online(values, states)
+    terms = model.clean_decoder.loss(clean[:, 1:], values, states)
+    (terms.numeric + terms.categorical + terms.missing).backward()
+    assert any(p.grad is not None and p.grad.abs().sum() > 0
+               for p in model.jepa.online_tokenizer.value_modules.parameters())
+    assert all(p.grad is None for p in model.decoder.parameters())
+    assert all(p.grad is None for p in model.predictor_decoder.parameters())
+    assert all(p.grad is None for p in model.jepa.target_encoder.parameters())
+
+
+def test_target_is_deterministic_immediately_after_construction(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata,
+) -> None:
+    prep = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    encoded = prep.transform(adult_frame)
+    model = TabJEPAFlowModel(adult_metadata.schema, prep, torch.eye(len(prep.schema.features)),
+                            {**_model_config(), 'dropout': 0.5})
+    values, states = torch.from_numpy(encoded.values), torch.from_numpy(encoded.states)
+    torch.testing.assert_close(model.jepa.encode_target(values, states),
+                               model.jepa.encode_target(values, states), rtol=0, atol=0)
+
+
+def test_within_column_diagnostic_detects_column_identity_collapse() -> None:
+    from tabjepa.models.jepa import TabJEPA
+
+    target = torch.randn(1, 5, 32).expand(16, -1, -1).clone()
+    metrics = TabJEPA.collapse_diagnostics(target, torch.ones(16, 5, dtype=torch.bool))
+    assert metrics['target_std'] > 0
+    assert metrics['target_within_std'] == 0
+
+
+def test_separate_generation_head_uses_all_teacher_targets_regardless_of_mask(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata,
+) -> None:
+    prep = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    encoded = prep.transform(adult_frame)
+    values, states = torch.from_numpy(encoded.values), torch.from_numpy(encoded.states)
+    model = TabJEPAFlowModel(adult_metadata.schema, prep, torch.eye(values.shape[1]),
+                            {**_model_config(), 'separate_decoder_heads': True}).eval()
+    predicted = torch.randn(*values.shape, 32)
+    target = torch.randn_like(predicted)
+    gradients = []
+    for mask in [torch.ones_like(states).bool(), torch.arange(values.shape[1])[None, :] == 0]:
+        model.zero_grad(set_to_none=True)
+        terms = model._representation_terms(predicted, target, values, states,
+                                            mask.expand_as(states), diagnostics=False)
+        terms['decode_numeric'].backward()
+        gradients.append(model.decoder.value_heads[0].projection.weight.grad.clone())
+    torch.testing.assert_close(*gradients, rtol=0, atol=0)

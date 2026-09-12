@@ -9,6 +9,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from tabjepa.data.preprocessing import TabularPreprocessor
+from tabjepa.models.initialization import initialize_transformer_layers
 from tabjepa.models.tokenizer import TypeAwareTokenizer
 from tabjepa.schema import DatasetSchema
 
@@ -24,6 +25,7 @@ class SetEncoder(nn.Module):
         dropout: float,
         relationship_matrix: torch.Tensor,
         relationship_bias_strength: float,
+        independent_init: bool = False,
     ):
         super().__init__()
         self.row_token = nn.Parameter(torch.zeros(1, 1, embedding_dim))
@@ -43,6 +45,8 @@ class SetEncoder(nn.Module):
             norm=nn.LayerNorm(embedding_dim),
             enable_nested_tensor=False,
         )
+        if independent_init:
+            initialize_transformer_layers(self.encoder.layers)
         bias = torch.zeros((column_count + 1, column_count + 1), dtype=torch.float32)
         bias[1:, 1:] = relationship_matrix.float() * relationship_bias_strength
         self.register_buffer("attention_bias", bias)
@@ -70,6 +74,7 @@ class JEPAPredictor(nn.Module):
         heads: int,
         feedforward_multiplier: int,
         dropout: float,
+        independent_init: bool = False,
     ):
         super().__init__()
         layer = nn.TransformerDecoderLayer(
@@ -82,6 +87,8 @@ class JEPAPredictor(nn.Module):
             norm_first=True,
         )
         self.decoder = nn.TransformerDecoder(layer, num_layers=layers)
+        if independent_init:
+            initialize_transformer_layers(self.decoder.layers)
         self.normalization = nn.LayerNorm(embedding_dim)
 
     def forward(
@@ -123,6 +130,7 @@ class TabJEPA(nn.Module):
             "heads": int(model_config["attention_heads"]),
             "feedforward_multiplier": int(model_config["feedforward_multiplier"]),
             "dropout": float(model_config["dropout"]),
+            "independent_init": bool(model_config.get("independent_transformer_init", False)),
             "relationship_matrix": relationship_matrix,
             "relationship_bias_strength": float(
                 model_config.get("relationship_bias_strength", 0.0)
@@ -137,6 +145,7 @@ class TabJEPA(nn.Module):
             heads=int(model_config["attention_heads"]),
             feedforward_multiplier=int(model_config["feedforward_multiplier"]),
             dropout=float(model_config["dropout"]),
+            independent_init=bool(model_config.get("independent_transformer_init", False)),
         )
         self._freeze_target()
 
@@ -150,6 +159,7 @@ class TabJEPA(nn.Module):
     def _freeze_target(self) -> None:
         for module in (self.target_tokenizer, self.target_encoder):
             module.requires_grad_(False)
+            module.eval()
 
     def encode_online(
         self,
@@ -203,17 +213,22 @@ class TabJEPA(nn.Module):
         ``target_rank`` is the effective rank (Roy & Vetterli): the exponential
         of the Shannon entropy of the normalized singular-value spectrum, so it
         equals the true rank for a flat spectrum and collapses toward 1 when one
-        direction dominates. If either heads that way, add an explicit
-        anti-collapse term -- a VICReg-style hinge
-        ``F.relu(1.0 - predicted.std(dim=0)).mean()`` is the cheapest one. It is
-        deliberately *not* added here: there is no evidence of collapse yet, and
-        an untested penalty behind a zero weight is worse than an instrument.
+        direction dominates. Both pooled statistics can be inflated by column
+        identity even when every row has identical embeddings. ``target_within_std``
+        instead measures variation across rows within each column. Do not impose
+        a variance floor on unconditional predictor outputs: identical all-mask
+        inputs correctly produce identical predictions. Value preservation belongs
+        on the clean encoder path, not an impossible unconditional prediction task.
         """
 
+        # Pooling columns can mistake fixed column identities for row variation.
+        # This statistic removes each column's mean across rows first.
+        normalized_rows = F.normalize(target.float(), dim=-1)
+        within_std = normalized_rows.std(dim=0, unbiased=False).mean()
         selected = target[target_mask]
         if selected.shape[0] < 2:
             zero = selected.new_zeros(())
-            return {"target_std": zero, "target_rank": zero}
+            return {"target_std": zero, "target_rank": zero, "target_within_std": within_std}
         normalized = F.normalize(selected.float(), dim=-1)
         centered = normalized - normalized.mean(dim=0, keepdim=True)
         # Singular values via the (D, D) Gram matrix, on CPU: the spectrum is what
@@ -227,6 +242,7 @@ class TabJEPA(nn.Module):
         return {
             "target_std": normalized.std(dim=0).mean(),
             "target_rank": entropy.exp(),
+            "target_within_std": within_std,
         }
 
     @torch.no_grad()

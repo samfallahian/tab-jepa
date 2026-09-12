@@ -650,3 +650,20 @@ def test_calibration_uses_training_residual_statistics(
     torch.testing.assert_close(model.flow.residual_location, residual.mean(0), atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(model.flow.residual_scale,
                                residual.std(0, unbiased=False).clamp_min(0.05), atol=1e-6, rtol=1e-5)
+
+
+def test_independent_initialization_preserves_exact_ema_copy(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata,
+) -> None:
+    prep = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    config = {**_model_config(), 'context_layers': 2, 'predictor_layers': 2,
+              'flow_layers': 2, 'independent_transformer_init': True}
+    model = TabJEPAFlowModel(adult_metadata.schema, prep, torch.eye(len(prep.schema.features)), config)
+    for stack in [model.jepa.online_encoder.encoder, model.jepa.predictor.decoder,
+                  model.flow.transformer]:
+        assert not torch.equal(stack.layers[0].self_attn.in_proj_weight,
+                               stack.layers[1].self_attn.in_proj_weight)
+        assert not torch.equal(stack.layers[0].linear1.weight, stack.layers[1].linear1.weight)
+    for online, target in zip(model.jepa.online_encoder.parameters(),
+                              model.jepa.target_encoder.parameters(), strict=True):
+        torch.testing.assert_close(online, target, rtol=0, atol=0)

@@ -8,6 +8,7 @@ import torch
 from torch import nn
 
 from tabjepa.device import random_normal
+from tabjepa.models.initialization import initialize_transformer_layers
 
 
 class TimeEmbedding(nn.Module):
@@ -75,6 +76,8 @@ class ResidualFlow(nn.Module):
             norm_first=True,
         )
         self.transformer = nn.TransformerDecoder(layer, num_layers=int(model_config["flow_layers"]))
+        if bool(model_config.get("independent_transformer_init", False)):
+            initialize_transformer_layers(self.transformer.layers)
         self.output = nn.Sequential(
             nn.LayerNorm(embedding_dim), nn.Linear(embedding_dim, embedding_dim)
         )

@@ -27,6 +27,16 @@ class TabJEPAFlowModel(nn.Module):
         self.jepa = TabJEPA(schema, preprocessor, relationship_matrix, model_config)
         self.flow = ResidualFlow(model_config)
         self.decoder = HeterogeneousDecoder(schema, preprocessor, model_config)
+        # The predictor fits conditional uncertainty; the generation head reads
+        # actual target latents. A third head provides direct online-encoder
+        # supervision without moving the generation head toward non-EMA latents.
+        separate = bool(model_config.get("separate_decoder_heads", False))
+        self.predictor_decoder = (
+            HeterogeneousDecoder(schema, preprocessor, model_config) if separate else None
+        )
+        self.clean_decoder = (
+            HeterogeneousDecoder(schema, preprocessor, model_config) if separate else None
+        )
         # Zero preserves the objective of configurations saved in older checkpoints.
         self.clean_reconstruction_weight = float(
             model_config.get("clean_reconstruction_weight", 0.0)
@@ -67,20 +77,25 @@ class TabJEPAFlowModel(nn.Module):
     ) -> dict[str, torch.Tensor]:
         # ``target`` is produced under ``no_grad``; this trains the decoder heads
         # to read the target-encoder space without touching the EMA branch.
-        predicted_loss = self.decoder.loss(predicted, values, states, selection=target_mask)
-        target_loss = self.decoder.loss(target, values, states, selection=target_mask)
+        predictor_decoder = self.predictor_decoder or self.decoder
+        predicted_loss = predictor_decoder.loss(predicted, values, states, selection=target_mask)
+        target_loss = self.decoder.loss(
+            target, values, states,
+            selection=None if self.predictor_decoder is not None else target_mask,
+        )
         losses = {
             "jepa": self.jepa.jepa_loss(predicted, target, target_mask),
             "decode_numeric": predicted_loss.numeric + target_loss.numeric,
             "decode_categorical": predicted_loss.categorical + target_loss.categorical,
             "missing": predicted_loss.missing + target_loss.missing,
-            "constraint": self.decoder.constraint_penalty(predicted),
+            "constraint": predictor_decoder.constraint_penalty(predicted),
         }
         if self.clean_reconstruction_weight > 0:
             # Unlike the detached EMA branch, this path teaches the value tokenizer
             # and encoder to preserve the detail the generative decoder must recover.
             clean, _ = self.jepa.encode_online(values, states)
-            clean_loss = self.decoder.loss(clean[:, 1:], values, states)
+            clean_decoder = self.clean_decoder or self.decoder
+            clean_loss = clean_decoder.loss(clean[:, 1:], values, states)
             weight = self.clean_reconstruction_weight
             losses["decode_numeric"] = losses["decode_numeric"] + weight * clean_loss.numeric
             losses["decode_categorical"] = (
@@ -108,15 +123,13 @@ class TabJEPAFlowModel(nn.Module):
     ) -> dict[str, torch.Tensor]:
         """Losses for the representation stage.
 
-        The decoder is supervised on exactly the embeddings it consumes at
-        sampling time. Decoding a clean full-visibility pass instead would be a
-        near-identity task -- each column token carries its own value embedding
-        straight through the pre-LN residual stream -- and would leave the
-        decoder untrained on the predictor/target space the flow generates into.
-        Both primary decode terms are therefore restricted to masked positions.
-        The optional clean reconstruction term is auxiliary: it directly trains
-        the online value encoder on all columns, while retaining supervision on
-        the predictor/EMA space that generation consumes.
+        Legacy configs share a decoder between masked predictions and EMA targets.
+        With separate heads, masked predictions train the predictor decoder, all
+        clean EMA targets train the generation decoder, and optional clean online
+        reconstruction trains an auxiliary decoder and the online value encoder.
+        Generation always uses the EMA-space decoder. Separating these objectives
+        keeps the clean path's gradients out of the generative decoder while still
+        teaching the encoder to preserve recoverable values.
 
         ``decode_numeric`` and ``decode_categorical`` are reported apart because
         they are separate likelihood families with separate failure modes; see

@@ -211,16 +211,23 @@ class MixtureLogisticHead(nn.Module):
         selected_means = means.gather(-1, components.unsqueeze(-1)).squeeze(-1)
         selected_log_scales = log_scales.gather(-1, components.unsqueeze(-1)).squeeze(-1)
         scale = selected_log_scales.exp()
-        low = torch.sigmoid((-1.0 - selected_means) / scale)
-        high = torch.sigmoid((1.0 - selected_means) / scale)
-        # ``clamp_min`` guards a component whose mass lies entirely outside the
-        # range; such a component degenerates to its nearest edge, as before.
-        span = (high - low).clamp_min(1e-6)
+        lower = (-1.0 - selected_means) / scale
+        upper = (1.0 - selected_means) / scale
         noise = random_uniform(
             tuple(selected_means.shape), selected_means.device, generator, selected_means.dtype
         )
-        uniform = (low + span * noise).clamp(1e-6, 1.0 - 1e-6)
-        result = selected_means + scale * (torch.log(uniform) - torch.log1p(-uniform))
+        # q = (1-u) F(lower) + u F(upper). Compute BOTH q and 1-q
+        # in log space: ordinary CDF subtraction loses the entire interval in
+        # saturated tails. The survival mixture avoids rounding q up to one.
+        noise = noise.clamp(torch.finfo(noise.dtype).eps, 1 - torch.finfo(noise.dtype).eps)
+        log_u, log_one_minus_u = noise.log(), torch.log1p(-noise)
+        log_cdf = torch.logaddexp(
+            log_one_minus_u + F.logsigmoid(lower), log_u + F.logsigmoid(upper)
+        )
+        log_survival = torch.logaddexp(
+            log_one_minus_u + F.logsigmoid(-lower), log_u + F.logsigmoid(-upper)
+        )
+        result = selected_means + scale * (log_cdf - log_survival)
         if self.zero_inflated:
             zero_noise = random_uniform(
                 tuple(result.shape), result.device, generator, result.dtype
