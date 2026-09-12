@@ -831,3 +831,15 @@ Follow-up model settings (2026-09-09):
 - `model.flow_residual_scale_floor` defaults to 0.05 and must be finite and positive. It bounds amplification of nearly constant latent coordinates.
 
 See [TRAINING_REVIEW_20260909.md](TRAINING_REVIEW_20260909.md) for measured learning curves, best epochs, regressions, and the new diagnostics. Absolute flow losses are not comparable across normalized and unnormalized runs.
+
+Encoder candidates (2026-09-12): `configs/{california_housing,magic_gamma}-encoder.yaml`
+provide an explicit alternative to the successful existing configs, with separate output
+directories. `model.independent_transformer_init` (default false) independently initializes
+transformer layers before copying the EMA encoder. `model.separate_decoder_heads` (default
+false) allocates distinct predictor, generative-EMA, and auxiliary clean-reconstruction
+heads; sampling uses only the generative head. The candidate leaves head separation false
+because it did not win the short representation pilot. It enables clean reconstruction
+at .25 and uses faster EMA, while disabling joint training for an initial fixed-latent
+comparison. See [ENCODER_REVIEW_20260912.md](ENCODER_REVIEW_20260912.md) for results, costs,
+configuration choices, and limitations. These architecture/config choices require training
+new checkpoints; the logistic tail sampling fix also works with existing checkpoints.
