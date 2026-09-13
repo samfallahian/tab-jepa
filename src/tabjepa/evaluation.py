@@ -418,6 +418,29 @@ def _evaluate_detection(
     }
 
 
+def sample_fidelity_metrics(
+    real: pd.DataFrame, candidate: pd.DataFrame, schema: DatasetSchema, *, seed: int,
+) -> dict[str, float]:
+    """Validation-only marginal and detection errors using the report's metrics.
+
+    No downstream utility fit or test rows are needed for checkpoint selection.
+    Association error is computed separately on the validation reference's pairs.
+    """
+    real = _normalize_frame(real, schema, "validation")
+    candidate = _normalize_frame(candidate, schema, "sample")
+    columns = [_evaluate_column(real[f.name], candidate[f.name], f) for f in schema.features]
+    detection = _evaluate_detection(
+        real, candidate, schema, seed=seed, max_rows=2 * min(len(real), len(candidate)),
+    )
+    if detection["status"] != "ok":
+        raise ValueError("sample-quality selection requires at least two validation/sample rows")
+    return {
+        "sample_marginal_error": 1.0 - float(np.mean([c["quality_score"] for c in columns])),
+        "sample_detection_error": float(detection["distinguishability"]),
+        "sample_detection_auc": float(detection["roc_auc"]),
+    }
+
+
 def _default_target(schema: DatasetSchema) -> str | None:
     return next(
         (feature.name for feature in schema.features if feature.role is FeatureRole.TARGET),

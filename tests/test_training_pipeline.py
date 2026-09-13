@@ -667,3 +667,99 @@ def test_independent_initialization_preserves_exact_ema_copy(
     for online, target in zip(model.jepa.online_encoder.parameters(),
                               model.jepa.target_encoder.parameters(), strict=True):
         torch.testing.assert_close(online, target, rtol=0, atol=0)
+
+
+def test_flow_only_reuses_representation_and_split(
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata, tmp_path,
+) -> None:
+    from tabjepa.checkpoint import save_checkpoint
+    from tabjepa.config import load_config
+    from tabjepa.train import run_flow_from_checkpoint
+
+    config = load_config('configs/adult-smoke.yaml')
+    source_csv = tmp_path / 'source.csv'
+    adult_frame.to_csv(source_csv, index=False)
+    config['data']['csv_path'] = str(source_csv)
+    config['device'] = 'cpu'
+    config['model'] = _model_config()
+    config['training'].update(flow_epochs=1, association_rows=0)
+    config['output']['directory'] = str(tmp_path / 'candidate')
+    indices = {'train_indices': [0, 1, 2, 3, 4], 'validation_indices': [5, 6],
+               'test_indices': [7], 'source_rows': len(adult_frame), 'seed': 17}
+    prep = TabularPreprocessor(adult_metadata.schema).fit(adult_frame.iloc[:5])
+    rel = np.eye(len(prep.schema.features), dtype=np.float32)
+    model = TabJEPAFlowModel(prep.schema, prep, torch.from_numpy(rel), config['model'])
+    source = save_checkpoint(tmp_path / 'original.pt', model, prep, rel, config, split=indices)
+    initial = {name: tensor.clone() for name, tensor in model.state_dict().items()}
+    config['model'] = {**config['model'], 'flow_layers': 2,
+                       'flow_normalize_residuals': True}
+    destination = run_flow_from_checkpoint(config, source)
+    payload = torch.load(destination, weights_only=False)
+    for name, value in initial.items():
+        if not name.startswith('flow.'):
+            torch.testing.assert_close(payload['model_state'][name], value, rtol=0, atol=0)
+    for key in ['train_indices', 'validation_indices', 'test_indices']:
+        assert payload['split'][key] == indices[key]
+    assert payload['config']['training']['joint_epochs'] == 0
+    assert payload['config']['model']['flow_layers'] == 2
+    assert any(not torch.equal(payload['model_state'][name], value)
+               for name, value in initial.items() if name.startswith('flow.'))
+    config['output']['directory'] = str(tmp_path)
+    config['output']['checkpoint_name'] = 'original.pt'
+    with pytest.raises(ValueError, match='different output'):
+        run_flow_from_checkpoint(config, source)
+
+
+def test_sample_selection_restores_quality_winner_despite_improving_latent_loss(
+    adult_frame, adult_metadata, monkeypatch,
+) -> None:
+    import tabjepa.train as training
+
+    model, validation = _validation_pieces(
+        adult_frame, adult_metadata, association_rows=8,
+        association_threshold=0.0, flow_selection='sample_quality',
+    )
+    snapshots = []
+
+    def fake_validate(model, validation, device, sample_associations=False):
+        snapshots.append({k: v.clone() for k, v in model.state_dict().items()})
+        epoch = len(snapshots)
+        return {'flow': 4.0 - epoch, 'flow_uncond': 4.0 - epoch,
+                'assoc_error': .1, 'sample_marginal_error': .1 * epoch,
+                'sample_detection_error': .1 * epoch}
+
+    monkeypatch.setattr(training, 'validate', fake_validate)
+    config = {'flow_epochs': 3, 'learning_rate': .001, 'weight_decay': 0.,
+              'gradient_clip_norm': 1., 'early_stopping_patience': 0,
+              'flow_selection': 'sample_quality', 'flow_quality_interval': 1}
+    training.train_flow(model, validation.loader,
+                        MaskSampler(adult_metadata.schema, MaskingConfig()),
+                        torch.device('cpu'), config, validation)
+    assert any(not torch.equal(snapshots[0][k], snapshots[-1][k])
+               for k in snapshots[0] if k.startswith('flow.'))
+    for key, value in model.state_dict().items():
+        torch.testing.assert_close(value, snapshots[0][key], rtol=0, atol=0)
+
+
+def test_sample_quality_requires_its_reference(adult_frame, adult_metadata) -> None:
+    from tabjepa.train import train_flow
+
+    model, validation = _validation_pieces(adult_frame, adult_metadata, association_rows=0)
+    with pytest.raises(ValueError, match='sample_quality requires'):
+        train_flow(model, validation.loader, MaskSampler(adult_metadata.schema, MaskingConfig()),
+                   torch.device('cpu'), {'flow_epochs': 1, 'flow_selection': 'sample_quality'},
+                   validation)
+
+
+def test_sample_fidelity_penalizes_marginal_shift(adult_frame, adult_metadata) -> None:
+    from tabjepa.evaluation import sample_fidelity_metrics
+
+    unchanged = sample_fidelity_metrics(adult_frame, adult_frame, adult_metadata.schema, seed=7)
+    shifted = adult_frame.copy(deep=True)
+    for feature in adult_metadata.schema.features:
+        if feature.is_numeric:
+            shifted[feature.name] = shifted[feature.name] + 10000
+    changed = sample_fidelity_metrics(adult_frame, shifted, adult_metadata.schema, seed=7)
+    assert unchanged['sample_marginal_error'] == pytest.approx(0.)
+    assert changed['sample_marginal_error'] > unchanged['sample_marginal_error']
+    assert 0 <= changed['sample_detection_error'] <= 1

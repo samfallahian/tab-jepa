@@ -6,6 +6,7 @@ import argparse
 import math
 import time
 from collections.abc import Iterable
+from copy import deepcopy
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -22,14 +23,16 @@ from tabjepa.association import (
     retention,
     structured_pairs,
 )
-from tabjepa.checkpoint import save_checkpoint
+from tabjepa.checkpoint import load_checkpoint, save_checkpoint
 from tabjepa.config import load_config, project_path
 from tabjepa.data.csv_loader import load_csv_dataset
 from tabjepa.data.dataset import TabularTensorDataset
 from tabjepa.data.metadata import load_metadata
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.device import available_devices, resolve_device, seed_everything
+from tabjepa.evaluation import sample_fidelity_metrics
 from tabjepa.masking import MaskingConfig, MaskSampler
+from tabjepa.models.flow import ResidualFlow
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.relationships import learn_relationship_matrix
 from tabjepa.synthesis import synthesize
@@ -118,6 +121,7 @@ class AssociationReference:
     rows: int
     flow_steps: int
     refinement_rounds: int
+    quality_frame: pd.DataFrame | None = None
 
 
 @dataclass(frozen=True)
@@ -188,7 +192,8 @@ def _build_association_reference(
     pairs = structured_pairs(
         real_matrix, float(config.get("association_threshold", STRUCTURE_THRESHOLD))
     )
-    if not pairs:
+    quality = config.get("flow_selection", "loss") == "sample_quality"
+    if not pairs and not quality:
         return None
     return AssociationReference(
         preprocessor=preprocessor,
@@ -199,6 +204,7 @@ def _build_association_reference(
         refinement_rounds=int(
             config.get("association_refinement_rounds", sampling_rounds)
         ),
+        quality_frame=validation_frame.copy(deep=True) if quality else None,
     )
 
 
@@ -387,6 +393,19 @@ def _format_metrics(metrics: dict[str, float]) -> str:
     return " ".join(f"{name}={value:.4f}" for name, value in metrics.items())
 
 
+def _sample_quality_score(metrics: dict[str, float]) -> float:
+    """Equal-weight errors: marginals, detection and strong-pair associations.
+
+    Retention alone rewards neither marginal fidelity nor distinguishability.
+    Keep this score separate from latent MSE, whose scale changes during training.
+    """
+    values = [metrics[key] for key in
+              ("sample_marginal_error", "sample_detection_error", "assoc_error")]
+    if not all(math.isfinite(value) for value in values):
+        raise ValueError("sample-quality selection requires finite fidelity metrics")
+    return float(np.mean(values))
+
+
 def _average(metrics: list[dict[str, float]]) -> dict[str, float]:
     if not metrics:
         return {}
@@ -532,6 +551,17 @@ def train_flow(
     epochs = int(config["flow_epochs"])
     if epochs <= 0:
         return
+    selection = str(config.get("flow_selection", "loss"))
+    if selection not in {"loss", "sample_quality"}:
+        raise ValueError("flow_selection must be 'loss' or 'sample_quality'")
+    interval = int(config.get("flow_quality_interval", 10))
+    if interval <= 0:
+        raise ValueError("flow_quality_interval must be positive")
+    quality = selection == "sample_quality"
+    if quality and (validation.association is None
+                    or validation.association.quality_frame is None
+                    or validation.association.rows < 2):
+        raise ValueError("sample_quality requires association_rows >= 2 and a validation reference")
     _calibrate_flow_residuals(model, loader, device)
     model.jepa.eval()
     model.decoder.eval()
@@ -543,6 +573,7 @@ def train_flow(
     )
     schedule = _build_schedule(optimizer, max(1, epochs * len(loader)), config)
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
+    sample_best = _BestWeights(model, 0) if quality else None
     for epoch in range(1, epochs + 1):
         # ``validate`` puts the whole model in eval mode; only the flow returns to
         # training mode, so the backbone stays deterministic across every epoch.
@@ -559,13 +590,26 @@ def train_flow(
             optimizer.step()
             schedule.step()
             losses.append(float(loss.detach().cpu()))
-        metrics = validate(model, validation, device, sample_associations=True)
+        sample_now = not quality or epoch == 1 or epoch % interval == 0 or epoch == epochs
+        metrics = validate(model, validation, device, sample_associations=sample_now)
         # Weight both regimes equally: the flow serves conditional imputation and
         # unconditional synthesis, and the curriculum metric alone is dominated by
         # easy partially-observed rows. The association term is the flow's own product
         # and is weighted zero until it has been validated -- see ``_association_term``.
-        score = metrics["flow"] + metrics["flow_uncond"] + _association_term(metrics, config)
+        score = metrics["flow"] + metrics["flow_uncond"]
+        if not quality:
+            score += _association_term(metrics, config)
         exhausted = best.update(score, epoch)
+        if sample_best is not None:
+            if exhausted and not sample_now:
+                metrics.update(_association_metrics(
+                    model, validation.association, device, validation.noise_seed,
+                ))
+                sample_now = True
+            if sample_now:
+                sample_score = _sample_quality_score(metrics)
+                sample_best.update(sample_score, epoch)
+                _report_selection("flow_quality", epoch, epochs, sample_score, sample_best, optimizer)
         _report_selection("flow", epoch, epochs, score, best, optimizer)
         _report_epoch(
             "flow", epoch, epochs, started, {"flow": float(np.mean(losses))}, metrics
@@ -573,8 +617,10 @@ def train_flow(
         if exhausted:
             print(f"flow early stop epoch={epoch} best_epoch={best.best_epoch}")
             break
-    best.restore()
-    print(f"flow best_epoch={best.best_epoch} score={best.best_score:.4f}")
+    selected = sample_best if sample_best is not None else best
+    selected.restore()
+    print(f"flow loss_best_epoch={best.best_epoch} loss_best_score={best.best_score:.4f}")
+    print(f"flow best_epoch={selected.best_epoch} score={selected.best_score:.4f} selection={selection}")
 
 
 def train_joint(
@@ -723,10 +769,13 @@ def _association_metrics(
     frame = reference.preprocessor.inverse_transform(encoded)
     frame, _ = reference.preprocessor.reconstruct_derived(frame)
     candidate = association_matrix(frame, schema)
-    return {
+    metrics = {
         "assoc_error": mean_absolute_error(reference.real_matrix, candidate, reference.pairs),
         "assoc_retention": retention(reference.real_matrix, candidate, reference.pairs),
     }
+    if reference.quality_frame is not None:
+        metrics.update(sample_fidelity_metrics(reference.quality_frame, frame, schema, seed=seed))
+    return metrics
 
 
 @torch.no_grad()
@@ -938,10 +987,98 @@ def run(config: dict) -> Path:
     return checkpoint_path
 
 
+def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
+    """Retrain only the flow, preserving the fitted representation and exact splits.
+
+    Requires the original, unchanged CSV: older checkpoints store row indices
+    and row counts, but no source-content hash. Test rows are only exported.
+    """
+    source = Path(checkpoint).expanduser().resolve()
+    output_directory = project_path(config["output"]["directory"], config)
+    destination = output_directory / config["output"]["checkpoint_name"]
+    if destination.resolve() == source:
+        raise ValueError("flow-only training must use a different output checkpoint")
+    seed = int(config.get("seed", 17))
+    seed_everything(seed)
+    device = resolve_device(config.get("device", "auto"))
+    model, preprocessor, saved_config = load_checkpoint(source, device)
+    payload = torch.load(source, map_location="cpu", weights_only=False)
+    split = payload.get("split")
+    if split is None:
+        raise ValueError("flow-only training requires saved train/validation/test indices")
+    relationship = np.asarray(payload["relationship_matrix"], dtype=np.float32)
+    del payload
+    flow_keys = {
+        "flow_normalize_residuals",
+        "flow_residual_scale_floor", "flow_dropout", "flow_layers", "flow_solver",
+    }
+    model_config = deepcopy(saved_config["model"])
+    for key, value in config["model"].items():
+        if key in flow_keys:
+            model_config[key] = value
+        elif value != model_config.get(key):
+            raise ValueError(f"flow-only training cannot change model.{key}")
+    data = config["data"]
+    metadata = load_metadata(project_path(data["metadata_path"], config))
+    if metadata.schema.to_dict() != preprocessor.schema.to_dict():
+        raise ValueError("metadata must match the checkpoint schema")
+    csv_path = project_path(data["csv_path"], config)
+    frame = load_csv_dataset(csv_path, metadata)
+    if len(frame) != split.get("source_rows"):
+        raise ValueError("source CSV row count differs from the checkpoint")
+    indices = []
+    for name in ("train_indices", "validation_indices", "test_indices"):
+        selected = np.asarray(split.get(name, []))
+        if (selected.size == 0 or selected.ndim != 1 or selected.dtype.kind not in "iu"
+                or selected.min() < 0 or selected.max() >= len(frame)):
+            raise ValueError(f"checkpoint has invalid {name}")
+        indices.append(selected)
+    combined = np.concatenate(indices)
+    if len(np.unique(combined)) != len(combined):
+        raise ValueError("checkpoint split indices must be unique and disjoint")
+    train_frame, validation_frame, test_frame = [
+        frame.iloc[selected].reset_index(drop=True) for selected in indices
+    ]
+    train_loader = _loader(preprocessor.transform(train_frame), int(data["batch_size"]),
+                           True, int(data.get("num_workers", 0)))
+    validation_loader = _loader(preprocessor.transform(validation_frame), int(data["batch_size"]),
+                                False, int(data.get("num_workers", 0)))
+    mask_sampler = MaskSampler(metadata.schema, MaskingConfig(**config["masking"]), preprocessor)
+    output_config = deepcopy(config)
+    output_config["model"] = model_config
+    output_config["training"]["representation_epochs"] = 0
+    output_config["training"]["joint_epochs"] = 0
+    output_config["flow_source_checkpoint"] = str(source)
+    training = output_config["training"]
+    if int(training["flow_epochs"]) <= 0:
+        raise ValueError("flow-only training requires positive flow_epochs")
+    reference = _build_association_reference(
+        preprocessor, validation_frame, training,
+        int(config["sampling"].get("refinement_rounds", 0)),
+    )
+    validation = _build_validation_set(validation_loader, mask_sampler, seed, reference)
+    # Reset initialization and subsequent draws independently of checkpoint loading.
+    seed_everything(seed)
+    model.flow = ResidualFlow(model_config).to(device)
+    print(f"flow_only source={source} device={device} "
+          f"train_rows={len(train_frame)} validation_rows={len(validation_frame)} "
+          f"flow_epochs={training['flow_epochs']}")
+    train_flow(model, train_loader, mask_sampler, device, training, validation)
+    output_directory.mkdir(parents=True, exist_ok=True)
+    holdout_path = output_directory / "holdout.csv"
+    test_frame.to_csv(holdout_path, index=False)
+    updated_split = {**split, "holdout_csv": str(holdout_path), "source_csv": str(csv_path)}
+    save_checkpoint(destination, model, preprocessor, relationship, output_config, updated_split)
+    print(f"checkpoint={destination}")
+    return destination
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/adult.yaml")
     parser.add_argument("--csv-path", help="Override data.csv_path from the configuration")
+    parser.add_argument("--flow-from-checkpoint", help="Reuse a checkpoint's representation and splits; retrain only the flow")
+    parser.add_argument("--output-directory", help="Override output.directory")
     parser.add_argument(
         "--metadata-path", help="Override data.metadata_path from the configuration"
     )
@@ -951,7 +1088,13 @@ def main() -> None:
         config["data"]["csv_path"] = args.csv_path
     if args.metadata_path:
         config["data"]["metadata_path"] = args.metadata_path
-    run(config)
+    if args.output_directory:
+        config["output"]["directory"] = args.output_directory
+    source_checkpoint = args.flow_from_checkpoint or config.get("flow_source_checkpoint")
+    if source_checkpoint:
+        run_flow_from_checkpoint(config, project_path(source_checkpoint, config))
+    else:
+        run(config)
 
 
 if __name__ == "__main__":
