@@ -843,3 +843,39 @@ at .25 and uses faster EMA, while disabling joint training for an initial fixed-
 comparison. See [ENCODER_REVIEW_20260912.md](ENCODER_REVIEW_20260912.md) for results, costs,
 configuration choices, and limitations. These architecture/config choices require training
 new checkpoints; the logistic tail sampling fix also works with existing checkpoints.
+
+Flow candidates (2026-09-12): `configs/{california_housing,magic_gamma}-flow.yaml`
+raise `training.flow_epochs` from 120 to 240 while retaining the encoder config's
+model, loss, learning rate, batch size, and sampling settings. Existing dataset
+defaults remain unchanged. This is an experiment, not a demonstrated improvement.
+
+Use `tabjepa-train --config configs/magic_gamma-flow.yaml --flow-from-checkpoint
+artifacts/magic-gamma-encoder/checkpoint.pt` on the machine with the latest encoder
+checkpoint. This trains a fresh flow, preserves the representation/preprocessor and
+saved splits, and skips representation/joint training. `--output-directory` supplies
+a distinct destination for control runs. Source and destination checkpoints must
+differ. The source CSV must retain its original content and row order. The learning
+rate schedule restarts over the new budget; this is not optimizer continuation.
+See [FLOW_REVIEW_20260912.md](FLOW_REVIEW_20260912.md) for paired control/candidate
+commands, rejected loss experiments, and evaluation criteria.
+
+Generated-fidelity selection (2026-09-13): `configs/*-quality.yaml` use
+`training.flow_selection: sample_quality` (default `loss`) and
+`flow_quality_interval: 10` (positive integer). Loss controls early stopping;
+validation-generated marginal, detection, and strong-pair association errors
+select the saved flow checkpoint. These configs match diagnostic sampling to the
+128-step/two-refinement production sampler. `association_rows` must be at least 2.
+
+Top-level `flow_source_checkpoint` makes `tabjepa-train --config ...` invoke
+flow-only training automatically; `--flow-from-checkpoint` overrides that source.
+Use `scripts/run_benchmarks.sh --datasets california_housing,magic_gamma
+--config-suffix quality --fail-fast` to run the complete candidate workflow.
+The runner now supports `--stage postprocess` (sample + evaluate, never train),
+`--config-suffix NAME` (select configs without editing its table), and
+`--refinement-rounds N` (sampling override, including zero).
+See [FLOW_REVIEW_20260913.md](FLOW_REVIEW_20260913.md) for the evidence and commands.
+
+The benchmark runner passes configured `flow_source_checkpoint` explicitly to
+training and checks required source files for every selected dataset before starting
+training. It uses `output.checkpoint_name` for sampling and checkpoint-aware evaluation.
+Dry runs only print commands and do not create, truncate, or delete run artifacts.
