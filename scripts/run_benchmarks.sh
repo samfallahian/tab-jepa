@@ -39,6 +39,7 @@ set -Eeuo pipefail
 # Disease (212 real training rows). Read `utility_relative` on that dataset with
 # that in mind, or re-sample it with `--rows 212`.
 # ---------------------------------------------------------------------------
+# Standard configs contain the current recipe; no --config-suffix is needed.
 DATASET_TABLE=(
   "adult|configs/adult.yaml|20000"
   "california_housing|configs/california_housing.yaml|20000"
@@ -283,7 +284,11 @@ for name in "${ORDER[@]}"; do
   fi
   [[ -n "$ROWS_OVERRIDE" ]] && rows="$ROWS_OVERRIDE"
 
-  [[ -f "$config" ]] || { echo "Missing config: $config" >&2; exit 1; }
+  if [[ ! -f "$config" ]]; then
+    echo "Missing config: $config" >&2
+    [[ -n "$CONFIG_SUFFIX" ]] && echo "Supplied configs use standard dataset names; omit --config-suffix unless using a custom variant." >&2
+    exit 1
+  fi
   if ! fields="$(read_config "$config")"; then
     echo "Could not read $config" >&2; exit 1
   fi
