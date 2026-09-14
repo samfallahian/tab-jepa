@@ -279,7 +279,7 @@ generative models rather than to be numerous.
 | [`creditcard_fraud`](metadata/creditcard_fraud.yaml) | 284,807 | 30 | 0 | scale and a 0.172% minority class |
 
 ```bash
-# Cheap correctness check first -- proves ingestion, all three stages, and sampling.
+# Cheap correctness check first -- exercises representation, flow and sampling.
 tabjepa-train --config configs/bank_marketing-smoke.yaml
 
 # Then the real run.
@@ -316,7 +316,7 @@ artifacts/runs/<timestamp>/
 ```
 
 Checkpoints stay in each config's own `output.directory`, so `--skip-existing`
-resumes without retraining and deleting a run directory costs nothing. Generation is
+reuses any existing checkpoint at that destination without retraining; it does not resume optimizer state. Deleting a run directory leaves checkpoints in place. Generation is
 scored at 20,000 rows per dataset (50,000 for Credit Card Fraud, whose 0.172%
 positive rate leaves too few frauds in a smaller sample); `--rows` overrides.
 `--stage evaluate` re-scores existing synthetic CSVs, which is the cheap fix when
@@ -335,11 +335,19 @@ reasons are recorded in the corresponding metadata `notes`:
   first transaction, so it encodes the file's row order rather than a property of the
   transaction, and one row is supposed to be one independently generated record.
 
-Read each config's comments before changing it. The per-dataset choices that differ
-from `configs/adult.yaml` — `heart_disease` turning the association diagnostic off at
-45 validation rows, `creditcard_fraud` narrowing the model for throughput,
-`creditcard_fraud.yaml`'s metadata declaring no relationship groups for its 28
-anonymous components — each carry their reasoning inline.
+All seven standard configs now contain the September 13 quality-run recipe:
+60 representation epochs, 240 flow epochs, no joint training, normalized residuals,
+clean reconstruction weight 0.25, independent transformer initialization, and
+validation sample-quality checkpoint selection. Dataset-specific split fractions,
+batch sizes and relationship neighborhoods are retained. This is a common starting
+point for cross-dataset experiments, not a claim that every dataset is tuned.
+
+The `-encoder`, `-flow`, and `-quality` experimental YAML files have been removed.
+Use `scripts/run_benchmarks.sh --fail-fast` for all seven datasets, with no config
+suffix. Use `--smoke` for the reduced versions. Standard configs train from scratch
+and require no saved encoder. Omit `--skip-existing` on the first run with the new
+settings so old checkpoints are not silently reused. Existing checkpoint artifacts
+are not removed by the config cleanup.
 
 The convention these metadata files follow for nulls and sentinel tokens is
 documented in
