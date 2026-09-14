@@ -682,7 +682,7 @@ def test_flow_only_reuses_representation_and_split(
     config['data']['csv_path'] = str(source_csv)
     config['device'] = 'cpu'
     config['model'] = _model_config()
-    config['training'].update(flow_epochs=1, association_rows=0, flow_selection='loss')
+    config['training'].update(flow_epochs=1, association_rows=0, flow_selection='loss', flow_ema_decay=0., seed=123)
     config['output']['directory'] = str(tmp_path / 'candidate')
     indices = {'train_indices': [0, 1, 2, 3, 4], 'validation_indices': [5, 6],
                'test_indices': [7], 'source_rows': len(adult_frame), 'seed': 17}
@@ -763,3 +763,73 @@ def test_sample_fidelity_penalizes_marginal_shift(adult_frame, adult_metadata) -
     assert unchanged['sample_marginal_error'] == pytest.approx(0.)
     assert changed['sample_marginal_error'] > unchanged['sample_marginal_error']
     assert 0 <= changed['sample_detection_error'] <= 1
+
+
+def test_flow_average_preserves_calibration_and_has_no_gradients():
+    from copy import deepcopy
+
+    from tabjepa.train import _update_flow_average
+    flow = ResidualFlow({**_model_config(), 'flow_normalize_residuals': True})
+    flow.set_residual_statistics(torch.ones(2, 32), torch.ones(2, 32))
+    average = deepcopy(flow).requires_grad_(False)
+    before = next(average.parameters()).clone()
+    with torch.no_grad():
+        next(flow.parameters()).add_(2.)
+        flow.residual_scale.fill_(3.)
+    _update_flow_average(average, flow, .75)
+    torch.testing.assert_close(next(average.parameters()), before + .5)
+    torch.testing.assert_close(average.residual_scale, flow.residual_scale)
+    assert all(p.grad is None and not p.requires_grad for p in average.parameters())
+
+
+@pytest.mark.parametrize('ema_wins', [False, True])
+def test_raw_and_averaged_flow_compete_without_changing_optimizer_target(
+    adult_frame, adult_metadata, monkeypatch, ema_wins,
+):
+    import tabjepa.train as training
+    model, validation = _validation_pieces(
+        adult_frame, adult_metadata, association_rows=8,
+        association_threshold=0., flow_selection='sample_quality')
+    raw = model.flow
+    snapshots = []
+
+    def validate(model, *args, **kwargs):
+        assert model.flow is raw
+        snapshots.append({k: v.clone() for k, v in raw.state_dict().items()})
+        return {'flow': 1., 'flow_uncond': 1., 'assoc_error': .2,
+                'sample_marginal_error': .2, 'sample_detection_error': .2}
+
+    averages = []
+
+    def metrics(model, *args):
+        assert model.flow is not raw
+        averages.append({k: v.clone() for k, v in model.flow.state_dict().items()})
+        value = .1 if ema_wins else .3
+        return {'assoc_error': value, 'sample_marginal_error': value,
+                'sample_detection_error': value}
+
+    monkeypatch.setattr(training, 'validate', validate)
+    monkeypatch.setattr(training, '_association_metrics', metrics)
+    training.train_flow(model, validation.loader,
+                        MaskSampler(adult_metadata.schema, MaskingConfig()), torch.device('cpu'),
+                        {'flow_epochs': 2, 'flow_selection': 'sample_quality',
+                         'flow_quality_interval': 1, 'flow_ema_decay': .99,
+                         'learning_rate': .001, 'weight_decay': 0., 'gradient_clip_norm': 1.},
+                        validation)
+    assert model.flow is raw
+    expected = averages[0] if ema_wins else snapshots[0]
+    for k, v in raw.state_dict().items():
+        torch.testing.assert_close(v, expected[k], rtol=0, atol=0)
+
+
+def test_training_seed_cli_preserves_split_seed(monkeypatch):
+    import sys
+
+    import tabjepa.train as training
+    seen = []
+    monkeypatch.setattr(sys, 'argv', ['tabjepa-train', '--config', 'configs/adult-smoke.yaml',
+                                      '--training-seed', '123'])
+    monkeypatch.setattr(training, 'run', seen.append)
+    training.main()
+    assert seen[0]['seed'] == 17
+    assert seen[0]['training']['seed'] == 123

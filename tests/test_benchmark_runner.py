@@ -149,3 +149,16 @@ def test_evaluation_retry_keeps_quality_suffix(runner):
                  if 'scripts/run_benchmarks.sh --datasets' in line)
     assert '--config-suffix quality' in retry
     assert '--stage evaluate' in retry
+
+
+def test_training_seed_override_is_separate_and_configs_are_saved(runner):
+    root, run = runner
+    result = run('--training-seed', '123', '--seed', '17', '--out', str(root / 'output'))
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name, args in calls(root):
+        if name == 'tabjepa-train':
+            assert args[args.index('--training-seed') + 1] == '123'
+        else:
+            assert args[args.index('--seed') + 1] == '17'
+    assert 'training_seed=123' in (root / 'output/run.env').read_text()
+    assert (root / 'output/configs/magic_gamma.yaml').exists()

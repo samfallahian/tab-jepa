@@ -152,3 +152,13 @@ def test_regression_target_runs_train_on_candidate_utility() -> None:
     assert report.utility["status"] == "ok"
     assert report.utility["task"] == "regression"
     assert report.utility["candidate_train_r2"] > 0.99
+
+
+def test_classification_report_exposes_minority_counts_and_recall(evaluation_frame, evaluation_schema):
+    candidate = pd.concat([evaluation_frame[evaluation_frame.outcome == 'no'],
+                           evaluation_frame[evaluation_frame.outcome == 'yes'].head(1)])
+    utility = evaluate_data(evaluation_frame, candidate, evaluation_schema).utility
+    assert utility['candidate_target_counts']['yes'] == 1
+    assert utility['real_target_counts']['yes'] > 1
+    assert sum(x['test_support'] for x in utility['per_class'].values()) == utility['test_rows']
+    assert 0 <= utility['per_class']['yes']['candidate_recall'] <= 1
