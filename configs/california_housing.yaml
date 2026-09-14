@@ -1,125 +1,69 @@
-# California Housing: 20,640 block groups, 10 modeled columns, 9 of them numeric.
-#
-# The numeric-heavy counterpart to Adult. Its distinctive features are two censored
-# columns (median_house_value at 500001, housing_median_age at 52) and four
-# block-size totals that move together, so this is the dataset to watch the
-# mixture-of-logistics head and association retention on.
+# Current benchmark recipe promoted from the September 13 quality experiments.
+# Trains representation then frozen-backbone flow; no source checkpoint required.
+# Dataset paths, split fractions, batch size and relationship_top_k stay dataset-specific.
 seed: 17
 device: auto
-
 data:
   csv_path: data/california_housing.csv
   metadata_path: metadata/california_housing.yaml
-  # Same three-way split as configs/adult.yaml: validation drives early stopping and
-  # best-epoch restore, so its numbers are optimistically biased, and the test split
-  # written to holdout.csv is never touched during training.
-  validation_fraction: 0.10
-  test_fraction: 0.10
+  validation_fraction: 0.1
+  test_fraction: 0.1
   batch_size: 256
   num_workers: 0
-  # Only 10 modeled columns here, and the largest metadata group has 3 members, so
-  # the 0.25 same-group floor cannot crowd out learned associations the way it could
-  # on Adult's 5-member groups. 4 keeps the graph selective.
   relationship_top_k: 4
-
 model:
-  # Fit latent units on training rows before flow optimization.
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
-  # The 20260909 run regressed; disable the unproven clean reconstruction term.
-  clean_reconstruction_weight: 0.0
-  # Second-order integration; two velocity evaluations per step.
+  clean_reconstruction_weight: 0.25
   flow_solver: heun
-  # Unchanged from configs/adult.yaml so the two runs are comparable. 10 columns
-  # instead of 15 makes the flow 1920-dimensional rather than 2880.
   embedding_dim: 192
   context_layers: 6
   predictor_layers: 3
   flow_layers: 6
   attention_heads: 6
   feedforward_multiplier: 4
-  dropout: 0.10
+  dropout: 0.1
   numerical_rbf_bins: 32
-  # 5 is the reference value, kept for comparability, but this is the dataset most
-  # likely to want more: median_house_value has a genuine spike at its censoring
-  # point plus a broad body, and housing_median_age is uniform-ish with a spike at
-  # 52. If generated output misses either spike, raise this to 7 before touching
-  # anything else.
   continuous_mixture_components: 5
   relationship_bias_strength: 1.0
-
+  separate_decoder_heads: false
+  independent_transformer_init: true
 masking:
-  # Identical to configs/adult.yaml, including the 0.30 all-mask rate. The reason
-  # holds here too: `tabjepa-sample` runs fully unconditional, so a tenth of steps
-  # matching that regime under-trains the empty-context path the sampler uses.
-  all_mask_probability: 0.30
-  single_target_probability: 0.10
-  group_mask_probability: 0.10
+  all_mask_probability: 0.3
+  single_target_probability: 0.1
+  group_mask_probability: 0.1
   rare_target_probability: 0.05
-  minimum_random_mask_rate: 0.10
-  maximum_random_mask_rate: 1.00
-
+  minimum_random_mask_rate: 0.1
+  maximum_random_mask_rate: 1.0
 training:
-  representation_epochs: 40
-  # Previous runs selected the last flow epoch; allow a longer optimization budget.
-  flow_epochs: 120
-  joint_epochs: 30
+  flow_selection: sample_quality
+  flow_quality_interval: 10
+  representation_epochs: 60
+  flow_epochs: 240
+  joint_epochs: 0
   learning_rate: 0.0003
-  joint_learning_rate: 0.00003
+  joint_learning_rate: 3.0e-05
   weight_decay: 0.01
   gradient_clip_norm: 1.0
   warmup_fraction: 0.03
   min_lr_fraction: 0.05
-  early_stopping_patience: 5
-  ema_start: 0.996
-  ema_end: 0.9999
+  early_stopping_patience: 8
+  ema_start: 0.99
+  ema_end: 0.999
   lambda_jepa: 1.0
   lambda_decode: 1.0
   lambda_decode_numeric: 1.0
   lambda_decode_categorical: 1.0
-  # One nullable column of ten (total_bedrooms, 1.0% missing), and the missingness
-  # head trains only on nullable columns, so `missing` is a single-column metric here
-  # and will read on a very different scale from Adult's three-column average.
   lambda_missing: 0.5
-  # metadata/california_housing.yaml declares no cross-column constraints -- the
-  # candidates are inequalities the engine does not implement. `constraint_penalty`
-  # returns a zero with no gradient when the constraint list is empty
-  # (src/tabjepa/models/decoders.py:450), so this is set to 0.0 to say so rather than
-  # to weight a term that cannot fire.
   lambda_constraint: 0.0
   lambda_flow: 1.0
-  # Per-epoch association diagnostic, measured against the validation split. 20,640
-  # rows is comfortably above the 2,000-row estimator's own noise floor of 0.0098.
   association_rows: 2000
-  association_flow_steps: 32
+  association_flow_steps: 128
   association_refinement_rounds: 2
-  # Left at 0.0 deliberately. On Adult this was armed only after run 8 showed
-  # `assoc_error` rising across the joint stage while every reconstruction metric
-  # improved -- selection actively picking a worse-structured epoch. That evidence is
-  # dataset-specific and does not exist yet here. Arm it if the first run's log shows
-  # the same disagreement; until then the diagnostic is measured but not selected on,
-  # which keeps this a clean baseline.
   lambda_association: 0.0
-
 sampling:
-  # The knee measured on Adult: 32 -> 128 -> 512 steps moved association retention
-  # 51.5% -> 58.0% -> 59.6% while utility drifted down by 512. Euler error is a
-  # property of the flow dimension, not of the dataset, so 128 is the right starting
-  # point. Sampling is cheap relative to training; re-sweep with `--flow-steps`.
   flow_steps: 128
-  # Two rounds of iterative refinement decoding. On Adult this bought +13.1 points of
-  # association retention for -0.0035 univariate fidelity, and the mechanism -- each
-  # generated cell re-drawn conditioned on concrete values for the rest of its row
-  # instead of independently -- is architectural rather than Adult-specific. It is
-  # still unverified *here*, and it costs nothing to check on a fixed checkpoint:
-  #
-  #   for r in 0 2 4; do tabjepa-sample --checkpoint artifacts/california-housing/checkpoint.pt \
-  #     --rows 20000 --refinement-rounds $r --output outputs/ch-r$r.csv; done
-  #
-  # Guard the sweep on univariate fidelity, not just retention -- that guard is what
-  # caught the derived-placeholder bug on Adult.
   refinement_rounds: 2
-
 output:
   directory: artifacts/california-housing
   checkpoint_name: checkpoint.pt

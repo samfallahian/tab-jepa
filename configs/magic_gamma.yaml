@@ -1,36 +1,20 @@
-# MAGIC Gamma Telescope: 19,020 air showers, 11 modeled columns.
-#
-# Ten continuous physical measurements and one binary label. Nothing else: no
-# missingness, no sentinel tokens, no ordinals, no constraints, no high-cardinality
-# vocabularies. That makes it the cleanest available test of the numerical path in
-# isolation -- the mixture-of-logistics head, the quantile and signed-log1p
-# transforms, and the flow -- with none of the categorical or missing-value machinery
-# able to confound the result.
-#
-# If a numeric-decoder change helps anywhere, it should show up here first and most
-# clearly. If it helps on Adult but not here, suspect the categorical interaction.
+# Current benchmark recipe promoted from the September 13 quality experiments.
+# Trains representation then frozen-backbone flow; no source checkpoint required.
+# Dataset paths, split fractions, batch size and relationship_top_k stay dataset-specific.
 seed: 17
 device: auto
-
 data:
   csv_path: data/MAGIC_Gamma_Telescope.csv
   metadata_path: metadata/magic_gamma.yaml
-  validation_fraction: 0.10
-  test_fraction: 0.10
+  validation_fraction: 0.1
+  test_fraction: 0.1
   batch_size: 256
   num_workers: 0
-  # 11 modeled columns in four 2-3 member physics groups. 4 keeps the graph selective
-  # while still admitting the cross-group couplings (Fsize sits in both
-  # `shower_shape` and `intensity`, which is where the real structure is).
   relationship_top_k: 4
-
 model:
-  # Fit latent units on training rows before flow optimization.
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
-  # The 20260909 run regressed; disable the unproven clean reconstruction term.
-  clean_reconstruction_weight: 0.0
-  # Second-order integration; two velocity evaluations per step.
+  clean_reconstruction_weight: 0.25
   flow_solver: heun
   embedding_dim: 192
   context_layers: 6
@@ -38,70 +22,48 @@ model:
   flow_layers: 6
   attention_heads: 6
   feedforward_multiplier: 4
-  dropout: 0.10
+  dropout: 0.1
   numerical_rbf_bins: 32
-  # 5, the reference value, and the first thing to sweep on this dataset. Ten
-  # continuous columns is the most numeric-heavy table here, several are visibly
-  # bimodal by class (Falpha especially -- gammas concentrate near 0 degrees while
-  # hadrons are roughly uniform), and unconditional generation has to cover both
-  # modes from one mixture. If the Falpha marginal comes out unimodal, raise this
-  # before changing anything else.
   continuous_mixture_components: 5
   relationship_bias_strength: 1.0
-
+  separate_decoder_heads: false
+  independent_transformer_init: true
 masking:
-  all_mask_probability: 0.30
-  single_target_probability: 0.10
-  group_mask_probability: 0.10
+  all_mask_probability: 0.3
+  single_target_probability: 0.1
+  group_mask_probability: 0.1
   rare_target_probability: 0.05
-  minimum_random_mask_rate: 0.10
-  maximum_random_mask_rate: 1.00
-
+  minimum_random_mask_rate: 0.1
+  maximum_random_mask_rate: 1.0
 training:
-  representation_epochs: 40
-  # Previous runs selected the last flow epoch; allow a longer optimization budget.
-  flow_epochs: 120
-  joint_epochs: 30
+  flow_selection: sample_quality
+  flow_quality_interval: 10
+  representation_epochs: 60
+  flow_epochs: 240
+  joint_epochs: 0
   learning_rate: 0.0003
-  joint_learning_rate: 0.00003
+  joint_learning_rate: 3.0e-05
   weight_decay: 0.01
   gradient_clip_norm: 1.0
   warmup_fraction: 0.03
   min_lr_fraction: 0.05
-  early_stopping_patience: 5
-  ema_start: 0.996
-  ema_end: 0.9999
+  early_stopping_patience: 8
+  ema_start: 0.99
+  ema_end: 0.999
   lambda_jepa: 1.0
   lambda_decode: 1.0
-  # Ten of eleven columns go to the numeric head and one to the categorical head, so
-  # the pooled `lambda_decode` would be almost entirely numeric anyway. Reported
-  # separately, as everywhere else, because they still fail differently -- and note
-  # that `decode_categorical` here is a single column's cross-entropy, so it is not
-  # comparable in magnitude to the same metric on Adult or Bank.
   lambda_decode_numeric: 1.0
   lambda_decode_categorical: 1.0
-  # No nullable columns, so this term is identically zero for the whole run
-  # (src/tabjepa/models/decoders.py:369). Left at the reference value; inert.
   lambda_missing: 0.5
-  # No cross-column constraints. Fconc1 <= Fconc holds in every row of the real table
-  # and would be the natural rule to declare, but the engine implements only
-  # `derived_mapping` and `conditional_missing`, not inequalities. Worth checking
-  # explicitly in generated output -- it is a physical identity, so violations are
-  # unambiguously wrong in a way most fidelity metrics will not surface.
   lambda_constraint: 0.0
   lambda_flow: 1.0
   association_rows: 2000
-  association_flow_steps: 32
+  association_flow_steps: 128
   association_refinement_rounds: 2
-  # 0.0 for the first run. Note that association measures behave differently on an
-  # all-numeric table than on Adult's mixed one, so this dataset's arming decision
-  # needs its own evidence more than the others do.
   lambda_association: 0.0
-
 sampling:
   flow_steps: 128
   refinement_rounds: 2
-
 output:
   directory: artifacts/magic-gamma
   checkpoint_name: checkpoint.pt

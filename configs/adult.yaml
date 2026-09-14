@@ -1,28 +1,20 @@
+# Current benchmark recipe promoted from the September 13 quality experiments.
+# Trains representation then frozen-backbone flow; no source checkpoint required.
+# Dataset paths, split fractions, batch size and relationship_top_k stay dataset-specific.
 seed: 17
 device: auto
-
 data:
   csv_path: data/adults.csv
   metadata_path: metadata/adult.yaml
-  # Validation drives early stopping and best-epoch restore, so numbers computed on
-  # it are optimistically biased. The test split is never touched during training and
-  # is what artifacts/adult/holdout.csv contains. At a fixed seed the test rows are
-  # exactly the rows the old two-way split used for validation, so evaluation numbers
-  # remain comparable across this change.
-  validation_fraction: 0.10
-  test_fraction: 0.10
+  validation_fraction: 0.1
+  test_fraction: 0.1
   batch_size: 256
   num_workers: 0
-  # Raised from 5 alongside the wider relationship_groups in metadata/adult.yaml.
-  # Same-group pairs get a 0.25 floor in the learned matrix, and with 5-member
-  # groups those floors would otherwise crowd genuinely learned associations out
-  # of each column's top-k.
   relationship_top_k: 6
-
 model:
-  # The 20260909 run regressed; disable the unproven clean reconstruction term.
-  clean_reconstruction_weight: 0.0
-  # Second-order integration; two velocity evaluations per step.
+  flow_normalize_residuals: true
+  flow_residual_scale_floor: 0.05
+  clean_reconstruction_weight: 0.25
   flow_solver: heun
   embedding_dim: 192
   context_layers: 6
@@ -30,124 +22,48 @@ model:
   flow_layers: 6
   attention_heads: 6
   feedforward_multiplier: 4
-  dropout: 0.10
+  dropout: 0.1
   numerical_rbf_bins: 32
   continuous_mixture_components: 5
   relationship_bias_strength: 1.0
-
+  separate_decoder_heads: false
+  independent_transformer_init: true
 masking:
-  # `tabjepa-sample` runs 100% unconditional -- every column generated from no
-  # context. At all_mask_probability 0.10 only a tenth of training steps matched
-  # that regime, and the 2026-08-16 run showed the cost: across 27 column pairs
-  # with a real association above 0.2, synthetic data retained only 52% of the
-  # association strength (race x native-country collapsed 0.409 -> 0.015). The
-  # model leaned on observed context to carry correlations it was never forced to
-  # generate. Raising this trains the flow on the deployment distribution.
-  all_mask_probability: 0.30
-  single_target_probability: 0.10
-  group_mask_probability: 0.10
+  all_mask_probability: 0.3
+  single_target_probability: 0.1
+  group_mask_probability: 0.1
   rare_target_probability: 0.05
-  minimum_random_mask_rate: 0.10
-  maximum_random_mask_rate: 1.00
-
+  minimum_random_mask_rate: 0.1
+  maximum_random_mask_rate: 1.0
 training:
-  # Every stage of the 2026-08-16 run ended on its own best epoch (29/30, 30/30,
-  # 5/5), so all three were still improving when they ran out of budget. Early
-  # stopping will cut them back if these are now too generous.
-  representation_epochs: 40
-  flow_epochs: 60
-  joint_epochs: 30
+  flow_selection: sample_quality
+  flow_quality_interval: 10
+  representation_epochs: 60
+  flow_epochs: 240
+  joint_epochs: 0
   learning_rate: 0.0003
-  joint_learning_rate: 0.00003
+  joint_learning_rate: 3.0e-05
   weight_decay: 0.01
   gradient_clip_norm: 1.0
-  # Linear warmup then cosine decay, applied independently within each stage.
   warmup_fraction: 0.03
   min_lr_fraction: 0.05
-  # Epochs without validation improvement before a stage stops; 0 disables.
-  early_stopping_patience: 5
-  ema_start: 0.996
-  ema_end: 0.9999
+  early_stopping_patience: 8
+  ema_start: 0.99
+  ema_end: 0.999
   lambda_jepa: 1.0
   lambda_decode: 1.0
-  # The numeric head evaluates a discretized, truncated probability now, so its
-  # loss is non-negative and in nats like the categorical cross-entropy; equal
-  # weights are meaningful for the first time. They are reported and weighted
-  # separately because they fail differently: the numeric term carries the
-  # tie/spike problem (hours-per-week is 46.7% forties in the real data), the
-  # categorical term carries the rare-category tail. Both default to
-  # lambda_decode; the total decode weight is their sum.
   lambda_decode_numeric: 1.0
   lambda_decode_categorical: 1.0
-  # The missingness head is now trained only on nullable columns (3 of Adult's 15), so
-  # the `missing` metric reads roughly five times larger than in runs 1-5 for the same
-  # model quality -- the dilution from twelve columns whose target was trivially zero
-  # is gone. Absolute values are not comparable across that change.
   lambda_missing: 0.5
-  # Was 0.0, so the penalty was computed every step and multiplied away. It read
-  # ~0.001 under the training curriculum yet 53% of the 20k sampled rows needed
-  # `education_matches_education_num` repaired -- the penalty was measured with
-  # real context available, the sampler has none. Turning it on gives the heads a
-  # direct gradient toward mutually consistent predictions.
-  lambda_constraint: 0.5
+  lambda_constraint: 0.0
   lambda_flow: 1.0
-  # Every other validation number is per-cell reconstruction, so selection could not see
-  # joint structure -- which has been the binding constraint on quality for five runs. In
-  # run 7 every selected-on metric improved while sampled association retention fell 4.8
-  # points, eight standard deviations of sampling noise. These sample a small batch each
-  # epoch and score its association matrix against the validation split's, giving
-  # `assoc_error` and `assoc_retention` in the log.
-  #
-  # Cost: (association_refinement_rounds + 1) flow integrations per epoch, which is why
-  # the row count and step count are far below the 20,000 rows at 128 steps a real
-  # evaluation uses. The level is therefore not comparable to
-  # `scripts/association_retention.py`; the trend across epochs is.
-  # Set association_rows: 0 to turn the diagnostic off.
   association_rows: 2000
-  association_flow_steps: 32
-  # Match the sampler, or the diagnostic measures a configuration nobody ships:
-  # refinement moved the sampled association error from 0.126 to 0.079 on run 8's
-  # checkpoint. Each round is another flow integration per epoch; defaults to
-  # sampling.refinement_rounds when unset.
+  association_flow_steps: 128
   association_refinement_rounds: 2
-  # Weight of `assoc_error` in best-epoch selection. **Armed** on run 8's evidence: across
-  # its joint stage assoc_error rose 0.1411 -> 0.1472 and assoc_retention fell 58.3% ->
-  # 56.4% while decode_numeric_uncond and flow_uncond both improved, so selection picked
-  # best_epoch=26 over an epoch 1 with better joint structure. That is the disagreement
-  # this term exists to break. Deliberately small -- roughly 2% of the score at the
-  # current magnitude -- so a wrong proxy costs a tie-break rather than a run. Set to 0.0
-  # to go back to reconstruction-only selection.
-  lambda_association: 1.0
-
+  lambda_association: 0.0
 sampling:
-  # Raised from 32 on measured evidence, not intuition. Sweeping the same
-  # checkpoint at 32/128/512 steps moved association retention 51.5% -> 58.0% ->
-  # 59.6%, detection roc_auc 0.6025 -> 0.5855 -> 0.5821, and univariate fidelity
-  # 0.952 -> 0.956 -> 0.957. Euler integration error was suppressing exactly the
-  # off-diagonal structure correlations live in, and it also under-disperses the
-  # marginals (the income minority class went 16.7% -> 18.2% against a real
-  # 24.1%). Returns flatten after 128 and train-on-synthetic utility drifts down
-  # slightly by 512, so 128 is the knee. Sampling is cheap relative to training.
   flow_steps: 128
-  # Re-decode the generated cells in N passes, each conditioned on the values the other
-  # passes produced. Raised from 0 on measured evidence, on one fixed checkpoint with the
-  # guard metrics checked -- the same bar flow_steps had to clear:
-  #
-  #   rounds |  retention | univariate | roc_auc | utility | overall
-  #        0 |      62.3% |     0.9638 |  0.5940 |  0.9701 |  0.9286
-  #        2 |      75.4% |     0.9603 |  0.5936 |  0.9720 |  0.9326
-  #        4 |      75.7% |     0.9596 |  0.5893 |  0.9687 |  0.9349
-  #
-  # +13.1 points of association retention against a sampling noise band of ±1.1%, for
-  # -0.0035 of univariate fidelity, with detection and utility flat. Two rounds is the
-  # knee: four buys 0.3 points of retention -- inside the noise band -- for two more flow
-  # integrations. Cost is (rounds + 1) integrations per sample.
-  #
-  # The first attempt at this measured far worse because of a bug, not the method: an
-  # un-drawn derived cell was being fed back as observed context (see item 23). If you
-  # change either refinement or derived-column handling, re-read that entry first.
   refinement_rounds: 2
-
 output:
   directory: artifacts/adult
   checkpoint_name: checkpoint.pt

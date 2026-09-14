@@ -1,116 +1,69 @@
-# Heart Disease (Cleveland): 302 patients, 14 modeled columns.
-#
-# The low-data stress test, and by far the smallest table here -- two orders of
-# magnitude below Adult. Almost every parameter below differs from
-# configs/adult.yaml for that one reason, so read this config as a deliberately
-# different regime rather than as a variation on the reference.
-#
-# Do not read fidelity scores from this dataset as evidence about the model. With
-# ~211 training rows, run-to-run variance will dominate any effect worth measuring,
-# and the interesting question is whether training is stable at all.
+# Current benchmark recipe promoted from the September 13 quality experiments.
+# Trains representation then frozen-backbone flow; no source checkpoint required.
+# Dataset paths, split fractions, batch size and relationship_top_k stay dataset-specific.
 seed: 17
 device: auto
-
 data:
-  # The deduplicated file, not data/heart_disease.csv. The 1,025-row version is an
-  # oversampled copy in which 723 rows are exact duplicates, so a random split puts
-  # identical patients on both sides and `tabjepa-evaluate --real` refuses it at its
-  # 1% overlap guard. See the notes in metadata/heart_disease.yaml.
   csv_path: data/heart_disease_cleveland.csv
   metadata_path: metadata/heart_disease.yaml
-  # 0.15 rather than 0.10: at 302 rows a 10% split is 30 rows, which is too few to
-  # early-stop on. 0.15/0.15 gives 45 validation, 45 test, 212 train. Still small --
-  # treat the validation curve as noisy and lean on the patience setting below.
   validation_fraction: 0.15
   test_fraction: 0.15
-  # 212 training rows at batch 32 is ~7 optimizer steps per epoch, which is why the
-  # epoch counts further down are an order of magnitude larger than Adult's. A larger
-  # batch would leave 2-3 steps per epoch and make the LR schedule meaningless.
   batch_size: 32
   num_workers: 0
   relationship_top_k: 4
-
 model:
-  # The 20260909 run regressed; disable the unproven clean reconstruction term.
-  clean_reconstruction_weight: 0.0
-  # Second-order integration; two velocity evaluations per step.
+  flow_normalize_residuals: true
+  flow_residual_scale_floor: 0.05
+  clean_reconstruction_weight: 0.25
   flow_solver: heun
-  # Roughly a quarter of Adult's parameter count. 192 dimensions over 14 columns is a
-  # 2688-dimensional flow fitted from 212 rows, which is not a defensible ratio; 96
-  # keeps it to 1344. Still generous, but the alternative is a model that memorises.
-  #
-  # 96 is divisible by 6, which the attention head count requires.
-  embedding_dim: 96
-  context_layers: 3
-  predictor_layers: 2
-  flow_layers: 3
-  feedforward_multiplier: 2
+  embedding_dim: 192
+  context_layers: 6
+  predictor_layers: 3
+  flow_layers: 6
   attention_heads: 6
-  # Raised from 0.10. Small datasets tolerate -- and need -- more regularisation, and
-  # the EMA target path is always in eval mode, so the targets stay deterministic.
-  dropout: 0.20
-  numerical_rbf_bins: 16
-  # 3 rather than 5. Five numeric columns, each fitted from 212 values: more
-  # components than the data can identify just adds unidentified parameters.
-  continuous_mixture_components: 3
+  feedforward_multiplier: 4
+  dropout: 0.1
+  numerical_rbf_bins: 32
+  continuous_mixture_components: 5
   relationship_bias_strength: 1.0
-
+  separate_decoder_heads: false
+  independent_transformer_init: true
 masking:
-  all_mask_probability: 0.30
-  single_target_probability: 0.10
-  group_mask_probability: 0.10
+  all_mask_probability: 0.3
+  single_target_probability: 0.1
+  group_mask_probability: 0.1
   rare_target_probability: 0.05
-  minimum_random_mask_rate: 0.10
-  maximum_random_mask_rate: 1.00
-
+  minimum_random_mask_rate: 0.1
+  maximum_random_mask_rate: 1.0
 training:
-  # ~7 steps per epoch, so these counts are in the same ballpark of total optimizer
-  # steps as Adult's 40/60/30 over ~102 steps each. Wall clock should still be a few
-  # minutes for the whole run.
-  representation_epochs: 300
-  flow_epochs: 400
-  joint_epochs: 100
+  flow_selection: sample_quality
+  flow_quality_interval: 10
+  representation_epochs: 60
+  flow_epochs: 240
+  joint_epochs: 0
   learning_rate: 0.0003
-  joint_learning_rate: 0.00003
+  joint_learning_rate: 3.0e-05
   weight_decay: 0.01
   gradient_clip_norm: 1.0
   warmup_fraction: 0.03
   min_lr_fraction: 0.05
-  # Raised from 5. A 45-row validation split is noisy enough that five bad epochs in
-  # a row happens by chance; 25 gives the schedule room to recover.
-  early_stopping_patience: 25
-  ema_start: 0.996
-  ema_end: 0.9999
+  early_stopping_patience: 8
+  ema_start: 0.99
+  ema_end: 0.999
   lambda_jepa: 1.0
   lambda_decode: 1.0
   lambda_decode_numeric: 1.0
   lambda_decode_categorical: 1.0
-  # Two nullable columns (ca, thal) with 4 and 2 missing cells respectively. That is
-  # 6 positive examples in the whole table, so the missingness head has essentially
-  # nothing to learn and `missing` will read near zero. Kept at the reference weight
-  # rather than zeroed, because the term is real -- just tiny.
   lambda_missing: 0.5
-  # No cross-column constraints in metadata/heart_disease.yaml: the missingness in
-  # `ca` and `thal` is incidental non-response with no rule to key on.
   lambda_constraint: 0.0
   lambda_flow: 1.0
-  # Diagnostic switched OFF, and this is the one setting here that is about
-  # correctness rather than scale.
-  #
-  # The per-epoch association diagnostic scores a sampled batch against the
-  # *validation* split's association matrix. That matrix would be estimated from 45
-  # rows, where the measure's own sampling error swamps the signal -- on Adult the
-  # real matrix at 3,256 rows already has sd 1.7%. Feeding that into early stopping
-  # would select on noise. Turn it back on only if this dataset is ever replaced by a
-  # larger cohort (the UCI collection has three more sites).
-  association_rows: 0
-  # Necessarily 0.0: there is no diagnostic to weight.
+  association_rows: 2000
+  association_flow_steps: 128
+  association_refinement_rounds: 2
   lambda_association: 0.0
-
 sampling:
   flow_steps: 128
   refinement_rounds: 2
-
 output:
   directory: artifacts/heart-disease
   checkpoint_name: checkpoint.pt

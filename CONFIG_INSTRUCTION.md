@@ -9,7 +9,7 @@ source .venv/bin/activate
 tabjepa-train --config configs/adult.yaml
 ```
 
-YAML paths are resolved relative to the directory from which the command is run, not relative to the YAML file. Run the documented commands from the repository root unless absolute paths are used.
+Standard YAML paths are resolved against the project root containing `configs/`; absolute paths are also supported. Run the benchmark commands from the repository root.
 
 ## 1. Configuration scope
 
@@ -28,131 +28,89 @@ relationship groups, and logical constraints are defined in a separate dataset
 metadata YAML. See [METADATA_INSTRUCTION.md](METADATA_INSTRUCTION.md) and
 [`metadata/adult.yaml`](metadata/adult.yaml).
 
-## 2. Fully annotated example
+## 2. Current reference configuration
+
+All seven standard dataset configs now use the recipe tested in run
+`20260913-192601`: 60 representation epochs, up to 240 flow epochs, no joint stage,
+normalized residuals, shared decoder heads, independent transformer initialization,
+clean reconstruction weight 0.25, and sample-quality checkpoint selection. These
+are shared experiment settings; quality on the other five datasets is not yet established.
+
+Data paths, split fractions, relationship neighborhoods, batch sizes and output
+folders remain dataset-specific. Heart Disease keeps batch 32 and 15% validation/test
+splits; Credit Card Fraud keeps batch 512. The other full configs use batch 256.
+Smoke configs retain reduced capacity and row limits, one epoch per active stage,
+and 4-step/one-round generation while exercising the same new model features.
 
 ```yaml
-# Global random seed used by Python, NumPy, PyTorch, and the data split.
+# Current benchmark recipe promoted from the September 13 quality experiments.
+# Trains representation then frozen-backbone flow; no source checkpoint required.
+# Dataset paths, split fractions, batch size and relationship_top_k stay dataset-specific.
 seed: 17
-
-# auto | cuda | mps | cpu
-# auto chooses CUDA first, then Apple MPS, then CPU.
 device: auto
-
 data:
-  # User-provided CSV and its metadata contract.
   csv_path: data/adults.csv
   metadata_path: metadata/adult.yaml
-
-  # Fraction of the input CSV held out for validation.
-  validation_fraction: 0.10
-
-  # Rows per optimizer batch.
+  validation_fraction: 0.1
+  test_fraction: 0.1
   batch_size: 256
-
-  # PyTorch DataLoader worker processes. Use 0 for in-process loading.
   num_workers: 0
-
-  # Maximum learned neighbors retained for each column relationship.
-  relationship_top_k: 5
-
-  # Optional development-only row limits. Omit for the complete split.
-  # max_train_rows: 512
-  # max_validation_rows: 128
-
+  relationship_top_k: 6
 model:
-  # Width of every column token and transformer hidden representation.
+  flow_normalize_residuals: true
+  flow_residual_scale_floor: 0.05
+  clean_reconstruction_weight: 0.25
+  flow_solver: heun
   embedding_dim: 192
-
-  # Transformer layers in the online and EMA target encoders.
   context_layers: 6
-
-  # Cross-attention transformer layers in the JEPA predictor.
   predictor_layers: 3
-
-  # Cross-attention transformer layers in the residual flow network.
   flow_layers: 6
-
-  # Attention heads in all transformer components.
   attention_heads: 6
-
-  # Transformer feed-forward width equals embedding_dim times this value.
   feedforward_multiplier: 4
-
-  # Dropout used in transformer layers.
-  dropout: 0.10
-
-  # Number of radial basis functions used to embed each numerical value.
+  dropout: 0.1
   numerical_rbf_bins: 32
-
-  # Logistic mixture components in every numerical decoder.
   continuous_mixture_components: 5
-
-  # Strength of learned/schema relationship scores added to attention logits.
-  # Set to 0.0 to disable relationship-biased attention.
   relationship_bias_strength: 1.0
-
+  separate_decoder_heads: false
+  independent_transformer_init: true
 masking:
-  # Probability that every column is masked. Trains unconditional generation.
-  all_mask_probability: 0.10
-
-  # Probability that exactly one column is selected as the JEPA target.
-  single_target_probability: 0.15
-
-  # Probability of masking a schema-defined relationship group.
-  group_mask_probability: 0.15
-
-  # Probability of targeting a categorical column using the current rare-value heuristic.
+  all_mask_probability: 0.3
+  single_target_probability: 0.1
+  group_mask_probability: 0.1
   rare_target_probability: 0.05
-
-  # Lower and upper bounds for the mask rate in the remaining random-mask mode.
-  minimum_random_mask_rate: 0.10
-  maximum_random_mask_rate: 0.90
-
+  minimum_random_mask_rate: 0.1
+  maximum_random_mask_rate: 1.0
 training:
-  # Stage B: JEPA representation and heterogeneous decoder epochs.
-  representation_epochs: 20
-
-  # Stage C: residual rectified-flow-only epochs.
-  flow_epochs: 30
-
-  # Stage D: low-learning-rate end-to-end fine-tuning epochs.
-  joint_epochs: 5
-
-  # AdamW learning rate for representation and flow-only stages.
+  flow_selection: sample_quality
+  flow_quality_interval: 10
+  representation_epochs: 60
+  flow_epochs: 240
+  joint_epochs: 0
   learning_rate: 0.0003
-
-  # AdamW learning rate for joint fine-tuning.
-  joint_learning_rate: 0.00003
-
-  # AdamW weight decay in every stage.
+  joint_learning_rate: 3.0e-05
   weight_decay: 0.01
-
-  # Global gradient norm clipping threshold.
   gradient_clip_norm: 1.0
-
-  # Initial and final EMA momentum for the JEPA target tokenizer/encoder.
-  ema_start: 0.996
-  ema_end: 0.9999
-
-  # Representation-stage and joint-stage loss weights.
+  warmup_fraction: 0.03
+  min_lr_fraction: 0.05
+  early_stopping_patience: 8
+  ema_start: 0.99
+  ema_end: 0.999
   lambda_jepa: 1.0
   lambda_decode: 1.0
+  lambda_decode_numeric: 1.0
+  lambda_decode_categorical: 1.0
   lambda_missing: 0.5
-  # Kept off by default for objective compatibility; enable only after baselining.
   lambda_constraint: 0.0
-
-  # Flow loss weight during joint fine-tuning. The flow-only stage is unscaled.
   lambda_flow: 1.0
-
+  association_rows: 2000
+  association_flow_steps: 128
+  association_refinement_rounds: 2
+  lambda_association: 0.0
 sampling:
-  # Euler integration steps used by rectified-flow generation.
-  flow_steps: 32
-
+  flow_steps: 128
+  refinement_rounds: 2
 output:
-  # Directory for the checkpoint and generated preview.
   directory: artifacts/adult
-
-  # Checkpoint filename inside output.directory.
   checkpoint_name: checkpoint.pt
 ```
 
@@ -475,7 +433,7 @@ Training proceeds in this order:
 
 - Type: nonnegative integer
 - Required: yes
-- Reference value: `20`
+- Reference value: `60`
 
 Number of epochs for the JEPA, online tokenizer/encoder, predictor, missingness heads, and heterogeneous value decoders.
 
@@ -485,7 +443,7 @@ Setting this to `0` is supported operationally, but a new model would then train
 
 - Type: nonnegative integer
 - Required: yes
-- Reference value: `30`
+- Reference value: `240`
 
 Number of flow-only epochs. The online/EMA JEPA components and heterogeneous decoder remain fixed during this stage.
 
@@ -495,7 +453,7 @@ Set to `0` only for representation-only experiments; unconditional generation wi
 
 - Type: nonnegative integer
 - Required: no; defaults to `0`
-- Reference value: `5`
+- Reference value: `0`
 
 Number of end-to-end fine-tuning epochs after flow training. All trainable online modules, the flow, and decoders are optimized together; the target path remains EMA-only.
 
@@ -512,7 +470,7 @@ AdamW learning rate used independently by:
 - representation training;
 - flow-only training.
 
-Each stage creates a fresh optimizer. The current implementation does not use a learning-rate scheduler.
+Each stage creates a fresh optimizer with linear warmup and cosine learning-rate decay to the configured floor.
 
 ### `training.joint_learning_rate`
 
@@ -528,7 +486,7 @@ AdamW learning rate for joint fine-tuning. A useful starting rule is one-tenth o
 - Required: yes
 - Reference value: `0.01`
 
-AdamW weight decay used in all stages. It is applied using PyTorch's default parameter grouping, including biases and normalization parameters in the current implementation.
+AdamW weight decay used in all stages. Biases, normalization gains and embedding/token parameters are excluded from weight decay.
 
 ### `training.gradient_clip_norm`
 
@@ -543,7 +501,7 @@ Clips the global gradient norm after backpropagation and before each optimizer s
 - Type: floating point
 - Valid range: `0.0 <= ema_start < 1.0`
 - Recommended: `0.99`–`0.999`
-- Reference value: `0.996`
+- Reference value: `0.99`
 
 Initial momentum for the target tokenizer and encoder. Lower values make the target follow online parameters faster.
 
@@ -552,7 +510,7 @@ Initial momentum for the target tokenizer and encoder. Lower values make the tar
 - Type: floating point
 - Valid range: `ema_start <= ema_end < 1.0`
 - Recommended: `0.999`–`0.99999`
-- Reference value: `0.9999`
+- Reference value: `0.999`
 
 Final EMA momentum. Representation training moves from `ema_start` to `ema_end` using a cosine schedule. Joint fine-tuning uses `ema_end` directly.
 
@@ -822,60 +780,61 @@ Before starting a long run, verify:
 The current loader converts values with `int(...)` and `float(...)` but does not yet perform a complete configuration-schema validation before model construction. Invalid combinations may therefore fail inside PyTorch. Follow this checklist when creating a new YAML file.
 
 
-Follow-up model settings (2026-09-09):
+## Current model and selection settings
 
-- `model.clean_reconstruction_weight` weights an auxiliary online reconstruction loss. It defaults to 0 and is now 0 in the supplied configs after the September 9 regression.
-- `model.flow_dropout` optionally overrides `model.dropout`. The override has been removed from supplied configs to restore the earlier setting.
-- `model.flow_solver` accepts `euler` (default) or `heun`. Heun uses two velocity evaluations per step.
-- `model.flow_normalize_residuals` defaults to false. Housing and MAGIC enable it: training calibrates residual location and per-coordinate scale on training rows after representation selection. These statistics are checkpointed and reused for generation.
-- `model.flow_residual_scale_floor` defaults to 0.05 and must be finite and positive. It bounds amplification of nearly constant latent coordinates.
+- `model.clean_reconstruction_weight`: 0.25 in supplied configs; code default 0.
+- `model.independent_transformer_init`: true in supplied configs; code default false.
+- `model.separate_decoder_heads`: false; predictor and generative heads remain shared.
+- `model.flow_normalize_residuals`: true. Statistics are calibrated on training rows.
+- `model.flow_residual_scale_floor`: 0.05; finite and positive.
+- `model.flow_solver`: `heun`; full configs use 128 integration steps.
+- `model.flow_dropout`: optional override; omitted to use the model dropout.
+- `training.flow_selection`: `sample_quality`; code default `loss` remains available.
+- `training.flow_quality_interval`: 10 for full runs, 1 for smoke runs.
+- `training.association_rows`: 2,000 for full runs, 64 for smoke; capped by validation size.
+- Diagnostic integration steps and refinement match sampling: 128/2 full, 4/1 smoke.
+- `training.lambda_association`: 0; sample-quality selection uses its separate score.
+- `training.lambda_constraint`: 0 in this common recipe; synthesis still enforces schema constraints.
 
-See [TRAINING_REVIEW_20260909.md](TRAINING_REVIEW_20260909.md) for measured learning curves, best epochs, regressions, and the new diagnostics. Absolute flow losses are not comparable across normalized and unnormalized runs.
+Sample-quality selection balances marginal error, detection error, and strong-pair
+association error on validation data. Latent loss controls early stopping. The
+sample-quality winner is restored before saving. The two trackers selected the
+same epoch in the latest run; their agreement does not establish a selection-rule gain.
 
-Encoder candidates (2026-09-12): `configs/{california_housing,magic_gamma}-encoder.yaml`
-provide an explicit alternative to the successful existing configs, with separate output
-directories. `model.independent_transformer_init` (default false) independently initializes
-transformer layers before copying the EMA encoder. `model.separate_decoder_heads` (default
-false) allocates distinct predictor, generative-EMA, and auxiliary clean-reconstruction
-heads; sampling uses only the generative head. The candidate leaves head separation false
-because it did not win the short representation pilot. It enables clean reconstruction
-at .25 and uses faster EMA, while disabling joint training for an initial fixed-latent
-comparison. See [ENCODER_REVIEW_20260912.md](ENCODER_REVIEW_20260912.md) for results, costs,
-configuration choices, and limitations. These architecture/config choices require training
-new checkpoints; the logistic tail sampling fix also works with existing checkpoints.
+## Running the consolidated configurations
 
-Flow candidates (2026-09-12): `configs/{california_housing,magic_gamma}-flow.yaml`
-raise `training.flow_epochs` from 120 to 240 while retaining the encoder config's
-model, loss, learning rate, batch size, and sampling settings. Existing dataset
-defaults remain unchanged. This is an experiment, not a demonstrated improvement.
+`configs/` contains one full YAML and one smoke YAML per dataset. The experimental
+`-encoder`, `-flow`, and `-quality` files have been removed; historical run reviews
+retain the experiment history. Use standard filenames and omit `--config-suffix`:
 
-Use `tabjepa-train --config configs/magic_gamma-flow.yaml --flow-from-checkpoint
-artifacts/magic-gamma-encoder/checkpoint.pt` on the machine with the latest encoder
-checkpoint. This trains a fresh flow, preserves the representation/preprocessor and
-saved splits, and skips representation/joint training. `--output-directory` supplies
-a distinct destination for control runs. Source and destination checkpoints must
-differ. The source CSV must retain its original content and row order. The learning
-rate schedule restarts over the new budget; this is not optimizer continuation.
-See [FLOW_REVIEW_20260912.md](FLOW_REVIEW_20260912.md) for paired control/candidate
-commands, rejected loss experiments, and evaluation criteria.
+```bash
+# All seven datasets, full training -> sampling -> evaluation.
+scripts/run_benchmarks.sh --fail-fast
 
-Generated-fidelity selection (2026-09-13): `configs/*-quality.yaml` use
-`training.flow_selection: sample_quality` (default `loss`) and
-`flow_quality_interval: 10` (positive integer). Loss controls early stopping;
-validation-generated marginal, detection, and strong-pair association errors
-select the saved flow checkpoint. These configs match diagnostic sampling to the
-128-step/two-refinement production sampler. `association_rows` must be at least 2.
+# All seven reduced pipeline checks.
+scripts/run_benchmarks.sh --smoke --fail-fast
 
-Top-level `flow_source_checkpoint` makes `tabjepa-train --config ...` invoke
-flow-only training automatically; `--flow-from-checkpoint` overrides that source.
-Use `scripts/run_benchmarks.sh --datasets california_housing,magic_gamma
---config-suffix quality --fail-fast` to run the complete candidate workflow.
-The runner now supports `--stage postprocess` (sample + evaluate, never train),
-`--config-suffix NAME` (select configs without editing its table), and
-`--refinement-rounds N` (sampling override, including zero).
-See [FLOW_REVIEW_20260913.md](FLOW_REVIEW_20260913.md) for the evidence and commands.
+# Only regenerate and evaluate using standard-config checkpoint destinations.
+scripts/run_benchmarks.sh --stage postprocess --fail-fast
+```
 
-The benchmark runner passes configured `flow_source_checkpoint` explicitly to
-training and checks required source files for every selected dataset before starting
-training. It uses `output.checkpoint_name` for sampling and checkpoint-aware evaluation.
-Dry runs only print commands and do not create, truncate, or delete run artifacts.
+Standard configs contain no `flow_source_checkpoint`: they fit preprocessing and
+representation, then train the flow with the representation fixed. This supports
+new datasets without any experimental checkpoints. It is not bitwise equivalent
+to the former flow-only run because initialization/random-number order differs.
+
+For an explicit flow-only experiment, pass `--flow-from-checkpoint` to
+`tabjepa-train` and use a different output directory. Alternatively, a custom
+config can set top-level `flow_source_checkpoint`; the runner passes it explicitly
+and checks all required sources before training. `--config-suffix NAME` remains
+available for user-created variants, but is unnecessary for the supplied configs.
+
+`--skip-existing` reuses checkpoints at the configured destination regardless of
+which recipe produced them; omit it for the first run with the promoted settings.
+`--stage postprocess` never trains. `--refinement-rounds N` changes sampling only.
+Dry runs print commands without creating or modifying artifacts. The runner uses
+`output.checkpoint_name` for sampling and checkpoint-aware evaluation.
+
+See [RUN_REVIEW_20260913_192601.md](RUN_REVIEW_20260913_192601.md) for the measured
+results motivating this rollout. Further flow averaging or architecture changes
+have not been enabled.
