@@ -682,7 +682,7 @@ def test_flow_only_reuses_representation_and_split(
     config['data']['csv_path'] = str(source_csv)
     config['device'] = 'cpu'
     config['model'] = _model_config()
-    config['training'].update(flow_epochs=1, association_rows=0)
+    config['training'].update(flow_epochs=1, association_rows=0, flow_selection='loss')
     config['output']['directory'] = str(tmp_path / 'candidate')
     indices = {'train_indices': [0, 1, 2, 3, 4], 'validation_indices': [5, 6],
                'test_indices': [7], 'source_rows': len(adult_frame), 'seed': 17}
