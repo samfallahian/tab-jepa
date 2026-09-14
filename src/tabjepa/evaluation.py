@@ -20,6 +20,7 @@ from sklearn.metrics import (
     balanced_accuracy_score,
     f1_score,
     mean_squared_error,
+    precision_recall_fscore_support,
     r2_score,
     roc_auc_score,
 )
@@ -513,6 +514,10 @@ def _evaluate_utility(
             "candidate_train_r2": float(r2_score(truth, candidate_prediction)),
         }
 
+    target_counts = {
+        "real_target_counts": {str(k): int(v) for k, v in real_valid[target].astype(str).value_counts().items()},
+        "candidate_target_counts": {str(k): int(v) for k, v in candidate_valid[target].astype(str).value_counts().items()},
+    }
     real_classes = set(real_valid[target].astype(str))
     candidate_classes = set(candidate_valid[target].astype(str))
     if len(real_classes) < 2 or len(candidate_classes) < 2:
@@ -520,6 +525,7 @@ def _evaluate_utility(
             "status": "skipped",
             "target": target,
             "reason": "Classification utility requires at least two target classes in each dataset.",
+            **target_counts,
         }
     baseline = Pipeline(
         [
@@ -546,9 +552,25 @@ def _evaluate_utility(
     candidate_prediction = synthetic.predict(test_real[predictor_columns])
     baseline_balanced = float(balanced_accuracy_score(truth, baseline_prediction))
     candidate_balanced = float(balanced_accuracy_score(truth, candidate_prediction))
+    labels = sorted(real_classes | candidate_classes)
+    precision, recall, f1, support = precision_recall_fscore_support(
+        truth, candidate_prediction, labels=labels, zero_division=0,
+    )
+    _, baseline_recall, _, _ = precision_recall_fscore_support(
+        truth, baseline_prediction, labels=labels, zero_division=0,
+    )
+    per_class = {label: {"test_support": int(support[i]),
+                         "candidate_precision": float(precision[i]),
+                         "candidate_recall": float(recall[i]),
+                         "candidate_f1": float(f1[i]),
+                         "real_train_recall": float(baseline_recall[i])}
+                 for i, label in enumerate(labels)}
+
     return {
         "status": "ok",
         "task": "classification",
+        **target_counts,
+        "per_class": per_class,
         "target": target,
         "test_rows": len(test_real),
         "metric": "balanced_accuracy",
