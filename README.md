@@ -391,3 +391,16 @@ Unbalanced Classification, *IEEE Symposium Series on Computational Intelligence*
 The CSVs under `data/` are the redistributions the project was set up against, and
 they are not always identical to the canonical UCI files — see the `dataset.notes`
 field of each metadata file for the specific differences.
+
+### Controlled training seeds and flow averaging
+
+Use `scripts/run_benchmarks.sh --training-seed 123 --seed 17 --fail-fast` to change
+training randomness while preserving the config's split/validation seed and using
+sampling/evaluation seed 17. The runner's `--seed` alone does not change training.
+Run logs record both seeds, and each run now includes copies of the input configs.
+
+Current configs compare raw flow weights with an exponential weight average
+(`training.flow_ema_decay: 0.99`) on validation fidelity; the better candidate is
+saved. Set it to 0 for the raw-only control. No encoder/decoder averaging is added.
+Classification evaluation JSON now reports class counts and per-class recall so
+minority-class failures are visible alongside aggregate utility.

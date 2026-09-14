@@ -836,5 +836,24 @@ Dry runs print commands without creating or modifying artifacts. The runner uses
 `output.checkpoint_name` for sampling and checkpoint-aware evaluation.
 
 See [RUN_REVIEW_20260913_192601.md](RUN_REVIEW_20260913_192601.md) for the measured
-results motivating this rollout. Further flow averaging or architecture changes
-have not been enabled.
+results motivating this rollout. The September 14 section below adds a raw-versus-averaged flow comparison;
+no new architecture changes are enabled.
+
+## Flow stability and training replicates (September 14)
+
+`training.flow_ema_decay` is 0.99 in the supplied full/smoke configs. It must be in
+`[0, 1)`; 0 disables averaging. Positive values require `flow_selection: sample_quality`.
+Raw and averaged flow weights compete on the same validation draws at the existing
+quality interval; the winning ordinary flow weights are saved. This averages flow
+parameters, not encoder/decoder parameters or residual calibration statistics.
+Logs identify the selected `variant=raw|ema`. Evaluation sampling cost increases at
+quality-check epochs; the optimizer budget is unchanged.
+
+`training.seed` optionally overrides training randomness while top-level `seed`
+retains split and validation-draw control. Both `tabjepa-train` and the runner accept
+`--training-seed`. Runner `--seed` continues to affect sampling/evaluation only.
+For controlled training replicates, use `--training-seed 123 --seed 17`, then
+`--training-seed 456 --seed 17`. Keep the config split seed fixed. Run folders now
+save copies of the input YAMLs and record training seed overrides. They do not create
+separate model-checkpoint directories per seed; preserve checkpoints separately if
+needed. See [RUN_REVIEW_20260914.md](RUN_REVIEW_20260914.md).
