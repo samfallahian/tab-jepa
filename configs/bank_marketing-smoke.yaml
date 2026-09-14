@@ -37,6 +37,7 @@ masking:
   minimum_random_mask_rate: 0.1
   maximum_random_mask_rate: 1.0
 training:
+  flow_ema_decay: 0.99
   flow_selection: sample_quality
   flow_quality_interval: 1
   representation_epochs: 1
