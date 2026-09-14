@@ -58,6 +58,7 @@ SMOKE_ROWS=200
 SMOKE=0
 DEVICE="auto"
 SEED=17
+TRAINING_SEED=""
 FLOW_STEPS=""
 REFINEMENT_ROUNDS=""
 CONFIG_SUFFIX=""
@@ -93,7 +94,8 @@ Options:
   --rows N              Override generated rows for every dataset.
   --device DEV          auto (default) | cuda | mps | cpu. Passed to sampling;
                         training reads `device:` from its own config.
-  --seed N              Seed for sampling and evaluation (default 17).
+  --seed N              Seed for sampling and evaluation ONLY (default 17).
+  --training-seed N     Override training randomness, preserving config split/validation seed.
   --flow-steps N        Override sampling.flow_steps from the config.
   --config-suffix NAME  Use configs/<dataset>-<NAME>.yaml without editing the table.
   --refinement-rounds N Override sampling refinement (0 disables it).
@@ -122,6 +124,7 @@ while [[ $# -gt 0 ]]; do
     --stage)         STAGE="${2:?--stage needs a value}"; shift 2 ;;
     --rows)          ROWS_OVERRIDE="${2:?--rows needs a value}"; shift 2 ;;
     --device)        DEVICE="${2:?--device needs a value}"; shift 2 ;;
+    --training-seed) TRAINING_SEED="${2:?--training-seed needs a value}"; shift 2 ;;
     --seed)          SEED="${2:?--seed needs a value}"; shift 2 ;;
     --flow-steps)    FLOW_STEPS="${2:?--flow-steps needs a value}"; shift 2 ;;
     --config-suffix) CONFIG_SUFFIX="${2:?--config-suffix needs a value}"; shift 2 ;;
@@ -145,7 +148,7 @@ case "$DEVICE" in
   auto|cuda|mps|cpu) ;;
   *) echo "--device must be auto, cuda, mps or cpu (got '$DEVICE')" >&2; exit 2 ;;
 esac
-for pair in "ROWS_OVERRIDE:$ROWS_OVERRIDE" "FLOW_STEPS:$FLOW_STEPS" "REFINEMENT_ROUNDS:$REFINEMENT_ROUNDS"; do
+for pair in "ROWS_OVERRIDE:$ROWS_OVERRIDE" "FLOW_STEPS:$FLOW_STEPS" "REFINEMENT_ROUNDS:$REFINEMENT_ROUNDS" "TRAINING_SEED:$TRAINING_SEED"; do
   value="${pair#*:}"
   if [[ -n "$value" && ! "$value" =~ ^[0-9]+$ ]]; then
     echo "${pair%%:*} must be a nonnegative integer (got '$value')" >&2; exit 2
@@ -314,9 +317,12 @@ fi
 
 # Create outputs only after the plan is validated. Dry runs never write files.
 if [[ "$DRY_RUN" -eq 0 ]]; then
-  mkdir -p "$RUN_ROOT"/{logs,eval,synthetic} "$REPO_ROOT/artifacts/runs"
+  mkdir -p "$RUN_ROOT"/{logs,eval,synthetic,configs} "$REPO_ROOT/artifacts/runs"
   printf 'dataset\tstage\tstatus\tseconds\tdetail\n' > "$STATUS_TSV"
   ln -sfn "$RUN_ROOT" "$REPO_ROOT/artifacts/runs/latest"
+  for i in "${!PLAN_NAME[@]}"; do
+    cp "${PLAN_CONFIG[$i]}" "$RUN_ROOT/configs/${PLAN_NAME[$i]}.yaml"
+  done
 fi
 
 # ---------------------------------------------------------------------------
@@ -337,6 +343,7 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   echo "refinement_rounds=${REFINEMENT_ROUNDS:-from-config}"
   echo "device=$DEVICE"
   echo "seed=$SEED"
+  echo "training_seed=${TRAINING_SEED:-from-config}"
   echo "flow_steps=${FLOW_STEPS:-from-config}"
   echo "bootstrap=$BOOTSTRAP"
   echo "allow_training_overlap=$([[ -n "$ALLOW_OVERLAP" ]] && echo yes || echo no)"
@@ -364,6 +371,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '# Reuse checkpoint: %s\n' "${PLAN_CHECKPOINT[$i]}"
       else
         command=(tabjepa-train --config "${PLAN_CONFIG[$i]}")
+        [[ -n "$TRAINING_SEED" ]] && command+=(--training-seed "$TRAINING_SEED")
         [[ "${PLAN_SOURCE[$i]}" != "-" ]] && command+=(--flow-from-checkpoint "${PLAN_SOURCE[$i]}")
         printf '%q ' "${command[@]}"; printf '\n'
       fi
@@ -671,6 +679,7 @@ for i in "${!PLAN_NAME[@]}"; do
       record "$name" train reused 0
     else
       train_cmd=(tabjepa-train --config "$config")
+      [[ -n "$TRAINING_SEED" ]] && train_cmd+=(--training-seed "$TRAINING_SEED")
       [[ "$source" != "-" ]] && train_cmd+=(--flow-from-checkpoint "$source")
       if ! run_stage "$name" train "$logfile" "${train_cmd[@]}"; then
         dataset_ok=0
