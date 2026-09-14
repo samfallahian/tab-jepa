@@ -540,6 +540,15 @@ def _calibrate_flow_residuals(
     )
 
 
+@torch.no_grad()
+def _update_flow_average(averaged: ResidualFlow, current: ResidualFlow, decay: float) -> None:
+    """Average weights only; calibration buffers retain their exact current values."""
+    for target, source in zip(averaged.parameters(), current.parameters(), strict=True):
+        target.lerp_(source.detach(), 1.0 - decay)
+    for target, source in zip(averaged.buffers(), current.buffers(), strict=True):
+        target.copy_(source)
+
+
 def train_flow(
     model: TabJEPAFlowModel,
     loader: DataLoader,
@@ -562,7 +571,14 @@ def train_flow(
                     or validation.association.quality_frame is None
                     or validation.association.rows < 2):
         raise ValueError("sample_quality requires association_rows >= 2 and a validation reference")
+    decay = float(config.get("flow_ema_decay", 0.0))
+    if not math.isfinite(decay) or not 0 <= decay < 1:
+        raise ValueError("flow_ema_decay must be finite and in [0, 1)")
+    if decay and not quality:
+        raise ValueError("flow EMA comparison requires sample_quality selection")
     _calibrate_flow_residuals(model, loader, device)
+    averaged = deepcopy(model.flow).eval().requires_grad_(False) if decay else None
+    best_variant = "raw"
     model.jepa.eval()
     model.decoder.eval()
     parameters = list(model.flow.parameters())
@@ -588,6 +604,8 @@ def train_flow(
             loss.backward()
             torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
             optimizer.step()
+            if averaged is not None:
+                _update_flow_average(averaged, model.flow, decay)
             schedule.step()
             losses.append(float(loss.detach().cpu()))
         sample_now = not quality or epoch == 1 or epoch % interval == 0 or epoch == epochs
@@ -608,8 +626,26 @@ def train_flow(
                 sample_now = True
             if sample_now:
                 sample_score = _sample_quality_score(metrics)
+                if sample_score < sample_best.best_score:
+                    best_variant = "raw"
                 sample_best.update(sample_score, epoch)
                 _report_selection("flow_quality", epoch, epochs, sample_score, sample_best, optimizer)
+                if averaged is not None:
+                    raw = model.flow
+                    try:
+                        model.flow = averaged
+                        averaged_metrics = _association_metrics(
+                            model, validation.association, device, validation.noise_seed,
+                        )
+                        averaged_score = _sample_quality_score(averaged_metrics)
+                        if averaged_score < sample_best.best_score:
+                            best_variant = "ema"
+                        sample_best.update(averaged_score, epoch)
+                        print(f"flow_ema epoch={epoch} score={averaged_score:.6f} "
+                              + _format_metrics(averaged_metrics))
+                    finally:
+                        model.flow = raw
+
         _report_selection("flow", epoch, epochs, score, best, optimizer)
         _report_epoch(
             "flow", epoch, epochs, started, {"flow": float(np.mean(losses))}, metrics
@@ -620,7 +656,7 @@ def train_flow(
     selected = sample_best if sample_best is not None else best
     selected.restore()
     print(f"flow loss_best_epoch={best.best_epoch} loss_best_score={best.best_score:.4f}")
-    print(f"flow best_epoch={selected.best_epoch} score={selected.best_score:.4f} selection={selection}")
+    print(f"flow best_epoch={selected.best_epoch} score={selected.best_score:.4f} selection={selection} variant={best_variant}")
 
 
 def train_joint(
@@ -853,7 +889,9 @@ def validate(
 
 def run(config: dict) -> Path:
     seed = int(config.get("seed", 17))
-    seed_everything(seed)
+    training_seed = int(config["training"].get("seed", seed))
+    seed_everything(training_seed)
+    print(f"seeds split_validation={seed} training={training_seed}")
     device = resolve_device(config.get("device", "auto"))
     print(f"device={device} availability={available_devices()}")
 
@@ -999,7 +1037,9 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     if destination.resolve() == source:
         raise ValueError("flow-only training must use a different output checkpoint")
     seed = int(config.get("seed", 17))
-    seed_everything(seed)
+    training_seed = int(config["training"].get("seed", seed))
+    seed_everything(training_seed)
+    print(f"seeds split_validation={seed} training={training_seed}")
     device = resolve_device(config.get("device", "auto"))
     model, preprocessor, saved_config = load_checkpoint(source, device)
     payload = torch.load(source, map_location="cpu", weights_only=False)
@@ -1058,7 +1098,7 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     )
     validation = _build_validation_set(validation_loader, mask_sampler, seed, reference)
     # Reset initialization and subsequent draws independently of checkpoint loading.
-    seed_everything(seed)
+    seed_everything(training_seed)
     model.flow = ResidualFlow(model_config).to(device)
     print(f"flow_only source={source} device={device} "
           f"train_rows={len(train_frame)} validation_rows={len(validation_frame)} "
@@ -1076,6 +1116,7 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/adult.yaml")
+    parser.add_argument("--training-seed", type=int, help="Override training randomness; preserve the config split/validation seed")
     parser.add_argument("--csv-path", help="Override data.csv_path from the configuration")
     parser.add_argument("--flow-from-checkpoint", help="Reuse a checkpoint's representation and splits; retrain only the flow")
     parser.add_argument("--output-directory", help="Override output.directory")
@@ -1084,6 +1125,8 @@ def main() -> None:
     )
     args = parser.parse_args()
     config = load_config(args.config)
+    if args.training_seed is not None:
+        config["training"]["seed"] = args.training_seed
     if args.csv_path:
         config["data"]["csv_path"] = args.csv_path
     if args.metadata_path:
