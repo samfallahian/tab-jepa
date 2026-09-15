@@ -162,3 +162,21 @@ def test_classification_report_exposes_minority_counts_and_recall(evaluation_fra
     assert utility['real_target_counts']['yes'] > 1
     assert sum(x['test_support'] for x in utility['per_class'].values()) == utility['test_rows']
     assert 0 <= utility['per_class']['yes']['candidate_recall'] <= 1
+    prevalence = utility['target_prevalence']['yes']
+    assert prevalence['candidate_rate'] == pytest.approx(1 / len(candidate))
+    assert prevalence['candidate_to_real_ratio'] == pytest.approx(
+        (1 / len(candidate)) / (utility['real_target_counts']['yes'] / len(evaluation_frame))
+    )
+
+
+def test_prevalence_survives_class_collapse_and_handles_absent_reference_class(
+    evaluation_frame, evaluation_schema,
+):
+    only_no = evaluation_frame[evaluation_frame.outcome == 'no']
+    collapsed = evaluate_data(evaluation_frame, only_no, evaluation_schema).utility
+    assert collapsed['status'] == 'skipped'
+    assert collapsed['target_prevalence']['yes']['candidate_to_real_ratio'] == 0
+    introduced = evaluate_data(only_no, evaluation_frame, evaluation_schema).utility
+    assert introduced['status'] == 'skipped'
+    assert introduced['target_prevalence']['yes']['real_rate'] == 0
+    assert introduced['target_prevalence']['yes']['candidate_to_real_ratio'] is None
