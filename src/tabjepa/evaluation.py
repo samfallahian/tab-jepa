@@ -520,6 +520,17 @@ def _evaluate_utility(
     }
     real_classes = set(real_valid[target].astype(str))
     candidate_classes = set(candidate_valid[target].astype(str))
+    # Absolute marginal error can hide a missing rare class. Compare rates,
+    # rather than counts, because real and synthetic table sizes often differ.
+    target_counts["target_prevalence"] = {}
+    for label in sorted(real_classes | candidate_classes):
+        real_rate = target_counts["real_target_counts"].get(label, 0) / len(real_valid)
+        candidate_rate = target_counts["candidate_target_counts"].get(label, 0) / len(candidate_valid)
+        target_counts["target_prevalence"][label] = {
+            "real_rate": real_rate,
+            "candidate_rate": candidate_rate,
+            "candidate_to_real_ratio": candidate_rate / real_rate if real_rate else None,
+        }
     if len(real_classes) < 2 or len(candidate_classes) < 2:
         return {
             "status": "skipped",
