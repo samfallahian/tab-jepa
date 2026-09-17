@@ -1,5 +1,6 @@
 """Exercise the shell orchestration with stub model commands, without training."""
 
+import csv
 import json
 import os
 import shlex
@@ -38,7 +39,8 @@ def arg(key): return args[args.index(key)+1]
 if name == 'tabjepa-train':
  c=yaml.safe_load(Path(arg('--config')).read_text())
  assert arg('--flow-from-checkpoint') == c['flow_source_checkpoint']
- p=Path(c['output']['directory']);p.mkdir(parents=True,exist_ok=True)
+ p=Path(arg('--output-directory') if '--output-directory' in args else c['output']['directory'])
+ p.mkdir(parents=True,exist_ok=True)
  (p/c['output']['checkpoint_name']).touch();(p/'holdout.csv').write_text('x\\n1\\n')
 elif name == 'tabjepa-sample':
  assert Path(arg('--checkpoint')).exists()
@@ -162,3 +164,86 @@ def test_training_seed_override_is_separate_and_configs_are_saved(runner):
             assert args[args.index('--seed') + 1] == '17'
     assert 'training_seed=123' in (root / 'output/run.env').read_text()
     assert (root / 'output/configs/magic_gamma.yaml').exists()
+
+
+def test_isolated_runs_preserve_weights_effective_config_and_postprocess_provenance(runner):
+    root, run = runner
+    output = root / 'isolated'
+    result = run('--isolate-checkpoints', '--training-seed', '42', '--out', str(output))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert not (root / 'artifacts/california_housing-quality').exists()
+    for dataset in ('california_housing', 'magic_gamma'):
+        artifact = output / 'checkpoints' / dataset
+        assert (artifact / 'selected.pt').exists()
+        assert (artifact / 'holdout.csv').exists()
+        saved = yaml.safe_load((output / 'configs' / f'{dataset}.yaml').read_text())
+        assert saved['training']['seed'] == 42
+        assert saved['output']['directory'] == str(artifact)
+        assert Path(saved['data']['metadata_path']).is_absolute()
+    manifest = (output / 'run.env').read_bytes()
+    log = (output / 'logs/magic_gamma.log').read_bytes()
+    assert 'scripts/run_benchmarks.sh' in (output / 'source.sha256').read_text()
+    with (output / 'summary.csv').open() as handle:
+        before = list(csv.DictReader(handle))
+    # Current configs and encoder files are no longer needed to resample this run.
+    shutil.rmtree(root / 'configs')
+    result = run('--isolate-checkpoints', '--stage', 'postprocess', '--out', str(output))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (output / 'run.env').read_bytes() == manifest
+    assert (output / 'logs/magic_gamma.log').read_bytes().startswith(log)
+    assert 'stage=postprocess' in (output / 'last-invocation.env').read_text()
+    assert len([name for name, _ in calls(root) if name == 'tabjepa-train']) == 2
+    with (output / 'summary.csv').open() as handle:
+        after = list(csv.DictReader(handle))
+    assert [(r['train_status'], r['train_seconds']) for r in after] == [
+        (r['train_status'], r['train_seconds']) for r in before]
+    result = run('--isolate-checkpoints', '--stage', 'evaluate', '--out', str(output))
+    assert result.returncode == 0, result.stdout + result.stderr
+    with (output / 'summary.csv').open() as handle:
+        evaluated = list(csv.DictReader(handle))
+    assert [(r['sample_status'], r['sample_seconds']) for r in evaluated] == [
+        (r['sample_status'], r['sample_seconds']) for r in after]
+
+
+@pytest.mark.parametrize('datasets, message', [
+    ('california_housing,california_housing', 'Duplicate dataset'),
+    (', ,', 'Nothing to run'),
+])
+def test_invalid_dataset_plan_does_not_start_or_create_outputs(runner, datasets, message):
+    root, run = runner
+    output = root / 'invalid-plan'
+    result = run('--datasets', datasets, '--out', str(output))
+    assert result.returncode == 2
+    assert message in result.stderr
+    assert not output.exists()
+    assert not calls(root)
+
+
+def test_isolated_training_rejects_reuse_before_modifying_anything(runner):
+    root, run = runner
+    output = root / 'keep'
+    output.mkdir()
+    (output / 'run.env').write_text('original')
+    result = run('--isolate-checkpoints', '--out', str(output))
+    assert result.returncode != 0
+    assert 'new --out' in result.stderr
+    assert not calls(root)
+    assert (output / 'run.env').read_text() == 'original'
+    result = run('--isolate-checkpoints', '--skip-existing', '--out', str(root / 'new'))
+    assert result.returncode != 0
+    assert not (root / 'new').exists()
+
+
+def test_isolated_dry_run_routes_checkpoint_and_holdout_without_writing(runner):
+    root, run = runner
+    output = root / 'dry isolated'
+    result = run('--isolate-checkpoints', '--training-seed', '42',
+                 '--out', str(output), '--dry-run')
+    assert result.returncode == 0, result.stdout + result.stderr
+    commands = [shlex.split(line) for line in result.stdout.splitlines()
+                if line.startswith('tabjepa-')]
+    for command in commands:
+        key = '--output-directory' if command[0] == 'tabjepa-train' else '--checkpoint'
+        assert str(output / 'checkpoints') in command[command.index(key) + 1]
+    assert not output.exists()
+    assert not calls(root)

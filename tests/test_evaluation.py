@@ -8,6 +8,22 @@ from tabjepa.evaluation import evaluate_data
 from tabjepa.schema import DatasetSchema, FeatureKind, FeatureRole, FeatureSpec
 
 
+def test_numeric_report_exposes_exact_zeros_and_tails_without_counting_missing():
+    from tabjepa.evaluation import _evaluate_column
+
+    feature = FeatureSpec("n", FeatureKind.CONTINUOUS, nullable=True)
+    result = _evaluate_column(pd.Series([0., 0., 1., np.nan]),
+                              pd.Series([0., 1e-10, 3., np.nan]), feature)
+    assert result['real_zero_rate'] == .5
+    assert result['candidate_zero_rate'] == .25
+    assert result['real_missing_rate'] == result['candidate_missing_rate'] == .25
+    assert result['real_p99'] == pytest.approx(.98)
+    assert result['candidate_p99'] == pytest.approx(2.94)
+    missing = _evaluate_column(pd.Series([np.nan]), pd.Series([np.nan]), feature)
+    assert missing['real_zero_rate'] == missing['candidate_zero_rate'] == 0
+    assert missing['real_p99'] is missing['candidate_p99'] is None
+
+
 @pytest.fixture
 def evaluation_schema() -> DatasetSchema:
     return DatasetSchema(
