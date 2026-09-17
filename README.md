@@ -416,7 +416,7 @@ The paired seed-42/123 review is in
 Online Shoppers retains `zero_inflated_likelihood: output_mixture` and
 `numeric_likelihood_bins: output_precision`. Bank retains `legacy` / `quantile`:
 the correction lowered its utility at both seeds. The other five datasets keep
-their established objectives. Both Bank/Shoppers full and smoke configs explicitly
+their established objectives. All seven datasets' full and smoke configs explicitly
 use training seed 42; top-level split/validation seed remains 17.
 
 The corrections distinguish exact continuous zeros from nearby positive values

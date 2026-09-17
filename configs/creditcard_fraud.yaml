@@ -1,6 +1,7 @@
 # Current benchmark recipe promoted from the September 13 quality experiments.
 # Trains representation then frozen-backbone flow; no source checkpoint required.
 # Dataset paths, split fractions, batch size and relationship_top_k stay dataset-specific.
+# Seeds: split/validation 17; training 42 (CLI --training-seed can override).
 seed: 17
 device: auto
 data:
@@ -12,6 +13,8 @@ data:
   num_workers: 0
   relationship_top_k: 6
 model:
+  zero_inflated_likelihood: legacy
+  numeric_likelihood_bins: quantile
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
@@ -36,6 +39,7 @@ masking:
   minimum_random_mask_rate: 0.1
   maximum_random_mask_rate: 1.0
 training:
+  seed: 42
   flow_ema_decay: 0.99
   flow_selection: sample_quality
   flow_quality_interval: 10

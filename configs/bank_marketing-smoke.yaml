@@ -1,6 +1,7 @@
 # Retain legacy likelihoods: the paired correction reduced Bank utility at both seeds.
 # Small pipeline check using the current model features and quality selection.
 # Reduced capacity, row limits and one-epoch stages; not a quality benchmark.
+# Seeds: split/validation 17; training 42 (CLI --training-seed can override).
 seed: 17
 device: auto
 data:

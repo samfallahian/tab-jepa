@@ -1,5 +1,6 @@
 # Small pipeline check using the current model features and quality selection.
 # Reduced capacity, row limits and one-epoch stages; not a quality benchmark.
+# Seeds: split/validation 17; training 42 (CLI --training-seed can override).
 seed: 17
 device: auto
 data:
@@ -13,6 +14,8 @@ data:
   max_train_rows: 2048
   max_validation_rows: 512
 model:
+  zero_inflated_likelihood: legacy
+  numeric_likelihood_bins: quantile
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
@@ -37,6 +40,7 @@ masking:
   minimum_random_mask_rate: 0.1
   maximum_random_mask_rate: 1.0
 training:
+  seed: 42
   flow_ema_decay: 0.99
   flow_selection: sample_quality
   flow_quality_interval: 1

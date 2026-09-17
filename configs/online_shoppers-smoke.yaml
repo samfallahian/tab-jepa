@@ -1,6 +1,7 @@
 # Output-aware likelihoods retained after the paired 42/123 seed review.
 # Small pipeline check using the current model features and quality selection.
 # Reduced capacity, row limits and one-epoch stages; not a quality benchmark.
+# Seeds: split/validation 17; training 42 (CLI --training-seed can override).
 seed: 17
 device: auto
 data:
