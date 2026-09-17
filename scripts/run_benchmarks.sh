@@ -65,6 +65,7 @@ CONFIG_SUFFIX=""
 ROWS_OVERRIDE=""
 STAGE="all"
 SKIP_EXISTING=0
+ISOLATE_CHECKPOINTS=0
 FAIL_FAST=0
 ALLOW_OVERLAP=""
 BOOTSTRAP=60
@@ -102,6 +103,9 @@ Options:
   --bootstrap N         Bootstrap draws for the association noise band
                         (default 60; 0 disables).
   --skip-existing       Skip training when a checkpoint is already present.
+  --isolate-checkpoints Train into <run>/checkpoints/<dataset>, preserving shared weights.
+                        Use the same flag and --out for later postprocess/evaluate.
+                        Fresh training requires a new run directory; no --skip-existing.
   --allow-overlap       Pass --allow-training-overlap to tabjepa-evaluate.
                         Off by default on purpose: that guard catches an
                         evaluation scored against training rows, which silently
@@ -113,7 +117,7 @@ Options:
 
 Results land in <run>/summary.md, <run>/summary.csv, <run>/eval/*.json,
 <run>/synthetic/*.csv and <run>/logs/*.log. Checkpoints stay in each config's
-own output.directory so they survive the run directory being deleted.
+own output.directory unless --isolate-checkpoints stores them with this run.
 USAGE
 }
 
@@ -125,6 +129,7 @@ while [[ $# -gt 0 ]]; do
     --rows)          ROWS_OVERRIDE="${2:?--rows needs a value}"; shift 2 ;;
     --device)        DEVICE="${2:?--device needs a value}"; shift 2 ;;
     --training-seed) TRAINING_SEED="${2:?--training-seed needs a value}"; shift 2 ;;
+    --isolate-checkpoints) ISOLATE_CHECKPOINTS=1; shift ;;
     --seed)          SEED="${2:?--seed needs a value}"; shift 2 ;;
     --flow-steps)    FLOW_STEPS="${2:?--flow-steps needs a value}"; shift 2 ;;
     --config-suffix) CONFIG_SUFFIX="${2:?--config-suffix needs a value}"; shift 2 ;;
@@ -210,6 +215,12 @@ if [[ -z "$RUN_ROOT" ]]; then
   [[ "$SMOKE" -eq 1 ]] && RUN_ROOT="artifacts/runs/$TIMESTAMP-smoke"
 fi
 RUN_ROOT="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$RUN_ROOT")"
+if [[ "$ISOLATE_CHECKPOINTS" -eq 1 && "$SKIP_EXISTING" -eq 1 ]]; then
+  echo "--isolate-checkpoints cannot be combined with --skip-existing" >&2; exit 2
+fi
+if [[ "$ISOLATE_CHECKPOINTS" -eq 1 && ( "$STAGE" == all || "$STAGE" == train ) && -e "$RUN_ROOT" ]]; then
+  echo "Isolated training requires a new --out directory: $RUN_ROOT" >&2; exit 2
+fi
 RUN_LOG="$RUN_ROOT/run.log"
 STATUS_TSV="$RUN_ROOT/status.tsv"
 
@@ -255,7 +266,8 @@ PY
 # ---------------------------------------------------------------------------
 # Build the plan
 # ---------------------------------------------------------------------------
-declare -a PLAN_NAME PLAN_CONFIG PLAN_META PLAN_CSV PLAN_ARTIFACT PLAN_ROWS PLAN_CHECKPOINT PLAN_SOURCE
+PLAN_NAME=(); PLAN_CONFIG=(); PLAN_META=(); PLAN_CSV=()
+PLAN_ARTIFACT=(); PLAN_ROWS=(); PLAN_CHECKPOINT=(); PLAN_SOURCE=()
 
 table_lookup() {
   local want="$1" entry
@@ -275,6 +287,11 @@ fi
 for name in "${ORDER[@]}"; do
   name="${name// /}"
   [[ -z "$name" ]] && continue
+  for planned in "${PLAN_NAME[@]-}"; do
+    if [[ "$planned" == "$name" ]]; then
+      echo "Duplicate dataset '$name'" >&2; exit 2
+    fi
+  done
   if ! entry="$(table_lookup "$name")"; then
     echo "Unknown dataset '$name'. Known: $(printf '%s ' "${DATASET_TABLE[@]%%|*}")" >&2
     exit 2
@@ -287,6 +304,11 @@ for name in "${ORDER[@]}"; do
   fi
   [[ -n "$ROWS_OVERRIDE" ]] && rows="$ROWS_OVERRIDE"
 
+  # Later stages use the archived config rather than a subsequently edited YAML.
+  if [[ "$ISOLATE_CHECKPOINTS" -eq 1 && "$STAGE" != all && "$STAGE" != train ]]; then
+    config="$RUN_ROOT/configs/$name.yaml"
+  fi
+
   if [[ ! -f "$config" ]]; then
     echo "Missing config: $config" >&2
     [[ -n "$CONFIG_SUFFIX" ]] && echo "Supplied configs use standard dataset names; omit --config-suffix unless using a custom variant." >&2
@@ -296,6 +318,10 @@ for name in "${ORDER[@]}"; do
     echo "Could not read $config" >&2; exit 1
   fi
   IFS=$'\t' read -r meta csv artifact checkpoint source <<< "$fields"
+  if [[ "$ISOLATE_CHECKPOINTS" -eq 1 ]]; then
+    artifact="$RUN_ROOT/checkpoints/$name"
+    checkpoint="$artifact/$(basename "$checkpoint")"
+  fi
   [[ -f "$meta" ]] || { echo "Missing metadata for $name: $meta" >&2; exit 1; }
   [[ -f "$csv"  ]] || { echo "Missing CSV for $name: $csv" >&2; exit 1; }
 
@@ -318,10 +344,31 @@ fi
 # Create outputs only after the plan is validated. Dry runs never write files.
 if [[ "$DRY_RUN" -eq 0 ]]; then
   mkdir -p "$RUN_ROOT"/{logs,eval,synthetic,configs} "$REPO_ROOT/artifacts/runs"
-  printf 'dataset\tstage\tstatus\tseconds\tdetail\n' > "$STATUS_TSV"
+  if [[ ! -f "$STATUS_TSV" || "$STAGE" == all || "$STAGE" == train ]]; then
+    printf 'dataset\tstage\tstatus\tseconds\tdetail\n' > "$STATUS_TSV"
+  fi
   ln -sfn "$RUN_ROOT" "$REPO_ROOT/artifacts/runs/latest"
   for i in "${!PLAN_NAME[@]}"; do
-    cp "${PLAN_CONFIG[$i]}" "$RUN_ROOT/configs/${PLAN_NAME[$i]}.yaml"
+    if [[ "$ISOLATE_CHECKPOINTS" -eq 1 && ( "$STAGE" == all || "$STAGE" == train ) ]]; then
+      python3 - "${PLAN_CONFIG[$i]}" "$RUN_ROOT/configs/${PLAN_NAME[$i]}.yaml" \
+        "${PLAN_ARTIFACT[$i]}" "$TRAINING_SEED" <<'PY'
+import sys, yaml
+from tabjepa.config import load_config, project_path
+c = load_config(sys.argv[1])
+for key in ("csv_path", "metadata_path"):
+    c["data"][key] = str(project_path(c["data"][key], c))
+if c.get("flow_source_checkpoint"):
+    c["flow_source_checkpoint"] = str(project_path(c["flow_source_checkpoint"], c))
+c["output"]["directory"] = sys.argv[3]
+c.setdefault("training", {})["seed"] = int(sys.argv[4]) if sys.argv[4] else int(
+    c.get("training", {}).get("seed", c.get("seed", 17)))
+c = {k: v for k, v in c.items() if not k.startswith("_")}
+with open(sys.argv[2], "w") as handle:
+    yaml.safe_dump(c, handle, sort_keys=False)
+PY
+    elif [[ ! -f "$RUN_ROOT/configs/${PLAN_NAME[$i]}.yaml" ]]; then
+      cp "${PLAN_CONFIG[$i]}" "$RUN_ROOT/configs/${PLAN_NAME[$i]}.yaml"
+    fi
   done
 fi
 
@@ -329,6 +376,8 @@ fi
 # Provenance
 # ---------------------------------------------------------------------------
 if [[ "$DRY_RUN" -eq 0 ]]; then
+MANIFEST="$RUN_ROOT/run.env"
+[[ -f "$MANIFEST" ]] && MANIFEST="$RUN_ROOT/last-invocation.env"
 {
   echo "timestamp=$TIMESTAMP"
   echo "host=$(hostname 2>/dev/null || echo unknown)"
@@ -344,11 +393,23 @@ if [[ "$DRY_RUN" -eq 0 ]]; then
   echo "device=$DEVICE"
   echo "seed=$SEED"
   echo "training_seed=${TRAINING_SEED:-from-config}"
+  echo "isolate_checkpoints=$ISOLATE_CHECKPOINTS"
   echo "flow_steps=${FLOW_STEPS:-from-config}"
   echo "bootstrap=$BOOTSTRAP"
   echo "allow_training_overlap=$([[ -n "$ALLOW_OVERLAP" ]] && echo yes || echo no)"
   echo "datasets=${PLAN_NAME[*]}"
-} > "$RUN_ROOT/run.env"
+} > "$MANIFEST"
+# Fingerprint the executed source even when the training machine has no Git metadata.
+if [[ ! -f "$RUN_ROOT/source.sha256" ]]; then
+  python3 - "$RUN_ROOT/source.sha256" <<'PY'
+import hashlib, sys
+from pathlib import Path
+paths = sorted(set(Path('src').rglob('*.py')) | set(Path('scripts').glob('*.py'))
+               | set(Path('scripts').glob('*.sh')) | set(Path('metadata').glob('*.yaml')))
+Path(sys.argv[1]).write_text(''.join(
+    f'{hashlib.sha256(p.read_bytes()).hexdigest()}  {p}\n' for p in paths))
+PY
+fi
 fi
 
 log "TabJEPA-Flow benchmark run $TIMESTAMP"
@@ -371,6 +432,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
         printf '# Reuse checkpoint: %s\n' "${PLAN_CHECKPOINT[$i]}"
       else
         command=(tabjepa-train --config "${PLAN_CONFIG[$i]}")
+        [[ "$ISOLATE_CHECKPOINTS" -eq 1 ]] && command+=(--output-directory "${PLAN_ARTIFACT[$i]}")
         [[ -n "$TRAINING_SEED" ]] && command+=(--training-seed "$TRAINING_SEED")
         [[ "${PLAN_SOURCE[$i]}" != "-" ]] && command+=(--flow-from-checkpoint "${PLAN_SOURCE[$i]}")
         printf '%q ' "${command[@]}"; printf '\n'
@@ -422,7 +484,10 @@ if status_file.exists():
             if name not in rows_by_dataset:
                 rows_by_dataset[name] = {}
                 order.append(name)
-            rows_by_dataset[name][row["stage"]] = row
+            # A later evaluation-only invocation did not undo training/sampling.
+            # Keep the last attempted stage's outcome and duration when skipped.
+            if row["status"] != "skipped" or row["stage"] not in rows_by_dataset[name]:
+                rows_by_dataset[name][row["stage"]] = row
 
 
 def num(value):
@@ -668,7 +733,7 @@ for i in "${!PLAN_NAME[@]}"; do
     echo "rows:      $rows"
     echo "started:   $(date)"
     echo "=============================================================="
-  } > "$logfile"
+  } >> "$logfile"
 
   dataset_ok=1
 
@@ -679,6 +744,7 @@ for i in "${!PLAN_NAME[@]}"; do
       record "$name" train reused 0
     else
       train_cmd=(tabjepa-train --config "$config")
+      [[ "$ISOLATE_CHECKPOINTS" -eq 1 ]] && train_cmd+=(--output-directory "$artifact")
       [[ -n "$TRAINING_SEED" ]] && train_cmd+=(--training-seed "$TRAINING_SEED")
       [[ "$source" != "-" ]] && train_cmd+=(--flow-from-checkpoint "$source")
       if ! run_stage "$name" train "$logfile" "${train_cmd[@]}"; then
@@ -730,6 +796,7 @@ for i in "${!PLAN_NAME[@]}"; do
         retry_cmd=(scripts/run_benchmarks.sh --datasets "$name" --stage evaluate --out "$RUN_ROOT"
                  --seed "$SEED" --bootstrap "$BOOTSTRAP")
       [[ -n "$CONFIG_SUFFIX" ]] && retry_cmd+=(--config-suffix "$CONFIG_SUFFIX")
+      [[ "$ISOLATE_CHECKPOINTS" -eq 1 ]] && retry_cmd+=(--isolate-checkpoints)
       [[ "$SMOKE" -eq 1 ]] && retry_cmd+=(--smoke)
       [[ -n "$ALLOW_OVERLAP" ]] && retry_cmd+=(--allow-overlap)
       log "    $(printf '%q ' "${retry_cmd[@]}")"
