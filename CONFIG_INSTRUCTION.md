@@ -34,13 +34,24 @@ All seven standard dataset configs now use the recipe tested in run
 `20260913-192601`: 60 representation epochs, up to 240 flow epochs, no joint stage,
 normalized residuals, shared decoder heads, independent transformer initialization,
 clean reconstruction weight 0.25, and sample-quality checkpoint selection. These
-are shared experiment settings; quality on the other five datasets is not yet established.
+are shared experiment settings; the full seven-dataset results are reviewed in
+[RUN_REVIEW_20260917_123251.md](RUN_REVIEW_20260917_123251.md).
+All full and smoke configs explicitly set split/validation seed 17 and training
+seed 42. Direct training therefore uses the same seeds as the latest benchmark.
 
 Data paths, split fractions, relationship neighborhoods, batch sizes and output
 folders remain dataset-specific. Heart Disease keeps batch 32 and 15% validation/test
 splits; Credit Card Fraud keeps batch 512. The other full configs use batch 256.
 Smoke configs retain reduced capacity and row limits, one epoch per active stage,
 and 4-step/one-round generation while exercising the same new model features.
+
+Every YAML explicitly declares its numeric likelihood settings. Six datasets use
+`legacy` / `quantile`; Online Shoppers uses `output_mixture` / `output_precision`
+following the paired review. This is the only dataset-specific model-objective
+exception. Each smoke config uses the same likelihood choices as its full config.
+Keep data paths, batch sizes, split fractions, relationship neighborhoods and
+smoke row limits dataset-specific. Existing output paths are retained; use
+`--isolate-checkpoints` to preserve earlier weights when benchmarking.
 
 ```yaml
 # Current benchmark recipe promoted from the September 13 quality experiments.
@@ -57,6 +68,8 @@ data:
   num_workers: 0
   relationship_top_k: 6
 model:
+  zero_inflated_likelihood: legacy
+  numeric_likelihood_bins: quantile
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
@@ -81,6 +94,8 @@ masking:
   minimum_random_mask_rate: 0.1
   maximum_random_mask_rate: 1.0
 training:
+  seed: 42
+  flow_ema_decay: 0.99
   flow_selection: sample_quality
   flow_quality_interval: 10
   representation_epochs: 60
@@ -372,8 +387,8 @@ objectives are not directly comparable. Select using validation sample quality
 and confirm marginals, zero rates, tails, associations, and utility before
 promoting an experiment. The paired seed-42/123 review retains both corrections
 for Shoppers and restores Bank's legacy likelihoods because its utility fell at
-both seeds. Their full/smoke configs explicitly use training seed 42 and split
-seed 17. The other five datasets retain their established objectives. The paired
+both seeds. All seven datasets' full/smoke configs explicitly use training seed
+42 and split seed 17. The other five datasets retain their established objectives. The paired
 wrapper and baseline YAML copies have been removed; completed run directories
 retain their effective configs and checkpoints. See
 [RUN_REVIEW_20260915_175648.md](RUN_REVIEW_20260915_175648.md).
