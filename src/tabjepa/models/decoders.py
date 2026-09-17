@@ -10,6 +10,7 @@ from torch import nn
 
 from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.device import random_categorical, random_uniform
+from tabjepa.models.numeric_bins import NumericOutputBins
 from tabjepa.schema import DatasetSchema, ValueState
 
 
@@ -40,13 +41,17 @@ class MixtureLogisticHead(nn.Module):
     ~27% of the 40-hour spike, invariant to training length and to the number of
     flow steps.
 
-    Both follow from integrating the density over the bin the value actually
-    decodes into, PixelCNN++ style. The bin comes from the fitted quantile grid
+    The legacy objective integrates over a smoothing bin, PixelCNN++ style.
+    That bin comes from the fitted quantile grid
     (``TabularPreprocessor.encoded_quantile_knots``): consecutive knots are one
     quantile step apart, so a bin is narrow in the smooth interior and, at a tied
     value, as wide as the encoded extent of the tie. A mixture component can then
     put a genuine 0.467 of its mass on the 40-hour bin -- fitting this likelihood
     to the real column recovers 0.4619 against an empirical 0.4673.
+
+    Optional output-precision bins instead match the rounded/clipped numeric
+    outputs of inverse preprocessing. Optional mixture zero inflation includes
+    the logistic mass in the zero bin as well as the explicit zero atom.
 
     The result is a *probability*, so the loss is bounded below by zero and is
     directly comparable to a categorical cross-entropy in nats. It is also
@@ -63,10 +68,21 @@ class MixtureLogisticHead(nn.Module):
         components: int,
         zero_inflated: bool,
         quantile_knots: torch.Tensor,
+        *,
+        zero_inflated_likelihood: str = "legacy",
+        output_bins: NumericOutputBins | None = None,
+        atom_interval: tuple[float, float] | None = None,
     ):
         super().__init__()
         self.components = components
         self.zero_inflated = zero_inflated
+        if zero_inflated_likelihood not in {"legacy", "mixture", "output_mixture"}:
+            raise ValueError("zero_inflated_likelihood must be 'legacy', 'mixture' or 'output_mixture'")
+        if zero_inflated and zero_inflated_likelihood == "output_mixture" and atom_interval is None:
+            raise ValueError("output_mixture requires the fitted atom_interval")
+        self.zero_inflated_likelihood = zero_inflated_likelihood
+        self.output_bins = output_bins
+        self.atom_interval = atom_interval
         output_count = components * 3 + (1 if zero_inflated else 0)
         self.projection = nn.Linear(embedding_dim, output_count)
         knots = torch.as_tensor(quantile_knots, dtype=torch.float32).flatten()
@@ -78,7 +94,7 @@ class MixtureLogisticHead(nn.Module):
         self.register_buffer("quantile_knots", knots, persistent=False)
 
     def bin_edges(self, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The bin that ``target`` decodes into: half a quantile step to each side.
+        """Output-precision bins when enabled, otherwise legacy quantile smoothing.
 
         Edges are the *midpoints* between the target and the nearest distinct knot on
         either side, which makes the bins of consecutive knots tile the axis without
@@ -96,6 +112,8 @@ class MixtureLogisticHead(nn.Module):
         ``[-1, 1]`` by construction, which is what bounds the bin probability by one.
         """
 
+        if self.output_bins is not None:
+            return self.output_bins(target)
         knots = self.quantile_knots
         upper_index = torch.searchsorted(
             knots, target.detach().contiguous(), right=True
@@ -118,14 +136,16 @@ class MixtureLogisticHead(nn.Module):
         return (center - half).clamp(min=-1.0), (center + half).clamp(max=1.0)
 
     @staticmethod
-    def _log_sigmoid_difference(upper: torch.Tensor, lower: torch.Tensor) -> torch.Tensor:
+    def _log_sigmoid_difference(
+        upper: torch.Tensor, lower: torch.Tensor, gap: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         """``log(sigmoid(upper) - sigmoid(lower))`` for ``upper >= lower``, stably.
 
         Uses the identity ``s(u) - s(l) = s(u) * s(-l) * (1 - exp(-(u - l)))``, so no
         two saturated sigmoids are ever subtracted from one another.
         """
 
-        gap = (upper - lower).clamp_min(1e-12)
+        gap = (upper - lower if gap is None else gap).clamp_min(1e-12)
         return (
             F.logsigmoid(upper)
             + F.logsigmoid(-lower)
@@ -139,16 +159,39 @@ class MixtureLogisticHead(nn.Module):
         log_scales: torch.Tensor,
     ) -> torch.Tensor:
         lower, upper = self.bin_edges(target)
+        exact_atom = self.zero_inflated and self.zero_inflated_likelihood == "output_mixture"
+        if exact_atom:
+            assert self.atom_interval is not None
+            atom_lower, atom_upper = self.atom_interval
+            is_atom = (target >= atom_lower) & (target <= atom_upper)
+            # Smoothed nonzero bins must not claim mass that decodes to the
+            # atom. A target lies on one side of the monotone atom preimage.
+            lower = torch.where(target > atom_upper, lower.clamp_min(atom_upper), lower)
+            upper = torch.where(target < atom_lower, upper.clamp_max(atom_lower), upper)
+            lower = torch.where(is_atom, torch.full_like(lower, atom_lower), lower)
+            upper = torch.where(is_atom, torch.full_like(upper, atom_upper), upper)
         inverse_scale = torch.exp(-log_scales)
         bin_log_probability = self._log_sigmoid_difference(
             (upper.unsqueeze(-1) - means) * inverse_scale,
             (lower.unsqueeze(-1) - means) * inverse_scale,
+            # Precision bins can be much narrower than a quantile step. Compute
+            # their width before subtracting a far-away mean to avoid losing it
+            # to cancellation in saturated logistic tails.
+            gap=(upper - lower).unsqueeze(-1) * inverse_scale
+            if self.output_bins is not None or exact_atom else None,
         )
         truncation_log_mass = self._log_sigmoid_difference(
             (1.0 - means) * inverse_scale,
             (-1.0 - means) * inverse_scale,
         )
-        return bin_log_probability - truncation_log_mass
+        log_probability = bin_log_probability - truncation_log_mass
+        if exact_atom:
+            # A continuous point has exactly zero logistic mass, not the
+            # numerical width floor used to keep log differences well behaved.
+            log_probability = log_probability.masked_fill(
+                (upper <= lower).unsqueeze(-1), float("-inf")
+            )
+        return log_probability
 
     def distribution_parameters(self, hidden: torch.Tensor) -> tuple[torch.Tensor, ...]:
         raw = self.projection(hidden)
@@ -167,11 +210,19 @@ class MixtureLogisticHead(nn.Module):
     ) -> torch.Tensor:
         parameters = self.distribution_parameters(hidden)
         logits, means, log_scales = parameters[:3]
-        binned_log_probability = torch.logsumexp(
-            F.log_softmax(logits, dim=-1)
-            + self._component_log_probability(target, means, log_scales),
-            dim=-1,
-        )
+        components = self._component_log_probability(target, means, log_scales)
+        if self.zero_inflated and self.zero_inflated_likelihood == "output_mixture":
+            # logsumexp of all -inf has undefined gradients. Substitute finite
+            # operands on empty intervals, then restore their exact zero mass.
+            empty = torch.isneginf(components).all(dim=-1)
+            components = torch.where(empty.unsqueeze(-1), torch.zeros_like(components), components)
+            binned_log_probability = torch.logsumexp(
+                F.log_softmax(logits, dim=-1) + components, dim=-1,
+            ).masked_fill(empty, float("-inf"))
+        else:
+            binned_log_probability = torch.logsumexp(
+                F.log_softmax(logits, dim=-1) + components, dim=-1,
+            )
         if not self.zero_inflated:
             return -binned_log_probability
         zero_logits = parameters[3]
@@ -182,6 +233,24 @@ class MixtureLogisticHead(nn.Module):
         )
         zero_log_prob = -F.softplus(-zero_logits)
         nonzero_log_prob = -F.softplus(zero_logits) + binned_log_probability
+        if self.zero_inflated_likelihood == "output_mixture":
+            assert self.atom_interval is not None
+            lower, upper = self.atom_interval
+            is_zero = (target >= lower) & (target <= upper)
+            zero_log_prob = torch.logaddexp(zero_log_prob, nonzero_log_prob)
+        elif self.zero_inflated_likelihood == "mixture":
+            # The logistic branch can land in the zero bin too. For precision
+            # bins, compare decoded outputs: clipping can map the zero atom to
+            # a nonzero boundary value. Avoid the legacy isclose tolerance,
+            # which can label distinct fine-precision outputs as zero.
+            if self.output_bins is not None:
+                is_zero = self.output_bins.contains_atom(target, zero_value)
+            else:
+                lower, upper = self.bin_edges(target)
+                is_zero = (lower <= zero_value) & (
+                    (zero_value < upper) | ((upper == 1) & (zero_value == 1))
+                )
+            zero_log_prob = torch.logaddexp(zero_log_prob, nonzero_log_prob)
         return -torch.where(is_zero, zero_log_prob, nonzero_log_prob)
 
     def sample(
@@ -201,8 +270,9 @@ class MixtureLogisticHead(nn.Module):
         drawing the uniform from ``[F(-1), F(1)]`` instead redistributes that mass
         across the interior, where it belongs.
 
-        ``negative_log_likelihood`` normalizes by the same truncation mass, so the
-        distribution being sampled here is exactly the one being fitted.
+        ``negative_log_likelihood`` uses the same component truncation mass.
+        Exact agreement for rounded outputs additionally requires output-precision
+        bins and, for zero-inflated heads, the mixture likelihood option.
         """
 
         parameters = self.distribution_parameters(hidden)
@@ -269,6 +339,12 @@ class HeterogeneousDecoder(nn.Module):
         self.preprocessor = preprocessor
         embedding_dim = int(model_config["embedding_dim"])
         components = int(model_config["continuous_mixture_components"])
+        numeric_bins = str(model_config.get("numeric_likelihood_bins", "quantile"))
+        if numeric_bins not in {"quantile", "output_precision"}:
+            raise ValueError("numeric_likelihood_bins must be 'quantile' or 'output_precision'")
+        zero_likelihood = str(model_config.get("zero_inflated_likelihood", "legacy"))
+        if zero_likelihood not in {"legacy", "mixture", "output_mixture"}:
+            raise ValueError("zero_inflated_likelihood must be 'legacy', 'mixture' or 'output_mixture'")
         value_heads: list[nn.Module] = []
         zero_values: list[float] = []
         for feature in schema.features:
@@ -282,6 +358,16 @@ class HeterogeneousDecoder(nn.Module):
                         components,
                         zero_inflated,
                         torch.from_numpy(preprocessor.encoded_quantile_knots(feature.name)),
+                        zero_inflated_likelihood=zero_likelihood,
+                        atom_interval=(
+                            preprocessor.numeric_atom_interval(feature.name)
+                            if zero_inflated and zero_likelihood == "output_mixture" else None
+                        ),
+                        output_bins=(
+                            NumericOutputBins(preprocessor, feature)
+                            if numeric_bins == "output_precision"
+                            and feature.effective_decimal_places is not None else None
+                        ),
                     )
                 )
                 zero_values.append(preprocessor.encoded_numeric_value(feature.name, 0.0))

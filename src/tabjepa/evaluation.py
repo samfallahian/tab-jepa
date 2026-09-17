@@ -211,6 +211,12 @@ def _evaluate_column(real: pd.Series, candidate: pd.Series, feature: FeatureSpec
                 "candidate_std": _safe_std(candidate_values),
                 "real_median": _safe_median(real_values),
                 "candidate_median": _safe_median(candidate_values),
+                # Exact zeros use ALL rows as the denominator, matching missing
+                # rates. Near-zero positive values do not count as point mass.
+                "real_zero_rate": float(np.count_nonzero(real_values == 0) / len(real)),
+                "candidate_zero_rate": float(np.count_nonzero(candidate_values == 0) / len(candidate)),
+                "real_p99": float(np.quantile(real_values, .99)) if len(real_values) else None,
+                "candidate_p99": float(np.quantile(candidate_values, .99)) if len(candidate_values) else None,
             }
         )
     else:

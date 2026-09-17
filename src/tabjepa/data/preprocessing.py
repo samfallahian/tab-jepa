@@ -277,6 +277,44 @@ class TabularPreprocessor:
         base = self._base_forward(np.asarray([value], dtype=np.float64), fitted.transform)
         return float(np.interp(base, fitted.x_knots, fitted.q_knots)[0])
 
+    def numeric_transform_knots(self, feature_name: str) -> tuple[np.ndarray, np.ndarray]:
+        """Return independent copies of the fitted base-value and encoded grids."""
+        fitted = self._states[feature_name]
+        if not isinstance(fitted, _NumericState):
+            raise TypeError(f"{feature_name} is not numeric")
+        return fitted.x_knots.copy(), fitted.q_knots.copy()
+
+    def numeric_atom_interval(self, feature_name: str, value: float = 0.0) -> tuple[float, float]:
+        """Encoded preimage of the atom's actual rounded/clipped output.
+
+        An unrounded interior value has zero width. Only real output plateaus
+        (rounding, clipping, or the constant ends of the fitted grid) add width.
+        Compute once in float64 when constructing a head, not per training batch.
+        """
+        fitted = self._states[feature_name]
+        if not isinstance(fitted, _NumericState):
+            raise TypeError(f"{feature_name} is not numeric")
+        feature = self.schema.feature(feature_name)
+        atom = self.encoded_numeric_value(feature_name, value)
+        output = float(self._inverse_numeric(np.asarray([atom]), fitted, feature)[0])
+        precision = feature.effective_decimal_places
+        lower_raw = upper_raw = output
+        if precision is not None:
+            factor = 10.0 ** precision
+            lower_raw, upper_raw = output - .5 / factor, output + .5 / factor
+            if feature.lower is not None and output <= feature.lower:
+                upper_raw = (np.floor(output * factor) + .5) / factor
+            if feature.upper is not None and output >= feature.upper:
+                lower_raw = (np.ceil(output * factor) - .5) / factor
+        lower = self.encoded_numeric_value(feature_name, lower_raw)
+        upper = self.encoded_numeric_value(feature_name, upper_raw)
+        endpoints = self._inverse_numeric(np.asarray([-1., 1.]), fitted, feature)
+        if output == endpoints[0]:
+            lower = -1.0
+        if output == endpoints[1]:
+            upper = 1.0
+        return lower, upper
+
     def to_state_dict(self) -> dict[str, Any]:
         self._require_fitted()
         encoded_states: dict[str, Any] = {}
