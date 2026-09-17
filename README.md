@@ -292,8 +292,8 @@ tabjepa-train --config configs/bank_marketing.yaml
 evaluates every dataset in sequence, and is built to be started and left alone:
 
 ```bash
-scripts/run_benchmarks.sh --smoke            # minutes -- proves the pipeline works
-nohup scripts/run_benchmarks.sh > /dev/null 2>&1 &
+bash scripts/run_benchmarks.sh --smoke --isolate-checkpoints  # minutes -- proves the pipeline works
+nohup bash scripts/run_benchmarks.sh --training-seed 42 --seed 17 --isolate-checkpoints > /dev/null 2>&1 &
 tail -f artifacts/runs/latest/run.log
 cat artifacts/runs/latest/summary.md
 ```
@@ -311,12 +311,16 @@ artifacts/runs/<timestamp>/
   eval/*.json       # full per-column and per-pair evaluation reports
   synthetic/*.csv   # the generated rows that were scored
   logs/*.log        # train + sample + evaluate output, one file per dataset
+  checkpoints/*/   # isolated weights and holdouts with --isolate-checkpoints
+  configs/*.yaml   # effective configs for isolated runs
   status.tsv        # per-stage status and wall clock
   run.env           # host, commit, torch version, device, seed
 ```
 
-Checkpoints stay in each config's own `output.directory`, so `--skip-existing`
-reuses any existing checkpoint at that destination without retraining; it does not resume optimizer state. Deleting a run directory leaves checkpoints in place. Generation is
+With `--isolate-checkpoints`, checkpoints belong to the run directory; preserve
+that directory to retain its weights and holdouts. Without that flag, checkpoints
+stay in the config's `output.directory`, and `--skip-existing` reuses those weights
+without resuming optimizer state. Generation is
 scored at 20,000 rows per dataset (50,000 for Credit Card Fraud, whose 0.172%
 positive rate leaves too few frauds in a smaller sample); `--rows` overrides.
 `--stage evaluate` re-scores existing synthetic CSVs, which is the cheap fix when
@@ -343,7 +347,7 @@ batch sizes and relationship neighborhoods are retained. This is a common starti
 point for cross-dataset experiments, not a claim that every dataset is tuned.
 
 The `-encoder`, `-flow`, and `-quality` experimental YAML files have been removed.
-Use `scripts/run_benchmarks.sh --fail-fast` for all seven datasets, with no config
+Use `bash scripts/run_benchmarks.sh --isolate-checkpoints` for all seven datasets, with no config
 suffix. Use `--smoke` for the reduced versions. Standard configs train from scratch
 and require no saved encoder. Omit `--skip-existing` on the first run with the new
 settings so old checkpoints are not silently reused. Existing checkpoint artifacts
@@ -404,3 +408,48 @@ Current configs compare raw flow weights with an exponential weight average
 saved. Set it to 0 for the raw-only control. No encoder/decoder averaging is added.
 Classification evaluation JSON now reports class counts and per-class recall so
 minority-class failures are visible alongside aggregate utility.
+
+### Reviewed numeric decoder settings and full benchmark
+
+The paired seed-42/123 review is in
+[RUN_REVIEW_20260915_175648.md](RUN_REVIEW_20260915_175648.md).
+Online Shoppers retains `zero_inflated_likelihood: output_mixture` and
+`numeric_likelihood_bins: output_precision`. Bank retains `legacy` / `quantile`:
+the correction lowered its utility at both seeds. The other five datasets keep
+their established objectives. Both Bank/Shoppers full and smoke configs explicitly
+use training seed 42; top-level split/validation seed remains 17.
+
+The corrections distinguish exact continuous zeros from nearby positive values
+and use actual rounding intervals for declared-precision outputs. They require
+retraining; existing checkpoint sampling and parameter shapes are unchanged.
+The temporary numeric-baseline configs and paired wrapper have been removed.
+Completed experiments retain their configs, checkpoints, holdouts and reports.
+
+From the repository root, run all seven datasets with one shared training seed:
+
+```bash
+bash scripts/run_benchmarks.sh --training-seed 42 --seed 17 --isolate-checkpoints
+```
+
+This trains, samples and evaluates every dataset. A failed dataset is recorded;
+the others continue, and the script exits nonzero if any failed. Add `--fail-fast`
+to stop on the first error, or `--smoke --bootstrap 0` for a reduced pipeline check.
+Add `--dry-run` to inspect the commands without training or writing artifacts.
+
+Each run stores its own `checkpoints/<dataset>/` (weights and holdout), resolved
+`configs/`, `source.sha256`, logs, generated CSVs and evaluations. Earlier weights
+are preserved. Follow `artifacts/runs/latest/run.log` for stage progress and
+`artifacts/runs/latest/logs/<dataset>.log` for epochs; results accumulate in
+`artifacts/runs/latest/summary.md`.
+
+To regenerate and evaluate a saved run, use `--isolate-checkpoints --stage
+postprocess --out <run-directory>` with its original dataset selection. Use
+`--stage evaluate` to re-score existing samples. The runner uses archived configs
+and preserves training status, durations, logs and the original `run.env`;
+the new invocation is recorded in `last-invocation.env`.
+
+Numeric reports include exact-zero rates (divided by all rows) and observed-value
+99th percentiles. Aggregate scores are unchanged. Shoppers' quality gain is modest,
+tails still vary by seed, and strong dependencies remain underfit. These reviewed
+holdouts have now informed the recipe: use fresh seeds and an untouched split for
+an independent confirmation rather than calling a repeat an unbiased final test.

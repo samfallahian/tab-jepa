@@ -335,6 +335,49 @@ Number of logistic components used by every continuous and count decoder. Column
 
 Start with `5`; tune using held-out likelihood, distributional fidelity, mode coverage, and tail metrics.
 
+### Optional numeric likelihood corrections
+
+These two independent model options affect training only. Their defaults preserve
+the existing objective, checkpoint compatibility, and sampling behavior:
+
+```yaml
+model:
+  zero_inflated_likelihood: legacy  # legacy | mixture | output_mixture
+  numeric_likelihood_bins: quantile  # quantile | output_precision
+```
+
+- `zero_inflated_likelihood: output_mixture` fits the explicit zero atom plus
+  logistic mass that actually decodes to the same output. Unrounded continuous
+  zeros normally have zero logistic mass; nearby positive values cannot substitute
+  for them. Rounding, clipping, and fitted endpoint plateaus are accounted for.
+  Nonzero smoothing bins exclude any interval belonging to the atom.
+- `mixture` preserves the first experiment's smoothing-bin treatment for
+  reproducibility. It can underfit exact continuous zeros; use `output_mixture`
+  for new corrected-objective experiments. `legacy` preserves the original
+  gate-only zero objective. None of these options changes fixed-weight sampling.
+- `numeric_likelihood_bins: output_precision` integrates over the encoded interval
+  that inverse preprocessing rounds to the target output. It applies to counts
+  and continuous features with declared `decimal_places`, including signed
+  `log1p` transforms, ties, and clipped endpoints. Features without declared
+  output precision keep quantile smoothing. The fitted grids are rebuilt from
+  the saved preprocessor; no learned parameters or checkpoint format changes
+  are introduced.
+
+To enable both corrections in an experimental config, set `output_mixture` and
+`output_precision`. Start with separate ablations of each option against the
+unchanged standard config, using a distinct output directory to preserve the
+baseline checkpoint. Train representation and flow again; changing these options
+does not improve samples from already-trained weights. Loss values across these
+objectives are not directly comparable. Select using validation sample quality
+and confirm marginals, zero rates, tails, associations, and utility before
+promoting an experiment. The paired seed-42/123 review retains both corrections
+for Shoppers and restores Bank's legacy likelihoods because its utility fell at
+both seeds. Their full/smoke configs explicitly use training seed 42 and split
+seed 17. The other five datasets retain their established objectives. The paired
+wrapper and baseline YAML copies have been removed; completed run directories
+retain their effective configs and checkpoints. See
+[RUN_REVIEW_20260915_175648.md](RUN_REVIEW_20260915_175648.md).
+
 ### `model.relationship_bias_strength`
 
 - Type: floating point
@@ -809,13 +852,13 @@ retain the experiment history. Use standard filenames and omit `--config-suffix`
 
 ```bash
 # All seven datasets, full training -> sampling -> evaluation.
-scripts/run_benchmarks.sh --fail-fast
+bash scripts/run_benchmarks.sh --training-seed 42 --seed 17 --isolate-checkpoints
 
 # All seven reduced pipeline checks.
-scripts/run_benchmarks.sh --smoke --fail-fast
+bash scripts/run_benchmarks.sh --smoke --training-seed 42 --isolate-checkpoints --bootstrap 0
 
-# Only regenerate and evaluate using standard-config checkpoint destinations.
-scripts/run_benchmarks.sh --stage postprocess --fail-fast
+# Regenerate and evaluate an existing isolated run; replace <run-directory>.
+bash scripts/run_benchmarks.sh --isolate-checkpoints --stage postprocess --out <run-directory>
 ```
 
 Standard configs contain no `flow_source_checkpoint`: they fit preprocessing and
