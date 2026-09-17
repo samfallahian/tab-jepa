@@ -1,3 +1,4 @@
+# Retain legacy likelihoods: the paired correction reduced Bank utility at both seeds.
 # Small pipeline check using the current model features and quality selection.
 # Reduced capacity, row limits and one-epoch stages; not a quality benchmark.
 seed: 17
@@ -13,6 +14,8 @@ data:
   max_train_rows: 512
   max_validation_rows: 128
 model:
+  zero_inflated_likelihood: legacy
+  numeric_likelihood_bins: quantile
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
@@ -37,6 +40,7 @@ masking:
   minimum_random_mask_rate: 0.1
   maximum_random_mask_rate: 1.0
 training:
+  seed: 42
   flow_ema_decay: 0.99
   flow_selection: sample_quality
   flow_quality_interval: 1
@@ -67,5 +71,5 @@ sampling:
   flow_steps: 4
   refinement_rounds: 1
 output:
-  directory: artifacts/bank-marketing-smoke
+  directory: artifacts/bank-marketing-reviewed-smoke
   checkpoint_name: checkpoint.pt

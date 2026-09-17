@@ -1,3 +1,4 @@
+# Output-aware likelihoods retained after the paired 42/123 seed review.
 # Current benchmark recipe promoted from the September 13 quality experiments.
 # Trains representation then frozen-backbone flow; no source checkpoint required.
 # Dataset paths, split fractions, batch size and relationship_top_k stay dataset-specific.
@@ -12,6 +13,8 @@ data:
   num_workers: 0
   relationship_top_k: 6
 model:
+  zero_inflated_likelihood: output_mixture
+  numeric_likelihood_bins: output_precision
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
@@ -36,6 +39,7 @@ masking:
   minimum_random_mask_rate: 0.1
   maximum_random_mask_rate: 1.0
 training:
+  seed: 42
   flow_ema_decay: 0.99
   flow_selection: sample_quality
   flow_quality_interval: 10
@@ -66,5 +70,5 @@ sampling:
   flow_steps: 128
   refinement_rounds: 2
 output:
-  directory: artifacts/online-shoppers
+  directory: artifacts/online-shoppers-reviewed
   checkpoint_name: checkpoint.pt
