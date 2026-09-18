@@ -66,6 +66,9 @@ ROWS_OVERRIDE=""
 STAGE="all"
 SKIP_EXISTING=0
 ISOLATE_CHECKPOINTS=0
+GPUS_ARG=""
+WORKER=0
+WORKER_GPU=""
 FAIL_FAST=0
 ALLOW_OVERLAP=""
 BOOTSTRAP=60
@@ -106,6 +109,15 @@ Options:
   --isolate-checkpoints Train into <run>/checkpoints/<dataset>, preserving shared weights.
                         Use the same flag and --out for later postprocess/evaluate.
                         Fresh training requires a new run directory; no --skip-existing.
+  --gpus LIST|auto      Run datasets in parallel, one per GPU, e.g. --gpus 0,1 or
+                        --gpus auto to use every visible CUDA device. Each dataset
+                        runs in its own process pinned with CUDA_VISIBLE_DEVICES, so
+                        it still sees a single device and its numbers are identical
+                        to a sequential run -- only the wall clock changes. Datasets
+                        are handed out from a shared queue, so a long one does not
+                        idle the other GPU; put the longest dataset first for the
+                        best balance. Omitted, or a single GPU, runs exactly as
+                        before. This does NOT split one dataset across GPUs.
   --allow-overlap       Pass --allow-training-overlap to tabjepa-evaluate.
                         Off by default on purpose: that guard catches an
                         evaluation scored against training rows, which silently
@@ -130,6 +142,10 @@ while [[ $# -gt 0 ]]; do
     --device)        DEVICE="${2:?--device needs a value}"; shift 2 ;;
     --training-seed) TRAINING_SEED="${2:?--training-seed needs a value}"; shift 2 ;;
     --isolate-checkpoints) ISOLATE_CHECKPOINTS=1; shift ;;
+    --gpus)          GPUS_ARG="${2:?--gpus needs a value}"; shift 2 ;;
+    # Internal: one worker process running a single dataset on an already-pinned
+    # GPU. The parent owns the run directory, provenance and summary.
+    --worker-internal) WORKER=1; WORKER_GPU="${2:?--worker-internal needs a value}"; shift 2 ;;
     --seed)          SEED="${2:?--seed needs a value}"; shift 2 ;;
     --flow-steps)    FLOW_STEPS="${2:?--flow-steps needs a value}"; shift 2 ;;
     --config-suffix) CONFIG_SUFFIX="${2:?--config-suffix needs a value}"; shift 2 ;;
@@ -199,6 +215,50 @@ MISSING
   exit 1
 fi
 
+# ---------------------------------------------------------------------------
+# GPU selection
+#
+# Parallelism here is across *datasets*, never inside one. The model is ~11M
+# parameters over ~30 tokens per row, so a training step is dominated by kernel
+# launch and Python overhead rather than arithmetic; splitting one such step
+# across two GPUs would add an all-reduce to a step that is already overhead
+# bound, and would change the effective batch and the RNG stream, so the numbers
+# would move. The seven datasets are independent, so running them side by side is
+# near-linear in wall clock and leaves every per-dataset number untouched.
+# ---------------------------------------------------------------------------
+GPUS=()
+if [[ "$WORKER" -eq 0 && -n "$GPUS_ARG" ]]; then
+  if [[ "$GPUS_ARG" == auto ]]; then
+    GPUS_ARG="$(nvidia-smi --query-gpu=index --format=csv,noheader 2>/dev/null \
+      | tr -d ' ' | paste -sd, - || true)"
+    if [[ -z "$GPUS_ARG" ]]; then
+      GPUS_ARG="$(python3 -c 'import torch; print(",".join(str(i) for i in range(torch.cuda.device_count())))' 2>/dev/null || true)"
+    fi
+    if [[ -z "$GPUS_ARG" ]]; then
+      echo "--gpus auto found no CUDA device; continuing on the default device" >&2
+    fi
+  fi
+  if [[ -n "$GPUS_ARG" ]]; then
+    IFS=',' read -r -a REQUESTED_GPUS <<< "$GPUS_ARG"
+    for gpu in "${REQUESTED_GPUS[@]}"; do
+      gpu="${gpu// /}"
+      [[ -z "$gpu" ]] && continue
+      if [[ ! "$gpu" =~ ^[0-9]+$ ]]; then
+        echo "--gpus takes comma-separated device indices or 'auto' (got '$gpu')" >&2; exit 2
+      fi
+      for seen in "${GPUS[@]-}"; do
+        [[ "$seen" == "$gpu" ]] && { echo "--gpus lists device $gpu twice" >&2; exit 2; }
+      done
+      GPUS+=("$gpu")
+    done
+  fi
+fi
+# A single device needs no orchestration at all: pin it and take the ordinary
+# sequential path, which is also what a single-GPU machine gets from --gpus auto.
+if [[ "${#GPUS[@]}" -eq 1 ]]; then
+  export CUDA_VISIBLE_DEVICES="${GPUS[0]}"
+fi
+
 # Line-buffer the child processes when coreutils is available, so `tail -f`
 # tracks progress instead of showing 4KB blocks.
 STDBUF=()
@@ -218,23 +278,34 @@ RUN_ROOT="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).exp
 if [[ "$ISOLATE_CHECKPOINTS" -eq 1 && "$SKIP_EXISTING" -eq 1 ]]; then
   echo "--isolate-checkpoints cannot be combined with --skip-existing" >&2; exit 2
 fi
-if [[ "$ISOLATE_CHECKPOINTS" -eq 1 && ( "$STAGE" == all || "$STAGE" == train ) && -e "$RUN_ROOT" ]]; then
+if [[ "$WORKER" -eq 0 && "$ISOLATE_CHECKPOINTS" -eq 1 \
+      && ( "$STAGE" == all || "$STAGE" == train ) && -e "$RUN_ROOT" ]]; then
   echo "Isolated training requires a new --out directory: $RUN_ROOT" >&2; exit 2
 fi
 RUN_LOG="$RUN_ROOT/run.log"
 STATUS_TSV="$RUN_ROOT/status.tsv"
 
+LOG_PREFIX=""
+[[ "$WORKER" -eq 1 ]] && LOG_PREFIX="[gpu $WORKER_GPU] "
+
 log() {
   if [[ "$DRY_RUN" -eq 1 ]]; then
-    printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*"
+    printf '[%s] %s%s\n' "$(date +%H:%M:%S)" "$LOG_PREFIX" "$*"
   else
-    printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" | tee -a "$RUN_LOG"
+    # Workers append to the same log. Each call is one short write to a file
+    # opened O_APPEND, so lines interleave whole rather than tearing.
+    printf '[%s] %s%s\n' "$(date +%H:%M:%S)" "$LOG_PREFIX" "$*" | tee -a "$RUN_LOG"
   fi
 }
 rule() { log "------------------------------------------------------------------"; }
 
 record() {
   # dataset, stage, status, seconds, detail
+  #
+  # Safe to call from parallel workers: `>>` opens the file O_APPEND and one
+  # `printf` of a line this short is a single write well under PIPE_BUF, which
+  # Linux will not interleave with another writer's. No lock is needed, and the
+  # summary reads the file back keyed by dataset rather than by position.
   printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "${5:-}" >> "$STATUS_TSV"
 }
 
@@ -342,12 +413,15 @@ if [[ "${#PLAN_NAME[@]}" -eq 0 ]]; then
 fi
 
 # Create outputs only after the plan is validated. Dry runs never write files.
-if [[ "$DRY_RUN" -eq 0 ]]; then
+# Workers inherit a prepared directory: re-running this would reset status.tsv
+# and re-copy configs underneath a sibling that is already training.
+if [[ "$DRY_RUN" -eq 0 && "$WORKER" -eq 0 ]]; then
   mkdir -p "$RUN_ROOT"/{logs,eval,synthetic,configs} "$REPO_ROOT/artifacts/runs"
   if [[ ! -f "$STATUS_TSV" || "$STAGE" == all || "$STAGE" == train ]]; then
     printf 'dataset\tstage\tstatus\tseconds\tdetail\n' > "$STATUS_TSV"
   fi
   ln -sfn "$RUN_ROOT" "$REPO_ROOT/artifacts/runs/latest"
+  printf '%s\n' "${PLAN_NAME[@]}" > "$RUN_ROOT/.plan"
   for i in "${!PLAN_NAME[@]}"; do
     if [[ "$ISOLATE_CHECKPOINTS" -eq 1 && ( "$STAGE" == all || "$STAGE" == train ) ]]; then
       python3 - "${PLAN_CONFIG[$i]}" "$RUN_ROOT/configs/${PLAN_NAME[$i]}.yaml" \
@@ -375,7 +449,7 @@ fi
 # ---------------------------------------------------------------------------
 # Provenance
 # ---------------------------------------------------------------------------
-if [[ "$DRY_RUN" -eq 0 ]]; then
+if [[ "$DRY_RUN" -eq 0 && "$WORKER" -eq 0 ]]; then
 MANIFEST="$RUN_ROOT/run.env"
 [[ -f "$MANIFEST" ]] && MANIFEST="$RUN_ROOT/last-invocation.env"
 {
@@ -412,15 +486,18 @@ PY
 fi
 fi
 
-log "TabJEPA-Flow benchmark run $TIMESTAMP"
-log "run directory: $RUN_ROOT"
-log "stage=$STAGE smoke=$SMOKE device=$DEVICE seed=$SEED"
-rule
-log "DATASET                CONFIG                                 ROWS"
-for i in "${!PLAN_NAME[@]}"; do
-  log "${PLAN_NAME[$i]}  ${PLAN_CONFIG[$i]}  ${PLAN_ROWS[$i]}"
-done
-rule
+if [[ "$WORKER" -eq 0 ]]; then
+  log "TabJEPA-Flow benchmark run $TIMESTAMP"
+  log "run directory: $RUN_ROOT"
+  log "stage=$STAGE smoke=$SMOKE device=$DEVICE seed=$SEED"
+  [[ "${#GPUS[@]}" -gt 1 ]] && log "gpus=${GPUS[*]} (one dataset per gpu)"
+  rule
+  log "DATASET                CONFIG                                 ROWS"
+  for i in "${!PLAN_NAME[@]}"; do
+    log "${PLAN_NAME[$i]}  ${PLAN_CONFIG[$i]}  ${PLAN_ROWS[$i]}"
+  done
+  rule
+fi
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   log "DRY RUN -- commands only"
@@ -463,7 +540,7 @@ fi
 # ---------------------------------------------------------------------------
 write_summary() {
   python3 - "$RUN_ROOT" <<'PY' || echo "(summary generation failed)" >&2
-import csv, json, sys
+import csv, json, math, sys
 from pathlib import Path
 
 run = Path(sys.argv[1])
@@ -476,6 +553,14 @@ if env_file.exists():
             env[key] = value
 
 rows_by_dataset, order = {}, []
+# Parallel workers append to status.tsv as they finish, so first-appearance order
+# is completion order. `.plan` records the requested order, which keeps summary.md
+# row-comparable with a sequential run of the same datasets.
+planned = []
+plan_file = run / ".plan"
+if plan_file.exists():
+    planned = [line.strip() for line in plan_file.read_text().splitlines() if line.strip()]
+
 status_file = run / "status.tsv"
 if status_file.exists():
     with status_file.open() as handle:
@@ -497,6 +582,11 @@ def num(value):
 def fmt(value, spec="{:.4f}"):
     return spec.format(value) if isinstance(value, (int, float)) else "n/a"
 
+
+if planned:
+    order = [name for name in planned if name in rows_by_dataset] + [
+        name for name in order if name not in planned
+    ]
 
 records = []
 for name in order:
@@ -522,7 +612,18 @@ for name in order:
         detection = payload.get("detection") or {}
         privacy = payload.get("privacy") or {}
         overview = payload.get("overview") or {}
+        # The numeric column whose spread is furthest from the real spread, as a
+        # ratio. The aggregates cannot see this: run 20260917 scored creditcard at
+        # 0.964 univariate fidelity while V28 had a 12.8x standard deviation.
+        worst_ratio = None
+        for column in payload.get("columns") or []:
+            ratio = num(column.get("std_ratio"))
+            if ratio is None or ratio <= 0:
+                continue
+            if worst_ratio is None or abs(math.log(ratio)) > abs(math.log(worst_ratio)):
+                worst_ratio = ratio
         record.update(
+            worst_std_ratio=worst_ratio,
             overall=num(aggregate.get("overall_quality")),
             univariate=num(aggregate.get("univariate_fidelity")),
             associations=num(aggregate.get("association_fidelity")),
@@ -542,7 +643,7 @@ columns = [
     "dataset", "train_status", "train_seconds", "sample_status", "sample_seconds",
     "evaluate_status", "evaluate_seconds", "real_rows", "candidate_rows",
     "overall", "univariate", "associations", "detection_quality", "roc_auc",
-    "utility_relative", "constraint_validity", "exact_match_rate",
+    "utility_relative", "constraint_validity", "worst_std_ratio", "exact_match_rate",
     "candidate_duplicate_rate", "retention", "warnings",
 ]
 with (run / "summary.csv").open("w", newline="") as handle:
@@ -574,8 +675,8 @@ lines = [
     "",
     "## Results",
     "",
-    "| Dataset | Status | Overall | Univariate | Assoc | Detect AUC | Utility | Constraints | Retention | Train |",
-    "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    "| Dataset | Status | Overall | Univariate | Assoc | Detect AUC | Utility | Constraints | Retention | Std ratio | Train |",
+    "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
 ]
 for record in records:
     statuses = [record.get(f"{s}_status") for s in ("train", "sample", "evaluate")]
@@ -586,13 +687,14 @@ for record in records:
                   if record.get(f"{s}_status") not in ("ok", "skipped", "reused")]
         status = "FAILED: " + ",".join(failed)
     lines.append(
-        "| `{dataset}` | {status} | {overall} | {univ} | {assoc} | {auc} | {util} | {cons} | {ret} | {train} |".format(
+        "| `{dataset}` | {status} | {overall} | {univ} | {assoc} | {auc} | {util} | {cons} | {ret} | {spread} | {train} |".format(
             dataset=record["dataset"], status=status,
             overall=fmt(record.get("overall")), univ=fmt(record.get("univariate")),
             assoc=fmt(record.get("associations")), auc=fmt(record.get("roc_auc")),
             util=fmt(record.get("utility_relative")),
             cons=fmt(record.get("constraint_validity")),
             ret=record.get("retention") or "n/a",
+            spread=fmt(record.get("worst_std_ratio"), "{:.2f}x"),
             train=hms(record.get("train_seconds")),
         )
     )
@@ -603,7 +705,10 @@ lines += [
     "`Detect AUC` is a real-vs-synthetic classifier: **0.5 is the target**, 1.0 means",
     "trivially distinguishable. `Retention` is the share of association strength kept",
     "over the column pairs whose real association exceeds 0.2 -- the metric whole-matrix",
-    "`Assoc` is known to hide, so read it first when comparing runs.",
+    "`Assoc` is known to hide, so read it first when comparing runs. `Std ratio` is the",
+    "numeric column whose synthetic standard deviation is furthest from the real one",
+    "(1.00x is faithful); `Univariate` is a quantile-space score and cannot see a tail",
+    "that is ten times too long, so check this column before trusting it.",
     "",
 ]
 
@@ -645,10 +750,31 @@ lines += [
 PY
 }
 
+if [[ "$WORKER" -eq 1 ]]; then
+  # Only the parent writes summary.md/summary.csv. Two workers rewriting the same
+  # two files from a partially-filled status.tsv would race, and the parent
+  # already refreshes them while the workers run.
+  write_summary() { :; }
+fi
+
 CHILD_PID=""
 CURRENT_DATASET=""
 CURRENT_STAGE=""
 CURRENT_STARTED=0
+WORKER_PIDS=()
+
+kill_tree() {
+  # A worker is a subshell running this script again, which runs tabjepa-*.
+  # TERM to the subshell alone would leave the python process holding a GPU, so
+  # walk the tree depth-first. `pgrep -P` is procps; without it we can still
+  # signal the immediate child.
+  local pid="$1" child
+  if command -v pgrep >/dev/null 2>&1; then
+    for child in $(pgrep -P "$pid" 2>/dev/null || true); do kill_tree "$child"; done
+  fi
+  kill -TERM "$pid" 2>/dev/null || true
+}
+
 on_signal() {
   # Stop the training/sampling process first. Without this the signal is only
   # handled once the foreground child exits on its own, so `kill` on a run that
@@ -662,6 +788,11 @@ on_signal() {
     [[ -n "$CURRENT_DATASET" ]] && \
       record "$CURRENT_DATASET" "$CURRENT_STAGE" interrupted \
         "$((SECONDS - CURRENT_STARTED))" "stopped by signal"
+  elif [[ "${#WORKER_PIDS[@]}" -gt 0 ]]; then
+    log "!! interrupted -- stopping ${#WORKER_PIDS[@]} gpu worker(s)"
+    : > "$RUN_ROOT/.stop" 2>/dev/null || true
+    for pid in "${WORKER_PIDS[@]}"; do kill_tree "$pid"; done
+    for pid in "${WORKER_PIDS[@]}"; do wait "$pid" 2>/dev/null || true; done
   else
     log "!! interrupted"
   fi
@@ -702,6 +833,115 @@ run_stage() {
   fi
   return $status
 }
+
+# ---------------------------------------------------------------------------
+# Parallel dispatch: one dataset per GPU, from a shared queue
+#
+# Each dataset is handed to a fresh invocation of this same script with
+# `--datasets <one> --worker-internal <gpu>` and CUDA_VISIBLE_DEVICES pinned, so
+# the work itself runs down the identical sequential code path below and every
+# number it produces is what a sequential run would have produced. A queue
+# rather than a static split, because the datasets differ by two orders of
+# magnitude in cost (credit-card fraud is longer than the other six combined)
+# and a static split would idle a GPU for hours.
+# ---------------------------------------------------------------------------
+if [[ "${#GPUS[@]}" -gt 1 && "${#PLAN_NAME[@]}" -gt 1 ]]; then
+  if ! command -v flock >/dev/null 2>&1; then
+    log "flock not found; running sequentially on GPU ${GPUS[0]}"
+    export CUDA_VISIBLE_DEVICES="${GPUS[0]}"
+  else
+    SELF="$SCRIPT_DIR/$(basename -- "${BASH_SOURCE[0]}")"
+    QUEUE="$RUN_ROOT/.queue"
+    printf '%s\n' "${PLAN_NAME[@]}" > "$QUEUE"
+    : > "$QUEUE.lock"
+    rm -f "$RUN_ROOT/.stop" "$RUN_ROOT/.failed"
+
+    WORKER_ARGS=(--out "$RUN_ROOT" --stage "$STAGE" --device "$DEVICE"
+                 --seed "$SEED" --bootstrap "$BOOTSTRAP")
+    [[ "$SMOKE" -eq 1 ]] && WORKER_ARGS+=(--smoke)
+    [[ -n "$ROWS_OVERRIDE" ]] && WORKER_ARGS+=(--rows "$ROWS_OVERRIDE")
+    [[ -n "$TRAINING_SEED" ]] && WORKER_ARGS+=(--training-seed "$TRAINING_SEED")
+    [[ -n "$FLOW_STEPS" ]] && WORKER_ARGS+=(--flow-steps "$FLOW_STEPS")
+    [[ -n "$CONFIG_SUFFIX" ]] && WORKER_ARGS+=(--config-suffix "$CONFIG_SUFFIX")
+    [[ -n "$REFINEMENT_ROUNDS" ]] && WORKER_ARGS+=(--refinement-rounds "$REFINEMENT_ROUNDS")
+    [[ "$SKIP_EXISTING" -eq 1 ]] && WORKER_ARGS+=(--skip-existing)
+    [[ "$ISOLATE_CHECKPOINTS" -eq 1 ]] && WORKER_ARGS+=(--isolate-checkpoints)
+    [[ -n "$ALLOW_OVERLAP" ]] && WORKER_ARGS+=(--allow-overlap)
+
+    pop_dataset() {
+      # Serialize the read-and-remove so two GPUs cannot claim one dataset.
+      local claimed=""
+      exec 9>>"$QUEUE.lock"
+      flock 9
+      if [[ -s "$QUEUE" ]]; then
+        claimed="$(head -n 1 "$QUEUE")"
+        tail -n +2 "$QUEUE" > "$QUEUE.rest.$$" && mv "$QUEUE.rest.$$" "$QUEUE"
+      fi
+      flock -u 9
+      exec 9>&-
+      printf '%s' "$claimed"
+    }
+
+    worker_loop() {
+      local gpu="$1" dataset failures=0
+      while :; do
+        [[ -f "$RUN_ROOT/.stop" ]] && break
+        [[ "$FAIL_FAST" -eq 1 && -f "$RUN_ROOT/.failed" ]] && break
+        dataset="$(pop_dataset)"
+        [[ -z "$dataset" ]] && break
+        if ! CUDA_VISIBLE_DEVICES="$gpu" "$SELF" "${WORKER_ARGS[@]}" \
+             --datasets "$dataset" --worker-internal "$gpu"; then
+          failures=1
+          : > "$RUN_ROOT/.failed"
+        fi
+      done
+      return "$failures"
+    }
+
+    RUN_STARTED=$SECONDS
+    for gpu in "${GPUS[@]}"; do
+      worker_loop "$gpu" &
+      WORKER_PIDS+=($!)
+      log "gpu $gpu: worker started (pid ${WORKER_PIDS[-1]})"
+    done
+
+    # Keep summary.md current while the workers run, which is the same promise the
+    # sequential path makes by rewriting it after every dataset. Poll on a short
+    # interval so the run ends promptly, but rewrite the summary on a slower one.
+    POLL=0
+    while :; do
+      alive=0
+      for pid in "${WORKER_PIDS[@]}"; do
+        kill -0 "$pid" 2>/dev/null && alive=1
+      done
+      [[ "$alive" -eq 0 ]] && break
+      sleep 2
+      POLL=$((POLL + 1))
+      if (( POLL % 10 == 0 )); then write_summary || true; fi
+    done
+
+    PARALLEL_FAILED=0
+    for pid in "${WORKER_PIDS[@]}"; do
+      wait "$pid" || PARALLEL_FAILED=1
+    done
+    WORKER_PIDS=()
+    rm -f "$QUEUE" "$QUEUE.lock" "$RUN_ROOT/.stop"
+
+    rule
+    write_summary
+    TOTAL=$((SECONDS - RUN_STARTED))
+    log "finished ${#PLAN_NAME[@]} dataset(s) on ${#GPUS[@]} gpu(s) in $((TOTAL / 3600))h$((TOTAL % 3600 / 60))m$((TOTAL % 60))s"
+    if [[ "$PARALLEL_FAILED" -ne 0 || -f "$RUN_ROOT/.failed" ]]; then
+      rm -f "$RUN_ROOT/.failed"
+      log "one or more datasets FAILED -- see the Failures section"
+      log "summary: $RUN_ROOT/summary.md"
+      exit 1
+    fi
+    log "all datasets ok"
+    log "summary: $RUN_ROOT/summary.md"
+    exit 0
+  fi
+fi
 
 # ---------------------------------------------------------------------------
 # Main loop
@@ -844,14 +1084,16 @@ for i in "${!PLAN_NAME[@]}"; do
   write_summary
 done
 
-rule
 write_summary
 TOTAL=$((SECONDS - RUN_STARTED))
-log "finished ${#PLAN_NAME[@]} dataset(s) in $((TOTAL / 3600))h$((TOTAL % 3600 / 60))m$((TOTAL % 60))s"
 if [[ "${#FAILED[@]}" -gt 0 ]]; then
   log "FAILED: ${FAILED[*]}"
-  log "summary: $RUN_ROOT/summary.md"
+  [[ "$WORKER" -eq 0 ]] && log "summary: $RUN_ROOT/summary.md"
   exit 1
 fi
-log "all datasets ok"
-log "summary: $RUN_ROOT/summary.md"
+if [[ "$WORKER" -eq 0 ]]; then
+  rule
+  log "finished ${#PLAN_NAME[@]} dataset(s) in $((TOTAL / 3600))h$((TOTAL % 3600 / 60))m$((TOTAL % 60))s"
+  log "all datasets ok"
+  log "summary: $RUN_ROOT/summary.md"
+fi
