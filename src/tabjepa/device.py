@@ -22,7 +22,16 @@ def available_devices() -> dict[str, bool]:
 
 
 def resolve_device(requested: str | None = "auto") -> torch.device:
-    """Resolve CUDA first, then MPS, then CPU, unless a backend is required."""
+    """Resolve CUDA first, then MPS, then CPU, unless a backend is required.
+
+    An explicit CUDA index (``cuda:1``) is accepted so two runs can be placed on
+    two GPUs by hand. ``scripts/run_benchmarks.sh --gpus`` does not need this: it
+    pins each worker with ``CUDA_VISIBLE_DEVICES``, so every process still sees a
+    single device named ``cuda``. Both routes exist because the first is the one
+    you reach for at a shell and the second is the one that cannot go wrong --
+    with ``CUDA_VISIBLE_DEVICES`` there is no index left to get out of step with a
+    tensor allocated elsewhere.
+    """
 
     normalized = (requested or "auto").strip().lower()
     availability = available_devices()
@@ -31,12 +40,51 @@ def resolve_device(requested: str | None = "auto") -> torch.device:
             if availability[backend]:
                 return torch.device(backend)
         raise RuntimeError("No supported PyTorch device is available")
-    if normalized not in availability:
+    backend, _, index = normalized.partition(":")
+    if backend not in availability:
         choices = ", ".join(("auto", *DEVICE_PRIORITY))
         raise ValueError(f"Unknown device {requested!r}; expected one of: {choices}")
-    if not availability[normalized]:
-        raise RuntimeError(f"Requested PyTorch device {normalized!r} is not available")
-    return torch.device(normalized)
+    if not availability[backend]:
+        raise RuntimeError(f"Requested PyTorch device {backend!r} is not available")
+    if not index:
+        return torch.device(backend)
+    if backend != "cuda":
+        raise ValueError(f"Device index is only supported for cuda; got {requested!r}")
+    if not index.isdigit():
+        raise ValueError(f"Device index must be a non-negative integer; got {requested!r}")
+    count = torch.cuda.device_count()
+    if int(index) >= count:
+        raise RuntimeError(
+            f"Requested {requested!r} but only {count} CUDA device(s) are visible. "
+            "Note that CUDA_VISIBLE_DEVICES renumbers devices from 0."
+        )
+    return torch.device(f"cuda:{int(index)}")
+
+
+def configure_matmul_precision(precision: str | None) -> str:
+    """Set float32 matmul precision, returning what was applied.
+
+    ``highest`` is PyTorch's default and keeps true fp32 matmuls. ``high`` enables
+    TF32 on Ampere and later, which is where most of the speed on an H200 is: the
+    model is small (11M parameters over ~30 tokens per row), so a training step is
+    dominated by kernel-launch and Python overhead rather than arithmetic, and the
+    arithmetic that remains runs at fp32 rates by default. Measured on run
+    20260917: 46 ms per step for a batch of 256 on an H200, against roughly 17 ms of
+    ideal fp32 work and 3 ms of ideal TF32 work.
+
+    This is deliberately **not** enabled by default. It changes numerics, so a run
+    with it on is not bit-comparable with the existing run chain, and that is a
+    decision for whoever is comparing runs rather than a default.
+    """
+
+    allowed = {"highest", "high", "medium"}
+    resolved = (precision or "highest").strip().lower()
+    if resolved not in allowed:
+        raise ValueError(
+            f"float32_matmul_precision must be one of {sorted(allowed)}; got {precision!r}"
+        )
+    torch.set_float32_matmul_precision(resolved)
+    return resolved
 
 
 def seed_everything(seed: int) -> None:
