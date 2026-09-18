@@ -19,13 +19,14 @@ def _prep(feature, values):
     )
 
 
-def _head(prep, *, inflated=False, mixture=True, precision=True, mode=None):
+def _head(prep, *, inflated=False, mixture=True, precision=True, mode=None, boundary="truncate"):
     feature = prep.schema.features[0]
     head = MixtureLogisticHead(
         1, 1, inflated, torch.from_numpy(prep.encoded_quantile_knots(feature.name)),
         zero_inflated_likelihood=mode or ("mixture" if mixture else "legacy"),
         output_bins=NumericOutputBins(prep, feature) if precision else None,
         atom_interval=prep.numeric_atom_interval(feature.name) if mode == "output_mixture" else None,
+        boundary=boundary,
     )
     with torch.no_grad():
         head.projection.weight.zero_()
@@ -63,11 +64,12 @@ def test_zero_mixture_normalizes_and_matches_sampling():
     assert legacy_probabilities.sum().item() == pytest.approx(.882498, abs=1e-6)
 
 
+@pytest.mark.parametrize("boundary", ["truncate", "reflect"])
 @pytest.mark.parametrize("mode", ["mixture", "output_mixture"])
 @pytest.mark.parametrize("inflated", [False, True])
-def test_count_output_probabilities_normalize_and_match_decoded_samples(inflated, mode):
+def test_count_output_probabilities_normalize_and_match_decoded_samples(inflated, mode, boundary):
     prep = _prep(FeatureSpec("n", FeatureKind.COUNT), [0, 10, 20])
-    head = _head(prep, inflated=inflated, mode=mode)
+    head = _head(prep, inflated=inflated, mode=mode, boundary=boundary)
     targets = torch.tensor([prep.encoded_numeric_value("n", n) for n in range(21)])
     with torch.no_grad():
         probabilities = head.negative_log_likelihood(torch.zeros(21, 1), targets, -1.).neg().exp()
@@ -80,7 +82,7 @@ def test_count_output_probabilities_normalize_and_match_decoded_samples(inflated
     torch.testing.assert_close(upper[:-1], lower[1:])
     assert lower[10].item() == pytest.approx(-.05, abs=1e-6)
     assert upper[10].item() == pytest.approx(.05, abs=1e-6)
-    if not inflated:
+    if not inflated and boundary == "truncate":
         assert probabilities[10].item() == pytest.approx(.0540876, abs=1e-5)
 
 
@@ -267,3 +269,109 @@ def test_output_mixture_requires_fitted_atom_geometry():
     with pytest.raises(ValueError, match="atom_interval"):
         MixtureLogisticHead(1, 1, True, torch.tensor([-1., 1.]),
                             zero_inflated_likelihood="output_mixture")
+
+
+def _shifted_head(boundary, log_scale=-4.6):
+    """Component mean = the input feature, so a batch of means can be scripted."""
+
+    prep = _prep(
+        FeatureSpec("x", FeatureKind.CONTINUOUS, decimal_places=4),
+        list(np.linspace(-5.0, 5.0, 2000)),
+    )
+    head = MixtureLogisticHead(
+        1, 1, False, torch.from_numpy(prep.encoded_quantile_knots("x")), boundary=boundary,
+    )
+    with torch.no_grad():
+        head.projection.weight.copy_(torch.tensor([[0.0], [1.0], [0.0]]))
+        head.projection.bias.copy_(torch.tensor([0.0, 0.0, log_scale]))
+    return head
+
+
+@pytest.mark.parametrize("boundary", ["truncate", "reflect"])
+@pytest.mark.parametrize("mean", [1.03, 0.97, -1.2, 0.0, 0.5])
+def test_boundary_likelihood_normalizes_and_matches_its_sampler(boundary, mean):
+    """Whatever happens to mass outside [-1, 1], the scored distribution must be a
+    proper one over the encoded range and the sampler must draw exactly it."""
+
+    head = _shifted_head(boundary, log_scale=-3.0)
+    edges = torch.linspace(-1.0, 1.0, 41)
+    centers = 0.5 * (edges[:-1] + edges[1:])
+    with torch.no_grad():
+        means = torch.full((40, 1), mean)
+        log_probability = head._component_log_probability(
+            centers, means, torch.full((40, 1), -3.0)
+        )
+        # Bins from the knot grid are tiny here; rebuild probabilities on the coarse
+        # tiling by integrating the head's own interval mass, which is what the
+        # sampler must reproduce.
+        lower, upper = edges[:-1], edges[1:]
+        inverse_scale = torch.exp(torch.tensor(3.0))
+        span = head.REFLECTION_RANGE if boundary == "reflect" else 1.0
+
+        def interval(lo, hi):
+            return head._log_sigmoid_difference(
+                (hi - mean) * inverse_scale, (lo - mean) * inverse_scale
+            ).exp()
+
+        mass = interval(lower, upper)
+        if boundary == "reflect":
+            mass = mass + interval(2.0 - upper, 2.0 - lower) + interval(-2.0 - upper, -2.0 - lower)
+        probabilities = mass / interval(torch.tensor(-span), torch.tensor(span))
+        assert probabilities.sum().item() == pytest.approx(1.0, abs=1e-5)
+        assert torch.isfinite(log_probability).all()
+
+        draws = head.sample(
+            torch.full((200_000, 1), mean), 0.0, torch.Generator().manual_seed(3)
+        )
+    assert draws.min() >= -1.0 and draws.max() <= 1.0
+    frequencies = torch.histc(draws, bins=40, min=-1.0, max=1.0) / draws.numel()
+    torch.testing.assert_close(frequencies, probabilities, atol=0.004, rtol=0)
+
+
+def test_reflecting_the_boundary_removes_the_edge_pile_truncation_creates():
+    """The mechanism behind run 20260917's outer-bin pile, reproduced and fixed.
+
+    Truth is uniform on the encoded axis; the decoder's component mean is the truth
+    plus the flow's per-cell error (sigma 0.05, between Adult's ~0.04 and creditcard's
+    ~0.1) with a sharp scale. Truncating a component pushed past an edge piles it on
+    the edge: the outer 1/256 bins end up with several times their real mass and the
+    shoulders lose the same mass. Folding it back is exact for a uniform marginal --
+    the outer-bin ratio returns to one and so does the shoulder.
+    """
+
+    generator = torch.Generator().manual_seed(11)
+    rows = 400_000
+    truth = torch.rand(rows, generator=generator) * 2.0 - 1.0
+    means = truth + 0.05 * torch.randn(rows, generator=generator)
+    outer = 1.0 - 2.0 / 256.0
+    real_outer = (truth.abs() > outer).float().mean()
+    real_shoulder = ((truth.abs() > 0.9) & (truth.abs() <= outer)).float().mean()
+    ratios = {}
+    for boundary in ("truncate", "reflect"):
+        head = _shifted_head(boundary)
+        with torch.no_grad():
+            draws = head.sample(means.unsqueeze(-1), 0.0, torch.Generator().manual_seed(5))
+        ratios[boundary] = (
+            ((draws.abs() > outer).float().mean() / real_outer).item(),
+            (((draws.abs() > 0.9) & (draws.abs() <= outer)).float().mean() / real_shoulder).item(),
+        )
+    truncate_outer, truncate_shoulder = ratios["truncate"]
+    reflect_outer, reflect_shoulder = ratios["reflect"]
+    assert truncate_outer > 2.5 and truncate_shoulder < 0.95
+    assert reflect_outer == pytest.approx(1.0, abs=0.08)
+    assert reflect_shoulder == pytest.approx(1.0, abs=0.05)
+
+
+def test_numeric_boundary_is_read_from_the_model_config_and_defaults_to_truncate():
+    schema = DatasetSchema(
+        "toy", (FeatureSpec("x", FeatureKind.CONTINUOUS), FeatureSpec("c", FeatureKind.CATEGORICAL, categories=("a", "b"))),
+    )
+    prep = TabularPreprocessor(schema).fit(pd.DataFrame({"x": [0.0, 1.0, 2.0, 3.0], "c": list("abab")}))
+    config = {"embedding_dim": 4, "continuous_mixture_components": 2}
+    assert HeterogeneousDecoder(schema, prep, config).value_heads[0].boundary == "truncate"
+    reflected = HeterogeneousDecoder(schema, prep, {**config, "numeric_boundary": "reflect"})
+    assert reflected.value_heads[0].boundary == "reflect"
+    with pytest.raises(ValueError, match="numeric_boundary"):
+        HeterogeneousDecoder(schema, prep, {**config, "numeric_boundary": "clamp"})
+    with pytest.raises(ValueError, match="boundary"):
+        MixtureLogisticHead(4, 2, False, torch.tensor([-1.0, 1.0]), boundary="fold")

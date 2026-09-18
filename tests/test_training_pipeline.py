@@ -486,6 +486,30 @@ def test_the_association_term_stays_out_of_selection_until_it_is_armed() -> None
     assert _association_term({"decode_numeric_uncond": 4.0}, armed) == 0.0
 
 
+def test_selection_score_tracks_the_decoder_on_target_embeddings() -> None:
+    """The ``*_uncond`` terms score the decoder on a constant predictor output and
+    reach their floor -- the binned marginal entropy -- in a dozen epochs, after which
+    they are noise. What the sampler decodes is target-space embeddings, and across
+    the twelve dataset-runs of 2026-09-17 ``target_decode_*`` was still falling when
+    patience on the noisy score cut the representation stage at epochs 16-30."""
+
+    config = {"lambda_decode": 1.0, "lambda_decode_numeric": 0.5, "lambda_missing": 0.5}
+    base = {
+        "decode_numeric_uncond": 4.0, "decode_categorical_uncond": 1.0,
+        "missing_uncond": 0.2, "constraint_uncond": 0.0,
+    }
+    without = _generation_score(base, config)
+    with_target = _generation_score(
+        {**base, "target_decode_numeric": 2.0, "target_decode_categorical": 0.1}, config
+    )
+    # numeric weight 0.5 x 2.0 + categorical weight 1.0 x 0.1
+    assert with_target == pytest.approx(without + 1.1)
+    # A sharper decoder on target embeddings is preferred at equal unconditional terms.
+    assert _generation_score(
+        {**base, "target_decode_numeric": 1.0, "target_decode_categorical": 0.1}, config
+    ) < with_target
+
+
 def test_flow_cannot_read_observed_target_embeddings() -> None:
     """Observed EMA tokens encode hidden values and must not enter the flow input."""
     torch.manual_seed(7)
