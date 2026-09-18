@@ -29,7 +29,12 @@ from tabjepa.data.csv_loader import load_csv_dataset
 from tabjepa.data.dataset import TabularTensorDataset
 from tabjepa.data.metadata import load_metadata
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
-from tabjepa.device import available_devices, resolve_device, seed_everything
+from tabjepa.device import (
+    available_devices,
+    configure_matmul_precision,
+    resolve_device,
+    seed_everything,
+)
 from tabjepa.evaluation import sample_fidelity_metrics
 from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.flow import ResidualFlow
@@ -77,6 +82,29 @@ def _limit(indices: np.ndarray, maximum: int | None) -> np.ndarray:
     return indices if maximum is None else indices[: int(maximum)]
 
 
+def _collate_batch(
+    batch: tuple[torch.Tensor, torch.Tensor],
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pass through the already-collated batch from ``__getitems__``.
+
+    A guard rather than a lambda: if a future PyTorch stops calling
+    ``__getitems__`` the fetcher would hand over a list of per-row tuples, and
+    silently training on a mis-shaped batch is worse than failing here.
+    """
+
+    if not (
+        isinstance(batch, tuple)
+        and len(batch) == 2
+        and all(isinstance(item, torch.Tensor) for item in batch)
+    ):
+        raise TypeError(
+            "expected a pre-collated (values, states) batch from "
+            "TabularTensorDataset.__getitems__; got "
+            f"{type(batch).__name__}. This PyTorch build may not use __getitems__."
+        )
+    return batch
+
+
 def _loader(
     encoded: EncodedTable,
     batch_size: int,
@@ -90,6 +118,7 @@ def _loader(
         num_workers=num_workers,
         pin_memory=torch.cuda.is_available(),
         drop_last=False,
+        collate_fn=_collate_batch,
     )
 
 
@@ -576,11 +605,38 @@ def train_flow(
         raise ValueError("flow_ema_decay must be finite and in [0, 1)")
     if decay and not quality:
         raise ValueError("flow EMA comparison requires sample_quality selection")
+    # Under sample-quality selection the *loss* criterion must not end the stage.
+    # It used to: ``early_stopping_patience`` counted stale loss epochs regardless of
+    # ``flow_selection``, so on run 20260917 the creditcard flow stopped at epoch
+    # 73 of 240 with the cosine schedule still at 2.5e-4 (peak is 3e-4) -- the
+    # validation loss had merely reached its high-LR noise floor. Adult, which ran
+    # its budget, took its quality score from 0.075 at epoch 60 to 0.038 at epoch
+    # 210, almost entirely during LR decay. Stopping early under a cosine schedule
+    # sized for the full budget always stops at a high learning rate, which is the
+    # worst place to stop a flow. Quality selection therefore gets its own patience,
+    # counted in quality *evaluations*, and ``0`` (the default) runs the budget.
+    quality_patience = int(config.get("flow_quality_patience", 0))
+    if quality_patience < 0:
+        raise ValueError("flow_quality_patience must be nonnegative")
     _calibrate_flow_residuals(model, loader, device)
     averaged = deepcopy(model.flow).eval().requires_grad_(False) if decay else None
     best_variant = "raw"
+    stale_quality_evaluations = 0
+    loss_plateau_reported = False
     model.jepa.eval()
     model.decoder.eval()
+    # ``_oracle_metrics`` decodes real EMA target latents with the generation decoder.
+    # Both are frozen for this entire stage -- the optimizer below holds only flow
+    # parameters, ``update_target`` is not called here, and the two modules are in
+    # eval mode -- and the diagnostic re-seeds its generator identically per call, so
+    # the result cannot change between epochs. It was nonetheless recomputed every
+    # epoch, decoding ``association_rows`` rows through the decoder and building an
+    # association matrix: 240 times per dataset on run 20260917, which produced
+    # exactly one distinct value per dataset in the logs (adult
+    # ``oracle_assoc_error=0.0231`` throughout, against 21 distinct values in the
+    # representation stage, where these modules do train). Computed once here, the
+    # reported numbers are identical and the work is gone.
+    frozen_oracle = _oracle_metrics(model, validation, device)
     parameters = list(model.flow.parameters())
     optimizer = _optimizer(
         model.flow.named_parameters(),
@@ -609,7 +665,9 @@ def train_flow(
             schedule.step()
             losses.append(float(loss.detach().cpu()))
         sample_now = not quality or epoch == 1 or epoch % interval == 0 or epoch == epochs
-        metrics = validate(model, validation, device, sample_associations=sample_now)
+        metrics = validate(
+            model, validation, device, sample_associations=sample_now, oracle=frozen_oracle,
+        )
         # Weight both regimes equally: the flow serves conditional imputation and
         # unconditional synthesis, and the curriculum metric alone is dominated by
         # easy partially-observed rows. The association term is the flow's own product
@@ -619,12 +677,17 @@ def train_flow(
             score += _association_term(metrics, config)
         exhausted = best.update(score, epoch)
         if sample_best is not None:
-            if exhausted and not sample_now:
-                metrics.update(_association_metrics(
-                    model, validation.association, device, validation.noise_seed,
-                ))
-                sample_now = True
+            if exhausted and not loss_plateau_reported:
+                # Informational only: the stage is selected and, if at all, stopped
+                # on sample quality. See ``flow_quality_patience`` above.
+                print(
+                    f"flow loss plateau epoch={epoch} best_epoch={best.best_epoch} "
+                    f"(not stopping: selection={selection})"
+                )
+                loss_plateau_reported = True
+            exhausted = False
             if sample_now:
+                previous_best = sample_best.best_score
                 sample_score = _sample_quality_score(metrics)
                 if sample_score < sample_best.best_score:
                     best_variant = "raw"
@@ -645,13 +708,22 @@ def train_flow(
                               + _format_metrics(averaged_metrics))
                     finally:
                         model.flow = raw
+                # One evaluation compares both variants; it is stale only if neither
+                # improved on the best score seen so far.
+                if sample_best.best_score < previous_best:
+                    stale_quality_evaluations = 0
+                else:
+                    stale_quality_evaluations += 1
+                if quality_patience and stale_quality_evaluations >= quality_patience:
+                    exhausted = True
 
         _report_selection("flow", epoch, epochs, score, best, optimizer)
         _report_epoch(
             "flow", epoch, epochs, started, {"flow": float(np.mean(losses))}, metrics
         )
         if exhausted:
-            print(f"flow early stop epoch={epoch} best_epoch={best.best_epoch}")
+            stopper = sample_best if sample_best is not None else best
+            print(f"flow early stop epoch={epoch} best_epoch={stopper.best_epoch}")
             break
     selected = sample_best if sample_best is not None else best
     selected.restore()
@@ -853,6 +925,7 @@ def validate(
     validation: ValidationSet,
     device: torch.device,
     sample_associations: bool = False,
+    oracle: dict[str, float] | None = None,
 ) -> dict[str, float]:
     """Score the curriculum regime, plus the unconditional regime for generation.
 
@@ -864,6 +937,9 @@ def validate(
     ``sample_associations`` adds ``assoc_error`` and ``assoc_retention``. It is off
     during the representation stage, where the flow is still untrained and a sampled
     batch would be noise, and on for the stages whose output the numbers describe.
+
+    ``oracle`` supplies the oracle reconstruction metrics instead of computing them.
+    Pass it when the modules they depend on are frozen -- see ``train_flow``.
     """
 
     model.eval()
@@ -877,7 +953,9 @@ def validate(
         "flow",
     ):
         metrics[f"{name}_uncond"] = unconditional[name]
-    metrics.update(_oracle_metrics(model, validation, device))
+    metrics.update(
+        _oracle_metrics(model, validation, device) if oracle is None else oracle
+    )
     if sample_associations and validation.association is not None:
         metrics.update(
             _association_metrics(
@@ -893,7 +971,11 @@ def run(config: dict) -> Path:
     seed_everything(training_seed)
     print(f"seeds split_validation={seed} training={training_seed}")
     device = resolve_device(config.get("device", "auto"))
-    print(f"device={device} availability={available_devices()}")
+    precision = configure_matmul_precision(config.get("float32_matmul_precision"))
+    print(
+        f"device={device} availability={available_devices()} "
+        f"float32_matmul_precision={precision}"
+    )
 
     data_config = config["data"]
     csv_path = project_path(data_config["csv_path"], config)
@@ -1041,6 +1123,7 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     seed_everything(training_seed)
     print(f"seeds split_validation={seed} training={training_seed}")
     device = resolve_device(config.get("device", "auto"))
+    configure_matmul_precision(config.get("float32_matmul_precision"))
     model, preprocessor, saved_config = load_checkpoint(source, device)
     payload = torch.load(source, map_location="cpu", weights_only=False)
     split = payload.get("split")
