@@ -14,6 +14,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
+from sklearn.ensemble import HistGradientBoostingClassifier
 from sklearn.impute import SimpleImputer
 from sklearn.linear_model import LogisticRegression, Ridge
 from sklearn.metrics import (
@@ -99,6 +100,7 @@ def evaluate_data(
         schema,
         seed=seed,
         max_rows=max_detection_rows,
+        boosted=True,
     )
     if detection.get("status") != "ok":
         warnings.append(str(detection["reason"]))
@@ -217,6 +219,16 @@ def _evaluate_column(real: pd.Series, candidate: pd.Series, feature: FeatureSpec
                 "candidate_zero_rate": float(np.count_nonzero(candidate_values == 0) / len(candidate)),
                 "real_p99": float(np.quantile(real_values, .99)) if len(real_values) else None,
                 "candidate_p99": float(np.quantile(candidate_values, .99)) if len(candidate_values) else None,
+                # The KS statistic is a quantile-space measure and cannot see a tail
+                # that is 10x too long: on run 20260917 creditcard scored 0.964
+                # univariate fidelity with a 12.8x std ratio on V28. These two read
+                # the damage directly. ``outer_bin_mass_ratio`` is the share of
+                # candidate values beyond the real 1/256 and 255/256 quantiles -- the
+                # preprocessor's outermost quantile bins -- relative to the real share,
+                # so 1.0 is faithful and 3.0 means the generator piles three times the
+                # real mass onto the extremes.
+                "std_ratio": _std_ratio(real_values, candidate_values),
+                "outer_bin_mass_ratio": _outer_bin_mass_ratio(real_values, candidate_values),
             }
         )
     else:
@@ -240,6 +252,33 @@ def _evaluate_column(real: pd.Series, candidate: pd.Series, feature: FeatureSpec
     common["distribution_quality"] = distribution_quality
     common["quality_score"] = 0.8 * distribution_quality + 0.2 * missing_similarity
     return common
+
+
+def _std_ratio(real: np.ndarray, candidate: np.ndarray) -> float | None:
+    if len(real) < 2 or len(candidate) < 2:
+        return None
+    real_std = float(np.std(real))
+    if real_std == 0.0:
+        return None
+    return float(np.std(candidate) / real_std)
+
+
+OUTER_BIN_PROBABILITY = 1.0 / 256.0
+
+
+def _outer_bin_mass_ratio(real: np.ndarray, candidate: np.ndarray) -> float | None:
+    """Candidate mass beyond the real outer quantile knots, relative to the real mass."""
+
+    if len(real) < 2 or len(candidate) == 0:
+        return None
+    lower, upper = np.quantile(real, [OUTER_BIN_PROBABILITY, 1.0 - OUTER_BIN_PROBABILITY])
+    if lower >= upper:
+        return None
+    real_share = float(np.mean((real < lower) | (real > upper)))
+    if real_share == 0.0:
+        return None
+    candidate_share = float(np.mean((candidate < lower) | (candidate > upper)))
+    return candidate_share / real_share
 
 
 def _ks_statistic(left: np.ndarray, right: np.ndarray) -> float:
@@ -384,7 +423,21 @@ def _evaluate_detection(
     *,
     seed: int,
     max_rows: int,
+    boosted: bool = False,
 ) -> dict[str, Any]:
+    """Cross-validated real-vs-synthetic classification.
+
+    The headline ``roc_auc`` comes from logistic regression on standardized numerics
+    and one-hot categoricals, and every baseline has been scored with it, so it stays
+    as it is. It is, however, a *linear* detector: it cannot see a lost interaction
+    between two columns, and it barely reacts to a tail that is ten times too long.
+    On run 20260917 california_housing read 0.5045 while ``population`` carried a
+    1.62x standard deviation and its strongest correlations retained ~40%. With
+    ``boosted`` a gradient-boosted classifier is fitted on the same folds and its AUC
+    is reported alongside as ``roc_auc_boosted``; it does not enter any aggregate or
+    selection score, it is there to be read.
+    """
+
     rows_per_class = min(len(real), len(candidate), max_rows // 2)
     folds = min(5, rows_per_class)
     if folds < 2:
@@ -413,7 +466,7 @@ def _evaluate_detection(
     )[:, 1]
     auc = float(roc_auc_score(labels, probabilities))
     distinguishability = abs(2.0 * auc - 1.0)
-    return {
+    report = {
         "status": "ok",
         "model": "cross_validated_logistic_regression",
         "rows_per_class": rows_per_class,
@@ -423,6 +476,27 @@ def _evaluate_detection(
         "quality_score": 1.0 - distinguishability,
         "interpretation": "ROC AUC near 0.5 means the datasets are difficult to distinguish.",
     }
+    if boosted:
+        # Histogram gradient boosting rejects sparse input; the one-hot block can make
+        # the shared transformer emit a sparse matrix, so force a dense one here.
+        dense_features = _feature_transformer(schema).set_params(sparse_threshold=0.0)
+        boosted_pipeline = Pipeline(
+            [
+                ("preprocess", dense_features),
+                (
+                    "classifier",
+                    HistGradientBoostingClassifier(
+                        max_iter=200, learning_rate=0.1, max_leaf_nodes=31, random_state=seed
+                    ),
+                ),
+            ]
+        )
+        boosted_probabilities = cross_val_predict(
+            boosted_pipeline, features, labels, cv=splitter, method="predict_proba", n_jobs=1,
+        )[:, 1]
+        report["roc_auc_boosted"] = float(roc_auc_score(labels, boosted_probabilities))
+        report["boosted_model"] = "cross_validated_hist_gradient_boosting"
+    return report
 
 
 def sample_fidelity_metrics(
