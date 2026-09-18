@@ -1,0 +1,369 @@
+# Code and run review — September 17, 2026
+
+Scope: run `artifacts/runs/20260917-123251/` against the three baselines in `baselines/output/`,
+the forty commits since the baseline harness landed (`c2dd1bf..7648fee`), and the run review
+`RUN_REVIEW_20260917_123251.md`. Everything quantitative below was recomputed from the run's own
+`synthetic/*.csv`, `checkpoints/*/holdout.csv` and `logs/*.log` with the shipped torch-free
+modules (`tabjepa.association`, `tabjepa.data.preprocessing`); nothing is taken from the review
+on trust. Torch is not importable in the sandbox this was written in, so the torch-dependent
+tests were written but not run — `pytest` still needs to run locally (see "Verification").
+
+Two defects were found and fixed, one of them the largest single quality lever this project has
+had since the refinement rounds. Two diagnostics were added so the defects cannot hide again.
+Config recommendations are listed separately and were **not** applied, to keep the run chain at
+one variable per run.
+
+## 1. Where the model stands
+
+Same evaluator, same holdout rows, same generated row counts (`baselines/common/evaluate.py`
+reproduces `tabjepa-evaluate` exactly, verified 2026-09-07):
+
+| Dataset | Overall: TabJEPA / best baseline | Detect AUC: TabJEPA / best | Retention: TabJEPA / best baseline |
+|---|---|---|---|
+| adult | 0.969 / **0.980** ARGN | **0.527** / 0.519 ARGN | 72.8% / **88.7%** CTGAN, 88.6% ARGN |
+| california_housing | 0.966 / **0.990** TabSyn | **0.5045** / 0.5016 TabSyn | 71.0% / **95.9%** TabSyn |
+| bank_marketing | 0.958 / **0.976** TabSyn | 0.535 / **0.493** TabSyn | 42.5% / **77.7%** TabSyn |
+| heart_disease | 0.833 / **0.898** ARGN | 0.707 / **0.555** ARGN | 41.3% / **74.4%** TabSyn |
+| online_shoppers | **0.970** / 0.965 TabSyn | **0.5044** / 0.538 TabSyn | 42.5% / **79.1%** TabSyn |
+| magic_gamma | 0.958 / **0.987** TabSyn | 0.538 / **0.504** TabSyn | 85.2% / **96.4%** TabSyn |
+| creditcard_fraud | 0.941 / **0.975** ARGN | 0.590 / **0.527** ARGN | 13.2% / **92.2%** TabSyn |
+
+Constraint validity is 1.000 for TabJEPA on every dataset; CTGAN is at 0.27–0.98, TabSyn 0.92–1.0,
+ARGN 0.9984–1.0. TabJEPA is competitive on marginals and on the linear detector and loses on
+joint structure everywhere. The review attributes that entirely to "flow error and refinement".
+That is half the story; the other half is below, and it is a preprocessing defect.
+
+## 2. Confirmed defects (fixed)
+
+### 2.1 The inverse quantile transform smeared the outer bins across the whole tail — FIXED
+
+**What the data shows.** Recover each generated numeric cell's *encoded* value by pushing the
+CSV back through the fitted forward transform (exact: the inverse is monotone piecewise-linear
+and the round trip reproduces the file to 1e-16). The encoded marginal, which should be uniform
+on `[-1, 1]`, has the same shape on essentially every numeric column of every dataset —
+shoulders under-filled, extremes over-filled:
+
+| encoded bin | −1.00 | −0.99 | −0.95 | −0.90 | −0.80 | −0.50 | 0.00 | 0.50 | 0.80 | 0.90 | 0.95 | 0.99 |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| `Amount` syn/real | **2.54** | 0.41 | 0.50 | 0.55 | 0.83 | 0.98 | 1.13 | 1.20 | 1.04 | 0.79 | 0.75 | **4.46** |
+| `V14` syn/real | **5.31** | 0.64 | 0.58 | 0.65 | 0.97 | 1.04 | 1.05 | 1.02 | 0.78 | 0.67 | 0.66 | **5.10** |
+| housing `total_rooms` | **6.33** | 0.72 | 0.61 | 0.56 | 1.01 | 1.01 | 1.21 | 0.98 | 0.99 | 0.51 | 0.56 | **2.73** |
+| adult `age` | **2.14** | 0.68 | 0.55 | 0.72 | 1.04 | 1.12 | 1.06 | 0.89 | 0.76 | 0.76 | 0.73 | **2.87** |
+
+Per dataset, the mass ratio in the outer 1/256 bins (median over numeric columns; count > 1.5):
+adult 2.33 (3 of 5), housing 1.78 (7 of 9), bank 2.05 (3 of 4), shoppers 1.03 (1 of 7), magic 1.33
+(4 of 10), creditcard **4.03 (29 of 29)**. The shoulders `0.8 < |q| < 0.992` hold 63–82% of their
+real mass. This is the signature of a sharp mixture component whose mean the flow's per-cell error
+has pushed past ±1: `MixtureLogisticHead.sample` draws from the truncated logistic
+(`src/tabjepa/models/decoders.py:284-314`), so a component centred at 1.03 lands in `[0.98, 1]`
+instead of at 0.97. Interior shifts are symmetric and invisible; edge shifts are one-sided and pile
+up. Working backwards from the pile, the flow's per-cell error is roughly 0.04 encoded units on
+Adult and 0.08–0.1 on creditcard (whose flow was cut short, §2.2).
+
+**Why it becomes a 10x standard deviation.** `TabularPreprocessor._fit_numeric` placed 257 evenly
+spaced quantile knots and nothing else (`src/tabjepa/data/preprocessing.py:454-470`), so the top
+bin `[p = 255/256, 1]` was a single linear segment from the 255/256 quantile to the sample maximum,
+and `_inverse_numeric` interpolates linearly inside it (`preprocessing.py:609`). For creditcard
+`Amount` that segment runs from 1,641 to 25,691. The 2.19% of generated rows above the top knot
+(real 0.42%) therefore had mean 15,213 against a real 2,718, p99 came out 17,179 against 1,013, and
+the column's std ratio was 9.8. Every V-column is heavy-tailed and got the same treatment:
+
+| std ratio (syn/real) | V5 | V7 | V20 | V23 | V27 | V28 | Amount | housing `population` | bank `balance` | shoppers `ProductRelated` |
+|---|---|---|---|---|---|---|---|---|---|---|
+| run 20260917 | 8.21 | 10.54 | 9.67 | 8.84 | 10.17 | 12.80 | 9.83 | 1.62 | 1.71 | 1.53 |
+
+`univariate_fidelity` read 0.964 on creditcard because the KS statistic lives in quantile space and
+a tail that is ten times too long moves it by 1–2%.
+
+**Why it is the retention story.** `association.absolute_pearson` is Pearson on **raw** values
+(`src/tabjepa/association.py:39-47`), and Pearson on a heavy-tailed column is set by its tail.
+Spearman is invariant to the inverse transform, so the two together separate "the flow lost the
+structure" from "the inverse transform destroyed it":
+
+| numeric-numeric strong pairs | Pearson retention (shipped) | Spearman retention |
+|---|---|---|
+| california_housing (12) | 0.624 | **0.926** |
+| online_shoppers (21) | 0.480 | **0.837** |
+| magic_gamma (22) | 0.867 | 0.853 |
+| creditcard_fraud (7) | 0.155 | **0.638** |
+
+housing `total_rooms × population` is 0.875 real / 0.364 synthetic on Pearson and 0.86 / 0.64 on
+Spearman; V7 × Amount is 0.405 real on Pearson and 0.026 real on Spearman — that pair *is* its
+tail, and a quantile model has no hope of reproducing it unless the tail is decoded faithfully.
+
+**The fix.** `TabularPreprocessor.tail_probabilities` adds knots at ranks 1, 2, 4, 8, … from each
+end of the training sample until they meet the uniform grid — dyadic in rank, so they thin out
+inward the way a heavy tail does on a log scale (`preprocessing.py:414-452`, applied at
+`:463-467`). The interior encoding is unchanged (verified on all seven training splits: interior
+codes are bit-identical except where a tie straddles the outer grid knot and the existing
+"lowest quantile of the tie" rule resolves 6e-5 more precisely; nothing moves by more than one
+outer grid step; the ordering of raw values is preserved exactly — the finer grid in fact
+separates tail values the old float32 codes had collapsed), the marginal stays uniform, and the
+decoder inherits the
+finer bins through `encoded_quantile_knots` (its `bin_edges` never assumed uniform spacing). Old
+checkpoints load unchanged: the fitted knots are serialized verbatim and the new `tail_knots` flag
+defaults to `False` for payloads that predate it. `MINIMUM_TAIL_STEP = 2e-6` keeps a bin from
+dropping below what the head's `MINIMUM_BIN_WIDTH` can represent; columns with fewer rows than grid
+knots (heart) get no extra knots because they already have one per observation.
+
+**Measured effect, holding the decoder's encoded output fixed** (re-decode the recovered codes with
+the new grid — no retraining, so this is the inverse-transform part only):
+
+| Dataset | retention (shipped metric) | worst std ratio | mean \|log std ratio\| |
+|---|---|---|---|
+| adult | 0.728 → 0.728 | 1.30 → 1.25 | 0.101 → 0.091 |
+| california_housing | 0.710 → **0.770** | 1.62 → 1.13 | 0.118 → 0.045 |
+| bank_marketing | 0.425 → 0.427 | 1.71 → 1.28 | 0.195 → 0.107 |
+| online_shoppers | 0.425 → **0.465** | 1.53 → 1.32 | 0.181 → 0.115 |
+| magic_gamma | 0.852 → 0.870 | 0.82 → 0.77 | 0.098 → 0.106 |
+| creditcard_fraud | 0.130 → **0.164** | 12.80 → 3.41 | 1.218 → 0.494 |
+
+Amount's p99 goes 17,179 → 3,733 (real 1,013), V7's 92.9 → 8.5 (real 2.72). What remains is the
+2–5x *mass* at the edges, which is the flow's error and is addressed by training, not preprocessing
+(§4). A trained run should do somewhat better than this table, because the decoder is now also
+scored against the finer tail bins rather than against one bin that spans the whole tail.
+
+Cost: the extreme rows carry a float32 round-trip error of order 1e-5 relative (the encoded value
+is stored in float32 and a tail bin is now ~1e-4 wide); the two outermost training rows per column
+sit in bins the mixture cannot fully sharpen to (NLL floor ≈ 3.8 nats for those rows, from the
+`log_scales` clamp at −7). Both are negligible next to what they replace.
+
+Tests: `tests/test_preprocessing.py` — three new tests (outer-bin decode, serialization/legacy
+flag, level construction), all eleven preprocessing tests pass under plain numpy/pandas.
+
+### 2.2 Loss-based early stopping ended a sample-quality-selected flow stage at peak LR — FIXED
+
+`train_flow` selected on sample quality but stopped on the latent loss:
+`exhausted = best.update(score, epoch)` at `src/tabjepa/train.py:678` (was unconditional), with
+`early_stopping_patience: 8` in every config. `_build_schedule` (`train.py:270-292`) sizes the
+cosine decay for the whole budget, so any early stop happens at a high learning rate — where the
+validation loss has merely reached its noise floor. On creditcard: `flow early stop epoch=73
+best_epoch=65`, LR 2.47e-4 of a 3e-4 peak, quality best at epoch 30 (score 0.151), never seeing the
+decay phase. Adult ran its budget and its EMA quality score went 0.075 (epoch 60) → 0.056 (110) →
+0.047 (160) → **0.038 (210)** — almost entirely during decay; the loss itself was still improving
+at epoch 240 on every dataset that ran the budget (`flow loss_best_epoch=234–240`).
+
+Fix (`train.py:618-621, 679-688, 711-718`): under `flow_selection: sample_quality` a loss plateau is
+logged once (`flow loss plateau ... (not stopping)`) and ignored; a new
+`training.flow_quality_patience` (default 0 = run the budget) counts consecutive quality
+*evaluations* without a new best, raw and EMA variants counted as one evaluation. `flow_selection:
+loss` is unchanged. Documented in `CONFIG_INSTRUCTION.md`. Two new tests in
+`tests/test_training_pipeline.py` (loss worsens while quality improves → all epochs run; quality
+patience 2 stops after the second stale evaluation and restores the quality winner; negative
+patience is rejected). **Consequence to plan for:** creditcard's flow stage will now run 240
+epochs at ~70 s each (≈4.7 h) unless `flow_epochs` or `flow_quality_patience` is set for it.
+
+## 3. Diagnostics added (so §2 cannot hide again)
+
+- `tabjepa-evaluate` numeric column reports gain `std_ratio` and `outer_bin_mass_ratio` (candidate
+  mass beyond the real 1/256 and 255/256 quantiles, relative to the real mass; 1.0 is faithful)
+  (`src/tabjepa/evaluation.py:222-231, 257-283`). Documented in `EVALUATION.md`.
+- `scripts/run_benchmarks.sh` `summary.md`/`summary.csv` gain a **Std ratio** column: the numeric
+  column furthest from 1.0 (`run_benchmarks.sh:523-536, 588, 607`). On the reviewed run it would
+  have read `12.80x` next to creditcard's `0.9640` univariate score. Old reports show `n/a`.
+- `detection.roc_auc_boosted`: a cross-validated `HistGradientBoostingClassifier` on the same folds
+  and features (`evaluation.py:479-498`). The headline `roc_auc` is *logistic regression*
+  (`evaluation.py:455`) — a linear detector that cannot see a lost pairwise interaction and barely
+  reacts to a tail, which is how housing reads 0.5045 with `population` at 1.62x and its strongest
+  correlations at 40%. The boosted number enters no aggregate and no selection score, so nothing
+  becomes incomparable with the baseline reports; it is there to be read. Test added in
+  `tests/test_evaluation.py`.
+
+## 4. What is left, and what to run next (not applied)
+
+The remaining gap after §2.1 has two parts and both are training-side.
+
+**a. The edge mass (flow per-cell error).** It reads directly off the outer-bin ratio and will fall
+as the flow improves. The evidence in the logs points at the flow being noisy rather than
+under-parameterized: on Adult the EMA variant (`flow_ema_decay: 0.99`) beat the raw weights at all
+25 quality evaluations, typically by a factor of two on the quality score (raw 0.08–0.18 vs EMA
+0.04–0.06; raw detection AUC 0.60–0.68 vs EMA 0.51–0.54), and did so even at epoch 240 with the LR
+at 1.5e-5. That is the classic diffusion-model finding that raw weights jitter while the average is
+smooth. Two cheap, one-variable experiments, in order: `flow_ema_decay: 0.999` (a ~10-epoch
+window at 102 steps/epoch instead of ~1), then a longer flow budget — the loss was still falling at
+epoch 240 everywhere. Larger batch for the flow stage only is the third option if the first two
+saturate.
+
+**b. Genuine joint-structure loss on categorical/mixed pairs.** bank `day × month` 0.467 real →
+0.065; `age × job` 0.601 → 0.240; shoppers `OperatingSystems × VisitorType` 0.410 → 0.034 where
+TabSyn reaches 0.509. The oracle (decode real EMA targets, `train.py:_oracle_metrics`) retains 92%
+on bank and 87% on shoppers, so the target space carries the structure and the flow's joint
+sample does not. This is the part the run review's frozen-checkpoint refinement comparison is
+aimed at, and that plan stands. Note for that experiment: the quality-selection metric's detection
+term is the linear detector; use `roc_auc_boosted` from the report when judging arms, not the
+selection score.
+
+**c. heart_disease selects its flow on 45 validation rows** (`association_rows: 2000` capped by
+the split; it picked `variant=raw`, the only dataset to do so). Either `flow_selection: loss` or
+exclusion from architecture decisions, as the run review already says.
+
+**d. Zero rates** are 2–7x real on some zero-inflated columns (Amount 0.7% → 1.7%,
+`ProductRelated` 0.2% → 1.5%). For count columns this is the bottom edge of §2.1 decoding to 0;
+for `Amount` under `zero_inflated_likelihood: legacy` the sampler draws the atom with probability
+σ(z) *and* the mixture can land in the zero bin, which the legacy likelihood never scores as a zero
+(`decoders.py:229-235`) — the double count the `mixture` option was written to remove. The user's
+paired Bank experiment found `mixture` cost utility, so this stays a documented trade-off.
+
+## 4b. Hardware: 2x H200 NVL, 96-thread EPYC (added after the review)
+
+### Throughput: where the time actually goes
+
+Per-epoch timings from the run's own logs, split by whether the epoch carried a
+sample-quality evaluation:
+
+| Dataset | representation | flow, plain epoch | flow, quality epoch | quality evals |
+|---|---:|---:|---:|---:|
+| adult | 9.3 s x 23 | 4.7 s x 215 | 27.6 s x 25 | 9.6 min of a 31 min run |
+| magic_gamma | 5.9 s x 60 | 2.9 s x 215 | 20.2 s x 25 | 7.2 min of 24.5 min |
+| heart_disease | 0.8 s x 60 | 0.5 s x 215 | 6.3 s x 25 | 2.4 min of 5.2 min |
+| creditcard_fraud | 101.9 s x 60 | 32.7 s x 64 | 69.9 s x 9 | 10.5 min of 2h28m |
+
+Two readings. First, the **quality diagnostic is the dominant cost of a flow epoch**
+wherever it runs -- 23 s of adult's 27.6 s -- and on heart it is 46% of the entire
+run, against a 45-row reference. Second, adult runs 46 ms per step for an 11M-parameter
+model at batch 256. Ideal fp32 work for that step is roughly 17 ms and ideal TF32 work
+roughly 3 ms, so the GPU is nowhere near its limit; the per-step cost scales with tokens
+at about the same rate on creditcard (229 ms for 3.9x the token-positions), which points
+at small-kernel and framework overhead rather than at any single bottleneck.
+
+**Do not raise batch size to "use the GPU".** With 143 GB there is no memory pressure
+anywhere, but batch size is an optimization knob here, not a throughput one: creditcard's
+cost already scales close to linearly with tokens, so a larger batch buys little wall clock
+while cutting the number of updates -- and adult's quality score improved steadily until
+epoch 210 of 240, i.e. updates were still paying. Likewise leave `data.num_workers: 0`:
+the encoded table is one in-memory tensor and a batch is now a single gather, so worker
+processes would add IPC around work that no longer exists.
+
+### Applied (perf only, no statistical change)
+
+1. **The constant oracle metric is computed once per flow stage** (`train.py:639`,
+   `validate(..., oracle=)`), removing 239 of 240 executions per dataset. Each one decoded
+   `association_rows` validation rows through the decoder and built an association matrix.
+   Provably free: it reads only the EMA target encoder and the generation decoder, both
+   frozen for the whole stage, and it re-seeds its generator per call -- which is why the
+   logs show exactly one distinct value per dataset across the flow stage and 21-58 distinct
+   values across the representation stage, where those modules do train.
+2. **Batched dataset fetch** (`data/dataset.py:__getitems__`, `train.py:_loader`): one
+   advanced index per batch instead of `batch_size` Python-level row lookups plus a
+   `default_collate` stack. Row selection and order are unchanged -- a test asserts the
+   batch sequence is identical to the old path at a fixed seed.
+3. **`float32_matmul_precision`**, an optional top-level config key, default `highest`
+   (current behaviour). `high` enables TF32 and is the single largest per-step win
+   available on an H200; it changes numerics, so it stays opt-in. Sampling and imputation
+   inherit the checkpoint's setting.
+
+### Using both GPUs
+
+`scripts/run_benchmarks.sh --gpus 0,1` runs **one dataset per GPU**, each in its own
+process with `CUDA_VISIBLE_DEVICES` pinned, taking datasets from a shared queue.
+`--gpus auto` uses every visible device and degrades to the ordinary sequential path on a
+single-GPU machine, so the flag is safe to leave in a shared command line. Per-dataset
+numbers are identical to a sequential run; only wall clock changes.
+
+Data-parallel training of one dataset (DDP) was deliberately not built. The model is 11M
+parameters over ~30 tokens per row and a step is overhead-bound, so an all-reduce would be
+added to a step that is already not compute-limited, and it would change both the effective
+batch and the RNG stream -- so the numbers would move, which is the opposite of what a
+speedup should do.
+
+Projected sweep cost, using measured per-epoch times and assuming the 2.2 fix lets
+creditcard run its full 240-epoch flow budget:
+
+| | wall clock |
+|---|---:|
+| six non-creditcard datasets | 2h17m |
+| creditcard alone (240 flow epochs; was 2h35m at the 73 it stopped at) | 4h15m |
+| sequential, all seven | 6h33m |
+| `--gpus 0,1`, creditcard scheduled **first** | 4h15m (1.54x) |
+
+The speedup is capped at 1.54x because creditcard alone is now two thirds of the sweep, and
+no dataset is split across GPUs. **Schedule creditcard first** -- the queue is dynamic, so
+whichever GPU takes it keeps working while the other clears the remaining six; if it is
+scheduled last, a GPU idles for up to 1h57m. The ordering to use:
+
+```bash
+nohup bash scripts/run_benchmarks.sh --gpus 0,1 --isolate-checkpoints \
+  --datasets creditcard_fraud,adult,magic_gamma,california_housing,online_shoppers,bank_marketing,heart_disease \
+  --training-seed 42 --seed 17 > /dev/null 2>&1 &
+```
+
+Operational note for the 96-thread EPYC: two workers each run scikit-learn (the detection
+classifier in the quality diagnostic, and the evaluator) and each will spawn BLAS threads
+across all 96 cores. If the two processes appear to thrash, pin them with
+`OMP_NUM_THREADS=24`. This is left to the operator rather than set in the script because
+thread count can change floating-point reduction order.
+
+### Ranked experiment list, one variable per run (not applied)
+
+1. **`training.flow_ema_decay: 0.99 -> 0.999`.** The strongest signal in the logs: the
+   averaged flow beat the raw weights at **all 25** quality evaluations on adult, usually by
+   about 2x on the quality score (raw 0.08-0.18 vs EMA 0.04-0.06; raw detection AUC 0.60-0.68
+   vs EMA 0.51-0.54), and still at epoch 240 with the learning rate at 1.5e-5. That is a noisy
+   optimizer, not an undersized model. At ~102 steps per epoch, 0.99 averages over roughly one
+   epoch and 0.999 over ten. Free, and it changes one number.
+2. **`float32_matmul_precision: high`.** Pure throughput; expect the largest single
+   improvement in per-step time. Run it alone first so the speed claim is attributable, then
+   keep it on.
+3. **`heart_disease`: `flow_selection: loss`** (or `association_rows: 0`). Its
+   sample-quality selection scores 45 validation rows, and it is the only dataset that chose
+   `variant=raw` -- consistent with noise. This is a protocol fix, not a tuning choice, and it
+   also removes 46% of that dataset's runtime.
+4. **`training.flow_quality_patience`** (new, default 0 = run the budget). With the 2.2 fix
+   the flow stage no longer stops early at all. If creditcard's 4h15m is not worth it, set 6
+   (= 60 epochs at `flow_quality_interval: 10`) as insurance; adult's best epoch was 210 of
+   240, so do not set it below about 5.
+5. **Longer flow budget**, only after 1 and 2. The flow loss was still falling at epoch 240
+   on every dataset that ran the full budget (`flow loss_best_epoch=234-240`), so 240 is a
+   floor rather than a converged point.
+6. **`cross_val_predict(n_jobs=...)` in the detection metric** (`evaluation.py:455`) is
+   currently 1. Raising it does not change results, only speed, but it interacts with the
+   two-worker mode above -- worth doing only if the diagnostic is measured to be CPU-bound.
+
+Not recommended: raising batch size for throughput, raising `data.num_workers`, or lowering
+`association_flow_steps`/`flow_quality_interval` to save diagnostic time -- the first two are
+explained above, and the third changes the quantity selection is computed from.
+
+## 5. Checked and found correct
+
+- `ResidualFlow.loss`/`sample`: masking of observed tokens is identical in training and
+  integration; Heun uses `t + h` for the corrector; `predicted` is detached only where it defines
+  the regression target. Stratified time draw is unbiased.
+- `_calibrate_flow_residuals`: Welford merge is correct; statistics are fitted on the training
+  split under the all-mask regime and then frozen; buffers survive the EMA copy
+  (`_update_flow_average` copies buffers, lerps parameters).
+- EMA-variant selection: `_BestWeights` snapshots `model.state_dict()` while `model.flow` is the
+  averaged module, so the restored and saved flow is the winner; `best_variant` bookkeeping matches.
+- `train_joint` is off (`joint_epochs: 0`) in every config; `initial_metrics` baseline at epoch 0 is
+  correct when it is on.
+- `_refine`/`_placeholder_cells`: reconstructed derived cells are hidden from refinement context;
+  forced constraint cells are context. Adult reports `constraint_repairs={}`.
+- `HeterogeneousDecoder.loss` skips reconstructed columns and non-nullable missingness heads;
+  `constraint_penalty` skips non-discrete sources (bank's `previous == 0` rules contribute nothing,
+  as documented).
+- The retention numbers in `summary.md` and in `baselines/output/*.eval.json` are the same
+  measure (`tabjepa.association.retention`, threshold 0.2, real matrix from the same holdout); the
+  comparison in §1 is apples to apples. Recomputed adult 72.8% / ARGN 88.6% from the CSVs.
+- The run's reference association matrices match the September 15 run to 2e-15 (review's claim,
+  reproduced).
+
+## 6. Verification
+
+Run locally:
+
+```
+pytest tests/test_preprocessing.py tests/test_evaluation.py tests/test_training_pipeline.py tests/test_model.py -q
+bash -n scripts/run_benchmarks.sh
+```
+
+Then, to see §2.1 without retraining anything, re-evaluate the existing run: the fitted grid lives
+in the checkpoint, so the *existing* checkpoints still decode with the old grid — the effect
+requires retraining (the preprocessor is fitted in `train.run`). The expected signature of a
+successful retrain, in order of reliability: creditcard `Std ratio` ≤ 3.5x in `summary.md`;
+`outer_bin_mass_ratio` unchanged or lower (it measures the flow, not the grid); Pearson retention
+on housing/shoppers/creditcard moving toward their Spearman values (0.93 / 0.84 / 0.64).
+
+Files changed: `src/tabjepa/data/preprocessing.py`, `src/tabjepa/train.py`,
+`src/tabjepa/evaluation.py`, `src/tabjepa/models/decoders.py` (docstring),
+`scripts/run_benchmarks.sh`, `CONFIG_INSTRUCTION.md`, `EVALUATION.md`, `METADATA_INSTRUCTION.md`,
+`tests/test_preprocessing.py`, `tests/test_evaluation.py`, `tests/test_training_pipeline.py`.
+No config was changed.

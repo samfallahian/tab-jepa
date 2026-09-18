@@ -71,7 +71,14 @@ Each numeric column reports:
 
 - the two-sample Kolmogorov-Smirnov statistic;
 - Wasserstein-style quantile distance normalized by the real data scale;
-- real and candidate mean, standard deviation, median, and missing rate.
+- real and candidate mean, standard deviation, median, zero rate, p99, and missing rate;
+- `std_ratio` (candidate over real standard deviation) and `outer_bin_mass_ratio`, the
+  share of candidate values beyond the real 1/256 and 255/256 quantiles relative to the
+  real share. Both read 1.0 when faithful. They exist because the KS statistic lives in
+  quantile space and cannot see a tail that is ten times too long: on run 20260917 the
+  credit-card table scored 0.964 univariate fidelity with a 12.8x std ratio on V28 and
+  2-5x the real mass in the outer bins on almost every numeric column. The benchmark
+  summary carries the worst `std_ratio` per dataset for the same reason.
 
 Each categorical, boolean, or ordinal column reports:
 

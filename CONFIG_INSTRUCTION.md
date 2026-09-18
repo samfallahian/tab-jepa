@@ -838,6 +838,22 @@ Before starting a long run, verify:
 The current loader converts values with `int(...)` and `float(...)` but does not yet perform a complete configuration-schema validation before model construction. Invalid combinations may therefore fail inside PyTorch. Follow this checklist when creating a new YAML file.
 
 
+## Optional: float32 matmul precision
+
+`float32_matmul_precision` is an optional top-level key, alongside `device`. It takes
+`highest` (the default, and PyTorch's: true fp32 matmuls), `high` (TF32 on Ampere and
+later), or `medium`. `tabjepa-sample` and `tabjepa-impute` inherit whatever the
+checkpoint was trained with, so generation matches training unless a config overrides it.
+
+It is off by default deliberately. On an H200 the model is small — ~11M parameters over
+~30 tokens per row — so a training step is dominated by kernel-launch and Python overhead
+rather than arithmetic, and what arithmetic remains runs at fp32 rates: run 20260917
+measured 46 ms per step at batch 256, against roughly 17 ms of ideal fp32 work and 3 ms of
+ideal TF32 work. `high` is therefore the largest single per-step speedup available. It
+also changes numerics, so a run using it is not bit-comparable with the existing chain —
+which is a decision for whoever is comparing runs, not a default. Set it once, for a run
+where the chain is already breaking for another reason.
+
 ## Current model and selection settings
 
 - `model.clean_reconstruction_weight`: 0.25 in supplied configs; code default 0.
@@ -855,9 +871,22 @@ The current loader converts values with `int(...)` and `float(...)` but does not
 - `training.lambda_constraint`: 0 in this common recipe; synthesis still enforces schema constraints.
 
 Sample-quality selection balances marginal error, detection error, and strong-pair
-association error on validation data. Latent loss controls early stopping. The
-sample-quality winner is restored before saving. The two trackers selected the
-same epoch in the latest run; their agreement does not establish a selection-rule gain.
+association error on validation data. The sample-quality winner is restored before
+saving. The two trackers selected the same epoch in the latest run; their agreement
+does not establish a selection-rule gain.
+
+**Early stopping under sample-quality selection (September 17).** The latent-loss
+patience (`early_stopping_patience`) no longer ends a flow stage whose selection is
+`sample_quality`; a loss plateau is logged once as `flow loss plateau ... (not stopping)`.
+It used to: on run 20260917 the creditcard flow stopped at epoch 73 of 240 with the
+cosine schedule still at 2.5e-4, because the validation loss had reached its high-LR
+noise floor, while Adult -- which ran its budget -- took its quality score from 0.075 at
+epoch 60 to 0.038 at epoch 210, almost entirely during LR decay. Stopping under a
+cosine schedule sized for the full budget always stops at a high learning rate. Use
+`training.flow_quality_patience` (default 0 = run the budget) to stop after that many
+consecutive quality *evaluations* -- raw and averaged variants counted as one -- without
+a new best; with `flow_quality_interval: 10` a patience of 3 is 30 epochs. Under
+`flow_selection: loss` nothing changes.
 
 ## Running the consolidated configurations
 

@@ -298,6 +298,26 @@ tail -f artifacts/runs/latest/run.log
 cat artifacts/runs/latest/summary.md
 ```
 
+On a machine with more than one GPU, add `--gpus`:
+
+```bash
+# One dataset per GPU, from a shared queue. Put the longest dataset first.
+nohup bash scripts/run_benchmarks.sh --gpus 0,1 --isolate-checkpoints \
+  --datasets creditcard_fraud,adult,magic_gamma,california_housing,online_shoppers,bank_marketing,heart_disease \
+  --training-seed 42 --seed 17 > /dev/null 2>&1 &
+```
+
+`--gpus auto` uses every visible CUDA device, and on a single-GPU machine it is the
+same sequential path as before — so the flag is safe to leave in a shared command.
+Each dataset runs in its own process with `CUDA_VISIBLE_DEVICES` pinned, so it sees
+one device and produces exactly the numbers a sequential run would; only the wall
+clock changes. This never splits a *single* dataset across GPUs: the model is small
+enough that a training step is dominated by kernel-launch overhead, so data-parallel
+training would add synchronisation to a step that is already overhead-bound, and it
+would change the effective batch and the RNG stream. Datasets are handed out from a
+queue rather than dealt out in advance, because credit-card fraud alone costs more
+than the other six combined and a static split would idle a GPU for hours.
+
 Each dataset is isolated, so one failure is recorded and the run continues rather
 than costing you the other six. The summary is rewritten after every dataset, which
 means a run still in progress — or one you killed — is already readable;
