@@ -11,7 +11,7 @@ import pandas as pd
 import torch
 
 from tabjepa.checkpoint import load_checkpoint
-from tabjepa.device import resolve_device, seed_everything
+from tabjepa.device import configure_matmul_precision, resolve_device, seed_everything
 from tabjepa.synthesis import synthesize
 
 
@@ -54,6 +54,9 @@ def main() -> None:
     seed_everything(args.seed)
     device = resolve_device(args.device)
     model, preprocessor, config = load_checkpoint(args.checkpoint, device)
+    # Inherit the precision the checkpoint was trained under, so generation matches
+    # training unless the caller overrides it in the config.
+    configure_matmul_precision(config.get("float32_matmul_precision"))
     # ``or`` treated an explicit 0 as "unset" and silently substituted the config
     # value, hiding an input error instead of letting sample_conditional reject it.
     steps = args.flow_steps if args.flow_steps is not None else int(config["sampling"]["flow_steps"])
