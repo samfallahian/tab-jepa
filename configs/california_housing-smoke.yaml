@@ -16,6 +16,9 @@ data:
 model:
   zero_inflated_likelihood: legacy
   numeric_likelihood_bins: quantile
+  # Fold logistic mass past the encoded range back inside instead of truncating it
+  # onto the edge; see MixtureLogisticHead.__init__ and MODEL_REVIEW_20260917.md 2c.
+  numeric_boundary: reflect
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25

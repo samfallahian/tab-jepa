@@ -16,6 +16,9 @@ data:
 model:
   zero_inflated_likelihood: legacy
   numeric_likelihood_bins: quantile
+  # Fold logistic mass past the encoded range back inside instead of truncating it
+  # onto the edge; see MixtureLogisticHead.__init__ and MODEL_REVIEW_20260917.md 2c.
+  numeric_boundary: reflect
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
@@ -41,8 +44,10 @@ masking:
   maximum_random_mask_rate: 1.0
 training:
   seed: 42
-  flow_ema_decay: 0.99
-  flow_selection: sample_quality
+  # Heart's validation split is 45 rows; a sample-quality score on it is noise, and it
+  # was the only dataset to select the raw over the averaged flow. Select on loss.
+  flow_ema_decay: 0.0
+  flow_selection: loss
   flow_quality_interval: 1
   representation_epochs: 1
   flow_epochs: 1
@@ -63,7 +68,7 @@ training:
   lambda_missing: 0.5
   lambda_constraint: 0.0
   lambda_flow: 1.0
-  association_rows: 64
+  association_rows: 0
   association_flow_steps: 4
   association_refinement_rounds: 1
   lambda_association: 0.0
