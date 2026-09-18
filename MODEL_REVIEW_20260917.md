@@ -153,6 +153,96 @@ patience 2 stops after the second stale evaluation and restores the quality winn
 patience is rejected). **Consequence to plan for:** creditcard's flow stage will now run 240
 epochs at ~70 s each (≈4.7 h) unless `flow_epochs` or `flow_quality_patience` is set for it.
 
+## 2c. Run 20260917-193720 — the retrain with §2.1/§2.2 — and what it showed (2026-09-18)
+
+Same seeds, six datasets (heart excluded by the user), `--gpus 0,1`. Against the previous run:
+
+| Dataset | Retention | Worst std ratio | Detect AUC (linear) | AUC (boosted, new) | Overall | Utility |
+|---|---:|---:|---:|---:|---:|---:|
+| creditcard_fraud | 13.2% → **30.2%** | 12.80 → **2.83** | 0.590 → 0.607 | **0.966** | 0.941 → 0.931 | 1.017 → 1.095 |
+| adult | 72.8% → 74.3% | 1.30 → 1.55 | 0.527 → 0.538 | 0.773 | 0.969 → 0.964 | 0.960 → 0.966 |
+| magic_gamma | 85.2% → 86.4% | 0.82 → 0.86 | 0.538 → 0.516 | 0.752 | 0.958 → 0.971 | 1.003 → 1.001 |
+| california_housing | 71.0% → 74.8% | 1.62 → 1.20 | 0.5045 → 0.542 | 0.867 | 0.966 → 0.951 | 0.901 → 0.873 |
+| online_shoppers | 42.5% → 46.9% | 1.53 → 0.79 | 0.504 → 0.526 | 0.791 | 0.970 → 0.959 | 1.026 → 1.002 |
+| bank_marketing | 42.5% → 39.1% | 1.71 → 1.23 | 0.535 → 0.533 | 0.725 | 0.958 → 0.958 | 0.977 → 0.985 |
+
+The inverse-transform half of §2.1 landed as simulated: retention up on five of six, creditcard's
+V-columns from 3-13x to 1.1-2.8x. Three things the diagnostics then made visible, each of which
+led to a change below. One training seed against one; training-trajectory variance is still
+unmeasured, so single-dataset moves of a few points are not individually attributable.
+
+**(i) The edge pile is untouched, and it is what the boosted detector sees.** `outer_bin_mass_ratio`
+reads 2-2.8x on adult, 2-2.4x on housing, 4-6x on every creditcard column — the same as before the
+grid change, which is exactly what §2.1 predicted (the grid changed where the pile *lands*, not the
+pile). Adult's `capital-gain` std ratio *rose* 1.25 → 1.55 for the same reason: its top bin is the
+top-coded 99999 tie, so the pile now decodes to 99999 (p99 read 1e5 against 1.5e4 real) instead of
+being smeared below it. The linear detector cannot see any of this (0.51-0.54); the gradient-boosted
+one reads 0.73-0.97. The pile *is* the marginal defect that remains, and it is the same size on
+every dataset.
+
+**Mechanism, confirmed by replay.** Truth uniform on `[-1, 1]`; decoder component mean = truth +
+N(0, σ), scale 0.01; sample by truncation to `[-1, 1]` (as `MixtureLogisticHead.sample` did):
+
+| σ | outer-bin mass ratio | shoulder (0.9 < \|q\| < 0.992) ratio | measured on the run |
+|---|---:|---:|---|
+| 0.04 (Adult's estimate) | 2.7 | 0.96 | adult 2.3-2.8 |
+| 0.10 (creditcard's estimate) | 5.6 | 0.77 | creditcard 4-6, shoulders ~0.74 |
+
+Truncation is one-sided for a *shifted* component: a sharp component pushed to 1.03 has all its
+truncated mass within a scale of 1.0, while the value it came from sat at 0.97. **Folding the mass
+back through the edge instead gives outer-bin ratio 1.00 and shoulder 1.00 at both σ** — for a
+uniform marginal, fold(U ⊛ noise) = U exactly for any symmetric noise narrower than the range. The
+flow's per-cell error can then move a value along the axis but cannot distort the encoded marginal.
+
+**Change: `model.numeric_boundary: reflect`** (`decoders.py` — `MixtureLogisticHead.__init__`,
+`_component_log_probability`, `sample`; `HeterogeneousDecoder.__init__`). The sampler draws on
+`[-3, 3]` and folds once at each edge; the likelihood scores a bin as the mass of the bin plus its
+two mirror images, divided by the mass on `[-3, 3]`, so training and sampling agree exactly (numpy:
+sums to 1 and matches a 400k-draw histogram to 1e-3 for means 1.03, 0.97, −1.2, 0.0, scales 0.001-20).
+A point mass on an edge — a top-coded maximum, a zero atom — is still representable by a sharp
+component centred on the edge, which folds onto itself. The code default stays `truncate`, so
+checkpoints saved without the key decode exactly as trained; **every config now sets `reflect`**.
+Four new tests in `tests/test_numeric_likelihood.py`, including the mechanism replay above as an
+assertion (truncate > 2.5x, reflect = 1.00 ± 0.08) and the normalize/match test parametrized over
+both boundaries and both zero-inflation likelihoods.
+
+**(ii) The representation stage is being cut at a random epoch by a score at its noise floor.**
+The same early-stop-at-peak-LR defect as §2.2, one stage earlier, with a second cause. The stage's
+selection score is `decode_*_uncond`: the decoder's loss on the *predictor's* output under an all-mask
+context, where that output is one constant per column, so the floor is the binned marginal entropy
+and is reached in a dozen epochs. After that the score is noise (sd 0.02-0.08) and
+`early_stopping_patience: 8` fires at random: across both runs the stage ended at epochs 23, 24, 34,
+38, 48, 53, 55 with the cosine schedule at 75-90% of peak. Meanwhile `target_decode_*` — the
+decoder's loss on real target embeddings, which is what the flow's output is *in* — was still
+falling at the end in 10 of 12 dataset-runs (monotone-down in 71-100% of epoch transitions).
+california_housing, cut at epoch 16 this run against 47 last run, is the dataset whose detection
+AUC and utility regressed.
+
+**Change: `_generation_score` adds `target_decode_numeric` + `target_decode_categorical`** with
+the decode weights (`train.py`). Right sign for collapse (a collapsed target decodes to nothing),
+and replayed on the twelve logged windows it selects a later epoch wherever the old rule stopped
+early (housing 16 → 22, bank 26 → 34, shoppers 30 → 35) and never triggered patience. Test added.
+
+**(iii) Two config changes I am sure enough of to apply.** `flow_ema_decay: 0.99 → 0.999` on the
+six large datasets: the averaged flow beat the raw weights at all 25 quality evaluations of the
+Adult run, usually by ~2x on the score and still at epoch 240 with LR at 1.5e-5; 0.99 at ~102
+steps/epoch averages one epoch, 0.999 ten. And heart_disease to `flow_selection: loss`,
+`flow_ema_decay: 0.0`, `association_rows: 0`: its validation split is 45 rows, a sample-quality
+score on it is noise, and it was the only dataset that picked the raw flow.
+
+**Not changed, and why.** The categorical/mixed pair losses (bank `day × month` 0.47 → 0.07 real →
+synthetic, shoppers `OperatingSystems × VisitorType` 0.41 → 0.03) are unchanged by any of this and
+remain the largest structural gap; oracle retention is 88-97%, so the structure is in the target space
+and the flow's joint sample loses it. That is a flow-capacity/training question, not one I can settle
+from logs, and it is what the run review's frozen-checkpoint refinement comparison is for.
+
+**What to look for in the next run**, in order: `outer_bin_mass_ratio` near 1.0 on every numeric
+column (the reflect change; if it is not, the change did not do what the replay says); `std_ratio`
+within ~0.9-1.1 including adult `capital-gain`; `roc_auc_boosted` falling well below this run's
+0.73-0.97; representation stages running to or near epoch 60 with `best_epoch` late; then retention.
+Note that with `reflect` the decoder is trained under a different likelihood, so the representation
+stage's absolute `decode_numeric` numbers are not comparable with earlier runs.
+
 ## 3. Diagnostics added (so §2 cannot hide again)
 
 - `tabjepa-evaluate` numeric column reports gain `std_ratio` and `outer_bin_mass_ratio` (candidate

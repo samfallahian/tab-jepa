@@ -42,13 +42,21 @@ seed 42. Direct training therefore uses the same seeds as the latest benchmark.
 Data paths, split fractions, relationship neighborhoods, batch sizes and output
 folders remain dataset-specific. Heart Disease keeps batch 32 and 15% validation/test
 splits; Credit Card Fraud keeps batch 512. The other full configs use batch 256.
+Heart Disease also selects its flow on the latent loss (`flow_selection: loss`,
+`flow_ema_decay: 0.0`, `association_rows: 0`): its validation split is 45 rows, a
+sample-quality score on it is noise, and it was the only dataset that chose the raw flow
+over the averaged one. Every other full config uses `flow_ema_decay: 0.999` as of
+September 18 -- the averaged flow beat the raw weights at all 25 quality evaluations
+of the Adult run, usually by about 2x on the score, and 0.99 at ~102 steps per epoch
+averaged over roughly one epoch where 0.999 averages over ten.
 Smoke configs retain reduced capacity and row limits, one epoch per active stage,
 and 4-step/one-round generation while exercising the same new model features.
 
 Every YAML explicitly declares its numeric likelihood settings. Six datasets use
 `legacy` / `quantile`; Online Shoppers uses `output_mixture` / `output_precision`
 following the paired review. This is the only dataset-specific model-objective
-exception. Each smoke config uses the same likelihood choices as its full config.
+exception. All declare `numeric_boundary: reflect` (September 18; see the numeric
+objectives section). Each smoke config uses the same likelihood choices as its full config.
 Keep data paths, batch sizes, split fractions, relationship neighborhoods and
 smoke row limits dataset-specific. Existing output paths are retained; use
 `--isolate-checkpoints` to preserve earlier weights when benchmarking.
@@ -70,6 +78,7 @@ data:
 model:
   zero_inflated_likelihood: legacy
   numeric_likelihood_bins: quantile
+  numeric_boundary: reflect
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
@@ -95,7 +104,7 @@ masking:
   maximum_random_mask_rate: 1.0
 training:
   seed: 42
-  flow_ema_decay: 0.99
+  flow_ema_decay: 0.999
   flow_selection: sample_quality
   flow_quality_interval: 10
   representation_epochs: 60
@@ -359,6 +368,7 @@ the existing objective, checkpoint compatibility, and sampling behavior:
 model:
   zero_inflated_likelihood: legacy  # legacy | mixture | output_mixture
   numeric_likelihood_bins: quantile  # quantile | output_precision
+  numeric_boundary: reflect          # truncate | reflect
 ```
 
 - `zero_inflated_likelihood: output_mixture` fits the explicit zero atom plus
@@ -377,6 +387,24 @@ model:
   output precision keep quantile smoothing. The fitted grids are rebuilt from
   the saved preprocessor; no learned parameters or checkpoint format changes
   are introduced.
+- `numeric_boundary` (September 18) decides what happens to logistic mass outside the
+  encoded range `[-1, 1]`. `truncate` -- the historical behaviour and the code default,
+  so checkpoints saved without the key decode as trained -- renormalizes inside the
+  range. That is one-sided for a *shifted* component: when the flow's per-cell error
+  pushes a sharp component's mean to 1.03, essentially all of its truncated mass lands
+  within a scale of 1.0, while the shoulder value it came from sat at 0.97. Interior
+  shifts cancel; edge shifts pile up. Run `20260917-193720` showed 2-6x the real mass
+  in the outer 1/256 bins on essentially every numeric column, shoulders at 63-82% of
+  real, and a gradient-boosted real-vs-synthetic detector at AUC 0.77-0.97 while the
+  linear detector read ~0.53; a numpy replay of the mechanism reproduces those ratios
+  from the measured per-cell error alone. `reflect` folds the mass back through the
+  edge instead (draw on `[-3, 3]`, fold once), which is exact for a uniform marginal:
+  fold(U ⊛ noise) = U for any symmetric noise narrower than the range, so the flow's
+  error can move a value but cannot distort the encoded marginal. The likelihood sums
+  over the bin's three preimages and divides by the mass on `[-3, 3]`, so training and
+  sampling still agree exactly; an edge point mass (a top-coded maximum, a zero atom) is
+  still representable by a sharp component centred on the edge. **All configs now set
+  `reflect`**; `truncate` remains for the ablation.
 
 To enable both corrections in an experimental config, set `output_mixture` and
 `output_precision`. Start with separate ablations of each option against the
@@ -874,6 +902,19 @@ Sample-quality selection balances marginal error, detection error, and strong-pa
 association error on validation data. The sample-quality winner is restored before
 saving. The two trackers selected the same epoch in the latest run; their agreement
 does not establish a selection-rule gain.
+
+**Representation-stage selection (September 18).** `_generation_score` now adds the
+decoder's loss on real *target* embeddings (`target_decode_numeric`,
+`target_decode_categorical`, same weights as the unconditional terms). The
+unconditional terms score the decoder on a constant predictor output, whose floor is the
+binned marginal entropy; they reach it in a dozen epochs and are noise afterwards.
+Across the twelve dataset-runs of September 17 the target-decode terms were still
+falling at the end of the stage in ten, while the old score's plateau (sd 0.02-0.08)
+let `early_stopping_patience: 8` cut the stage at epochs 16, 24, 26 and 30 -- with the
+cosine schedule at ~85% of peak. The dataset cut shortest, california_housing at epoch
+16 (47 the run before), was the one whose detection AUC and utility regressed. Replayed
+on the logs, the new score selects later epochs in every such case and never triggered
+patience within a logged window.
 
 **Early stopping under sample-quality selection (September 17).** The latent-loss
 patience (`early_stopping_patience`) no longer ends a flow stage whose selection is
