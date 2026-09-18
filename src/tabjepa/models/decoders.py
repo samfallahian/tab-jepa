@@ -44,10 +44,13 @@ class MixtureLogisticHead(nn.Module):
     The legacy objective integrates over a smoothing bin, PixelCNN++ style.
     That bin comes from the fitted quantile grid
     (``TabularPreprocessor.encoded_quantile_knots``): consecutive knots are one
-    quantile step apart, so a bin is narrow in the smooth interior and, at a tied
-    value, as wide as the encoded extent of the tie. A mixture component can then
-    put a genuine 0.467 of its mass on the 40-hour bin -- fitting this likelihood
-    to the real column recovers 0.4619 against an empirical 0.4673.
+    quantile step apart in the interior, so a bin is narrow in the smooth interior
+    and, at a tied value, as wide as the encoded extent of the tie. A mixture
+    component can then put a genuine 0.467 of its mass on the 40-hour bin --
+    fitting this likelihood to the real column recovers 0.4619 against an
+    empirical 0.4673. In the two tails the grid is dyadically finer (see
+    ``TabularPreprocessor.tail_probabilities``), so the outermost bins no longer
+    span the whole tail; ``bin_edges`` makes no uniform-spacing assumption.
 
     Optional output-precision bins instead match the rounded/clipped numeric
     outputs of inverse preprocessing. Optional mixture zero inflation includes

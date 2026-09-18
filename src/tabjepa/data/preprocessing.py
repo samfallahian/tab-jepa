@@ -97,10 +97,17 @@ class TabularPreprocessor:
     # rebuilding the column from its source would destroy information rather than
     # enforce a rule, so the mapping is not registered.
     DERIVED_DETERMINISM = 0.99
+    # The finest tail knot spacing, in probability. Below this a decode bin is narrower
+    # than the numeric head can represent in float32 (``MixtureLogisticHead.
+    # MINIMUM_BIN_WIDTH`` is 1e-6 on the encoded axis, i.e. 5e-7 in probability).
+    MINIMUM_TAIL_STEP = 2e-6
 
-    def __init__(self, schema: DatasetSchema, quantile_knots: int = 257):
+    def __init__(
+        self, schema: DatasetSchema, quantile_knots: int = 257, tail_knots: bool = True
+    ):
         self.schema = schema
         self.quantile_knots = quantile_knots
+        self.tail_knots = tail_knots
         self._states: dict[str, _NumericState | _DiscreteState] = {}
         self._derived: dict[str, _DerivedState] = {}
         self._rejected_derived: dict[str, float] = {}
@@ -259,10 +266,13 @@ class TabularPreprocessor:
         """The fitted quantile grid of a numeric column, on the encoded scale.
 
         These knots are the natural quantization of the encoded axis: consecutive
-        knots are one quantile step apart, so the gap between them is *wide*
-        exactly where the raw column has tied values. The decoder's numeric head
-        uses that gap as a bin width, which is what lets a continuous mixture
-        represent a point mass.
+        knots are one quantile step apart in the interior, so the gap between them
+        is *wide* exactly where the raw column has tied values, and -- with
+        ``tail_knots`` -- dyadically finer toward the two extremes, where the raw
+        quantile function is steepest. The decoder's numeric head uses that gap as a
+        bin width, which is what lets a continuous mixture represent a point mass
+        and what stops a tail value from being scored against a bin that spans the
+        whole tail.
         """
 
         fitted = self._states[feature_name]
@@ -336,6 +346,7 @@ class TabularPreprocessor:
         return {
             "schema": self.schema.to_dict(),
             "quantile_knots": self.quantile_knots,
+            "tail_knots": self.tail_knots,
             "states": encoded_states,
             "derived": {
                 name: {
@@ -351,7 +362,14 @@ class TabularPreprocessor:
     @classmethod
     def from_state_dict(cls, payload: dict[str, Any]) -> TabularPreprocessor:
         schema = DatasetSchema.from_dict(payload["schema"])
-        instance = cls(schema, quantile_knots=int(payload["quantile_knots"]))
+        # Fitted knots are stored verbatim, so a checkpoint written before tail knots
+        # existed keeps exactly the grid it was trained with; the flag only records
+        # how ``fit`` would behave and defaults to the old behaviour for old payloads.
+        instance = cls(
+            schema,
+            quantile_knots=int(payload["quantile_knots"]),
+            tail_knots=bool(payload.get("tail_knots", False)),
+        )
         states: dict[str, _NumericState | _DiscreteState] = {}
         for name, state in payload["states"].items():
             if state["type"] == "numeric":
@@ -392,12 +410,62 @@ class TabularPreprocessor:
         instance._fitted = True
         return instance
 
+    @classmethod
+    def tail_probabilities(cls, size: int, grid_step: float) -> np.ndarray:
+        """Extra quantile levels that resolve the tails the uniform grid cannot.
+
+        The uniform grid puts its outermost knot at ``p = 1 - grid_step`` (``255/256``
+        by default) and the next one at the sample maximum, so the whole top
+        ``grid_step`` of the distribution is one *linear* segment. On a heavy-tailed
+        column that segment is enormous: for the credit-card ``Amount`` column it runs
+        from 1,641 to 25,691. Any encoded value that lands in the top bin -- and the
+        sampler puts 2-5x the real share there, because a mixture component whose
+        mean overshoots the edge is truncated back onto it -- decodes to a value
+        spread evenly across that range. Measured on run 20260917: 2.2% of generated
+        rows above the top knot against 0.4% real, mean 15,213 against 2,718, and a
+        standard-deviation ratio of 9.8. The same mechanism gave every V-column a
+        3-13x std ratio and left ``creditcard`` with 13% association retention while
+        its *rank* correlations retained 64%.
+
+        The fix is resolution where the quantile function is steep. Knots are added at
+        ranks ``1, 2, 4, 8, ...`` from each end -- dyadic in rank, so they thin out
+        toward the interior exactly the way a heavy tail does on a log scale -- until
+        they meet the uniform grid. The encoded axis is unchanged in the interior and
+        the marginal stays uniform on ``[-1, 1]``; only the piecewise-linear CDF gets
+        more faithful in the tails. The decoder inherits the finer bins through
+        ``encoded_quantile_knots``, and a bin can never be narrower than
+        ``MINIMUM_TAIL_STEP`` in probability. Rank 1 is the maximum itself, which the
+        grid already holds; rank 2 is the knot that stops a top-bin value from being
+        interpolated toward an outlier maximum.
+        """
+
+        if size <= 0:
+            return np.zeros(0, dtype=np.float64)
+        rank = 1
+        # On a very large sample rank 1 would be finer than the head can resolve.
+        while rank / size < cls.MINIMUM_TAIL_STEP:
+            rank *= 2
+        levels: list[float] = []
+        while rank / size < grid_step:
+            levels.extend((rank / size, 1.0 - rank / size))
+            rank *= 2
+        return np.asarray(levels, dtype=np.float64)
+
     def _fit_numeric(self, series: pd.Series, feature: FeatureSpec) -> _NumericState:
         observed = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=np.float64)
         if observed.size == 0:
             raise ValueError(f"Numeric feature {feature.name!r} has no observed training values")
         transformed = self._base_forward(observed, feature.transform)
-        probability_knots = np.linspace(0.0, 1.0, min(self.quantile_knots, observed.size))
+        grid_size = min(self.quantile_knots, observed.size)
+        probability_knots = np.linspace(0.0, 1.0, grid_size)
+        # A sample smaller than the grid already has a knot per observation, and a
+        # rank-1 level would sit a hair from the grid's own second knot.
+        if self.tail_knots and observed.size > self.quantile_knots:
+            probability_knots = np.unique(
+                np.concatenate(
+                    (probability_knots, self.tail_probabilities(observed.size, 1.0 / (grid_size - 1)))
+                )
+            )
         x_knots = np.quantile(transformed, probability_knots)
         x_knots, unique_indices = np.unique(x_knots, return_index=True)
         q_knots = probability_knots[unique_indices] * 2.0 - 1.0
