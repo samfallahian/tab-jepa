@@ -158,3 +158,111 @@ def test_a_derived_column_that_is_not_a_function_of_its_source_is_refused(
     unchanged, counts = preprocessor.reconstruct_derived(inconsistent)
     assert counts == {}
     pd.testing.assert_frame_equal(unchanged, inconsistent)
+
+
+def _heavy_tailed_schema() -> DatasetSchema:
+    return DatasetSchema(
+        name="tail",
+        features=(FeatureSpec(name="amount", kind=FeatureKind.CONTINUOUS, decimal_places=2),),
+        constraints=(),
+    )
+
+
+def test_tail_knots_resolve_the_outer_quantile_bins() -> None:
+    """The uniform grid's last bin is one linear segment from the 255/256 quantile
+    to the maximum. On a heavy tail that segment is enormous, and every generated
+    value landing in it was spread evenly across it -- on the credit-card ``Amount``
+    column, 2.2% of generated rows were interpolated between 1,641 and 25,691 and the
+    column's standard deviation came out 9.8x too large. Dyadic tail knots make the
+    fitted CDF follow the empirical tail instead."""
+
+    generator = np.random.default_rng(3)
+    amount = np.round(np.exp(generator.normal(3.0, 1.5, size=20_000)), 2)
+    amount[-1] = 250_000.0  # one outlier maximum, far beyond the rest of the tail
+    frame = pd.DataFrame({"amount": amount})
+    schema = _heavy_tailed_schema()
+
+    uniform = TabularPreprocessor(schema, tail_knots=False).fit(frame)
+    dense = TabularPreprocessor(schema).fit(frame)
+    uniform_knots = uniform.encoded_quantile_knots("amount")
+    dense_knots = dense.encoded_quantile_knots("amount")
+
+    # Ranks 1, 2, 4, ..., 64 from each end are finer than 1/256 for 20,000 rows. The
+    # upper tail has no ties, so every level survives; the rounded lower tail may
+    # merge a level into a tie, which is the existing "lowest quantile" rule.
+    expected = TabularPreprocessor.tail_probabilities(len(frame), 1 / 256) * 2.0 - 1.0
+    assert len(expected) == 14
+    upper_levels = expected[expected > 0]
+    assert np.all(np.isin(np.round(upper_levels, 12), np.round(dense_knots, 12)))
+    assert len(uniform_knots) + len(upper_levels) <= len(dense_knots) <= len(uniform_knots) + len(expected)
+    assert np.all(np.diff(dense_knots) > 0)
+    assert dense_knots[0] == -1.0 and dense_knots[-1] == 1.0
+
+    # The interior of the encoded axis is untouched; only the outer grid step moves.
+    encoded_uniform = uniform.transform(frame).values[:, 0]
+    encoded_dense = dense.transform(frame).values[:, 0]
+    interior = np.abs(encoded_uniform) < 1.0 - 2.0 / 256.0
+    np.testing.assert_allclose(encoded_dense[interior], encoded_uniform[interior], atol=1e-6)
+    assert np.abs(encoded_dense - encoded_uniform).max() <= 2.0 / 256.0 + 1e-6
+    # Order is preserved exactly.
+    order = np.argsort(amount, kind="stable")
+    assert np.all(np.diff(encoded_dense[order]) >= 0)
+
+    # A code two thirds of the way through the top bin (probability 1 - 1/768) used
+    # to decode two thirds of the way to the outlier; it now decodes onto the
+    # empirical tail, between the 1 - 1/512 and 1 - 1/1024 quantiles.
+    code = EncodedTable(
+        np.array([[1.0 - 2.0 / 256.0 / 3.0]], dtype=np.float32),
+        np.array([[int(ValueState.OBSERVED)]]),
+        ("amount",),
+    )
+    smeared = float(uniform.inverse_transform(code)["amount"][0])
+    faithful = float(dense.inverse_transform(code)["amount"][0])
+    top_bin_start = np.quantile(amount, 255 / 256)
+    assert smeared > top_bin_start + (250_000.0 - top_bin_start) / 2
+    assert np.quantile(amount, 1.0 - 1.0 / 512.0) < faithful < np.quantile(amount, 1.0 - 1.0 / 1024.0)
+
+    # Round trip still reproduces the training data. Encoded values are stored in
+    # float32, and a tail bin is now as narrow as 1e-4 on the encoded axis, so the
+    # extreme rows carry a relative error of order 1e-5 -- the price of resolving
+    # them at all.
+    restored = dense.inverse_transform(dense.transform(frame))["amount"].to_numpy(dtype=float)
+    np.testing.assert_allclose(restored, amount, rtol=1e-4, atol=0.01)
+
+
+def test_tail_knots_flag_survives_serialization_and_defaults_off_for_old_payloads() -> None:
+    frame = pd.DataFrame({"amount": np.linspace(0.0, 100.0, 1_000)})
+    schema = _heavy_tailed_schema()
+    dense = TabularPreprocessor(schema).fit(frame)
+    payload = dense.to_state_dict()
+    assert payload["tail_knots"] is True
+    reloaded = TabularPreprocessor.from_state_dict(payload)
+    assert reloaded.tail_knots is True
+    np.testing.assert_array_equal(
+        reloaded.encoded_quantile_knots("amount"), dense.encoded_quantile_knots("amount")
+    )
+    # A checkpoint written before the flag existed keeps its stored grid and reports
+    # the behaviour it was fitted with.
+    payload.pop("tail_knots")
+    legacy = TabularPreprocessor.from_state_dict(payload)
+    assert legacy.tail_knots is False
+    np.testing.assert_array_equal(
+        legacy.encoded_quantile_knots("amount"), dense.encoded_quantile_knots("amount")
+    )
+
+
+def test_tail_probabilities_respect_the_grid_and_the_resolution_floor() -> None:
+    # Too few rows for any level finer than the grid: nothing is added.
+    assert TabularPreprocessor.tail_probabilities(200, 1 / 256).size == 0
+    assert TabularPreprocessor.tail_probabilities(0, 1 / 256).size == 0
+    # Every level is strictly inside the outer grid step, symmetric, and dyadic.
+    levels = TabularPreprocessor.tail_probabilities(26_049, 1 / 256)
+    lower = np.sort(levels[levels < 0.5])
+    assert np.allclose(lower * 26_049, [1, 2, 4, 8, 16, 32, 64])
+    assert np.allclose(np.sort(1.0 - levels[levels > 0.5]), lower)
+    assert lower.max() < 1 / 256
+    # On a sample large enough that rank 1 is below the resolution floor the finest
+    # level moves inward instead of producing a bin the head cannot represent.
+    huge = TabularPreprocessor.tail_probabilities(3_000_000, 1 / 256)
+    assert huge.min() >= TabularPreprocessor.MINIMUM_TAIL_STEP
+    assert round(huge.min() * 3_000_000) == 8

@@ -741,6 +741,77 @@ def test_sample_selection_restores_quality_winner_despite_improving_latent_loss(
         torch.testing.assert_close(value, snapshots[0][key], rtol=0, atol=0)
 
 
+def test_loss_patience_does_not_end_a_sample_quality_flow_stage(
+    adult_frame, adult_metadata, monkeypatch,
+) -> None:
+    """Run 20260917: creditcard's flow stopped at epoch 73 of 240 on the *loss*
+    criterion, with the cosine schedule still at 2.5e-4, while selection was by
+    sample quality -- which on Adult kept improving until epoch 210, almost entirely
+    during LR decay. Under sample-quality selection the loss plateau is reported and
+    ignored; the stage runs its budget unless ``flow_quality_patience`` says otherwise."""
+
+    import tabjepa.train as training
+
+    model, validation = _validation_pieces(
+        adult_frame, adult_metadata, association_rows=8,
+        association_threshold=0.0, flow_selection='sample_quality',
+    )
+    epochs_seen = []
+
+    def fake_validate(model, validation, device, sample_associations=False):
+        epoch = len(epochs_seen) + 1
+        epochs_seen.append(epoch)
+        # Latent loss gets *worse* every epoch; sample quality gets better.
+        return {'flow': 1.0 + epoch, 'flow_uncond': 1.0 + epoch,
+                'assoc_error': 1.0 / epoch, 'sample_marginal_error': 1.0 / epoch,
+                'sample_detection_error': 1.0 / epoch}
+
+    monkeypatch.setattr(training, 'validate', fake_validate)
+    config = {'flow_epochs': 5, 'learning_rate': .001, 'weight_decay': 0.,
+              'gradient_clip_norm': 1., 'early_stopping_patience': 1,
+              'flow_selection': 'sample_quality', 'flow_quality_interval': 1}
+    training.train_flow(model, validation.loader,
+                        MaskSampler(adult_metadata.schema, MaskingConfig()),
+                        torch.device('cpu'), config, validation)
+    assert epochs_seen == [1, 2, 3, 4, 5]
+
+
+def test_flow_quality_patience_counts_stale_evaluations_and_restores_the_winner(
+    adult_frame, adult_metadata, monkeypatch,
+) -> None:
+    import tabjepa.train as training
+
+    model, validation = _validation_pieces(
+        adult_frame, adult_metadata, association_rows=8,
+        association_threshold=0.0, flow_selection='sample_quality',
+    )
+    snapshots = []
+    quality = [.5, .2, .3, .3, .1, .1]  # best at epoch 2; stale at 3 and 4 -> stop at 4
+
+    def fake_validate(model, validation, device, sample_associations=False):
+        snapshots.append({k: v.clone() for k, v in model.state_dict().items()})
+        value = quality[len(snapshots) - 1]
+        return {'flow': 1.0, 'flow_uncond': 1.0, 'assoc_error': value,
+                'sample_marginal_error': value, 'sample_detection_error': value}
+
+    monkeypatch.setattr(training, 'validate', fake_validate)
+    config = {'flow_epochs': 6, 'learning_rate': .001, 'weight_decay': 0.,
+              'gradient_clip_norm': 1., 'early_stopping_patience': 0,
+              'flow_selection': 'sample_quality', 'flow_quality_interval': 1,
+              'flow_quality_patience': 2}
+    training.train_flow(model, validation.loader,
+                        MaskSampler(adult_metadata.schema, MaskingConfig()),
+                        torch.device('cpu'), config, validation)
+    assert len(snapshots) == 4
+    for key, value in model.state_dict().items():
+        torch.testing.assert_close(value, snapshots[1][key], rtol=0, atol=0)
+    with pytest.raises(ValueError, match='flow_quality_patience'):
+        training.train_flow(model, validation.loader,
+                            MaskSampler(adult_metadata.schema, MaskingConfig()),
+                            torch.device('cpu'), {**config, 'flow_quality_patience': -1},
+                            validation)
+
+
 def test_sample_quality_requires_its_reference(adult_frame, adult_metadata) -> None:
     from tabjepa.train import train_flow
 
@@ -833,3 +904,96 @@ def test_training_seed_cli_preserves_split_seed(monkeypatch):
     training.main()
     assert seen[0]['seed'] == 17
     assert seen[0]['training']['seed'] == 123
+
+
+def test_batched_fetch_yields_exactly_the_batches_the_row_path_would(
+    adult_frame, adult_metadata,
+) -> None:
+    """``__getitems__`` replaces `batch_size` Python-level row lookups with one
+    gather. It must change only the cost: same rows, same order, same dtypes.
+
+    Guarded by a test rather than by inspection because it depends on PyTorch
+    preferring ``__getitems__`` in its map-style fetcher. If a future version
+    stops doing that, ``_loader``'s collate raises -- and this test fails first.
+    """
+
+    from torch.utils.data import DataLoader
+
+    from tabjepa.data.dataset import TabularTensorDataset
+    from tabjepa.train import _loader
+
+    preprocessor = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
+    encoded = preprocessor.transform(adult_frame)
+
+    class RowAtATime(TabularTensorDataset):
+        """The pre-``__getitems__`` behaviour: one row per call, default collate."""
+
+        __getitems__ = None
+
+    torch.manual_seed(5)
+    reference = [
+        (values.clone(), states.clone())
+        for values, states in DataLoader(
+            RowAtATime(encoded), batch_size=3, shuffle=True, drop_last=False
+        )
+    ]
+    torch.manual_seed(5)
+    batched = [
+        (values.clone(), states.clone())
+        for values, states in _loader(encoded, batch_size=3, shuffle=True, num_workers=0)
+    ]
+
+    assert len(batched) == len(reference) > 1
+    for (got_values, got_states), (want_values, want_states) in zip(
+        batched, reference, strict=True
+    ):
+        torch.testing.assert_close(got_values, want_values, rtol=0, atol=0)
+        torch.testing.assert_close(got_states, want_states, rtol=0, atol=0)
+        assert got_values.dtype is want_values.dtype
+        assert got_states.dtype is want_states.dtype
+
+
+def test_flow_stage_reuses_the_frozen_oracle_instead_of_recomputing_it(
+    adult_frame, adult_metadata, monkeypatch,
+) -> None:
+    """The oracle decodes real EMA latents with the generation decoder. Both are
+    frozen for the whole flow stage, so its value cannot change between epochs --
+    run 20260917 recomputed it 240 times per dataset and logged one distinct
+    value each time. It must now be computed once, and still be reported."""
+
+    import tabjepa.train as training
+
+    model, validation = _validation_pieces(
+        adult_frame, adult_metadata, association_rows=8,
+        association_threshold=0.0, flow_selection='sample_quality',
+    )
+    calls = []
+    real_oracle = training._oracle_metrics
+
+    def counted(model, validation, device):
+        calls.append(1)
+        return real_oracle(model, validation, device)
+
+    reported = []
+
+    def fake_validate(model, validation, device, sample_associations=False, oracle=None):
+        assert oracle is not None, "the flow stage must pass its cached oracle"
+        reported.append(dict(oracle))
+        return {'flow': 1.0, 'flow_uncond': 1.0, 'assoc_error': .2,
+                'sample_marginal_error': .2, 'sample_detection_error': .2, **oracle}
+
+    monkeypatch.setattr(training, '_oracle_metrics', counted)
+    monkeypatch.setattr(training, 'validate', fake_validate)
+    training.train_flow(
+        model, validation.loader, MaskSampler(adult_metadata.schema, MaskingConfig()),
+        torch.device('cpu'),
+        {'flow_epochs': 4, 'learning_rate': .001, 'weight_decay': 0.,
+         'gradient_clip_norm': 1., 'early_stopping_patience': 0,
+         'flow_selection': 'sample_quality', 'flow_quality_interval': 1},
+        validation,
+    )
+
+    assert len(calls) == 1
+    assert len(reported) == 4
+    assert all(item == reported[0] for item in reported)
+    assert 'oracle_assoc_error' in reported[0]

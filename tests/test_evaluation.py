@@ -89,6 +89,43 @@ def test_shifted_data_reduces_column_and_association_fidelity(
     assert report.detection["roc_auc"] > 0.8
 
 
+def test_tail_diagnostics_see_what_the_ks_statistic_cannot(
+    evaluation_frame: pd.DataFrame,
+    evaluation_schema: DatasetSchema,
+) -> None:
+    """A synthetic column that reproduces the real quantiles everywhere except that
+    it stretches its top 1% tenfold scores nearly perfect KS -- and a std ratio and
+    outer-bin mass ratio far from one. Run 20260917 credit-card had exactly this."""
+
+    rng = np.random.default_rng(5)
+    real = evaluation_frame.copy()
+    real["value"] = np.exp(rng.normal(size=len(real)))
+    candidate = real.copy()
+    top = candidate["value"] > candidate["value"].quantile(0.99)
+    candidate.loc[top, "value"] = candidate.loc[top, "value"] * 10.0
+
+    report = evaluate_data(real, candidate, evaluation_schema)
+    value = {item["column"]: item for item in report.columns}["value"]
+
+    assert value["statistic"] < 0.05  # KS barely moves
+    assert value["std_ratio"] > 2.0
+    assert value["candidate_p99"] > 3.0 * value["real_p99"]
+    assert value["outer_bin_mass_ratio"] >= 1.0
+    assert report.detection["status"] == "ok"
+    assert "roc_auc_boosted" in report.detection
+    assert 0.0 <= report.detection["roc_auc_boosted"] <= 1.0
+    # The boosted detector is a report field only; aggregates are unchanged in form.
+    assert set(report.aggregate) == {
+        "univariate_fidelity", "association_fidelity", "detection_quality",
+        "constraint_validity", "overall_quality",
+    }
+
+    identical = evaluate_data(real, real.copy(), evaluation_schema)
+    same = {item["column"]: item for item in identical.columns}["value"]
+    assert same["std_ratio"] == pytest.approx(1.0)
+    assert same["outer_bin_mass_ratio"] == pytest.approx(1.0)
+
+
 def test_imputation_metrics_only_score_originally_missing_cells(
     evaluation_frame: pd.DataFrame,
     evaluation_schema: DatasetSchema,
