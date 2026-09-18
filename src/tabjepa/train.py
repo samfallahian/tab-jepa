@@ -385,12 +385,30 @@ def _generation_score(metrics: dict[str, float], config: dict) -> float:
     40, and the stage was cut off with ``decode`` three times worse than the run
     before it. Scoring on the unconditional reconstruction terms instead tracks
     what the sampler actually needs and decreases monotonically.
+
+    **Target-decode terms (2026-09-18).** The ``*_uncond`` terms score the decoder on
+    the *predictor's* output under an all-mask context, where that output is one
+    constant per column: their floor is the binned marginal entropy, reached in a
+    dozen epochs, after which they are noise. But the sampler does not decode
+    predictor output -- the flow adds the full residual, so it decodes embeddings in
+    the *target* space, and the decoder's accuracy there is ``target_decode_*``
+    (already computed by the curriculum pass). Across the twelve dataset-runs of
+    2026-09-17 that quantity was still falling at the end of the representation
+    stage in ten, while the old score sat on a plateau of sd 0.02-0.08 and the
+    patience rule cut the stage at epochs 16, 24, 26, 30 -- random, and at 85% of
+    peak learning rate. The dataset cut shortest (california_housing, epoch 16, from
+    47 the run before) was the one whose detection AUC and utility regressed. The
+    target terms carry the same weights as their unconditional counterparts; they
+    have the right sign for collapse, since a collapsed target embedding decodes to
+    nothing. ``.get`` keeps hand-built metric dicts in tests scoring as before.
     """
 
     numeric_weight, categorical_weight = _decode_weights(config)
     return (
         numeric_weight * metrics["decode_numeric_uncond"]
         + categorical_weight * metrics["decode_categorical_uncond"]
+        + numeric_weight * float(metrics.get("target_decode_numeric", 0.0))
+        + categorical_weight * float(metrics.get("target_decode_categorical", 0.0))
         + float(config["lambda_missing"]) * metrics["missing_uncond"]
         + float(config.get("lambda_constraint", 0.0)) * metrics["constraint_uncond"]
         + _association_term(metrics, config)

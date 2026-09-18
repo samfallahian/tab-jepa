@@ -64,6 +64,10 @@ class MixtureLogisticHead(nn.Module):
     """
 
     MINIMUM_BIN_WIDTH = 1e-6
+    # Under ``reflect`` the logistic lives on ``[-3, 3]`` and is folded once at each
+    # edge of the encoded range, so every point of ``[-1, 1]`` has exactly three
+    # preimages: itself and one reflection through each boundary.
+    REFLECTION_RANGE = 3.0
 
     def __init__(
         self,
@@ -75,8 +79,38 @@ class MixtureLogisticHead(nn.Module):
         zero_inflated_likelihood: str = "legacy",
         output_bins: NumericOutputBins | None = None,
         atom_interval: tuple[float, float] | None = None,
+        boundary: str = "truncate",
     ):
+        """``boundary`` decides what happens to logistic mass outside ``[-1, 1]``.
+
+        ``truncate`` (the original behaviour) renormalizes the mixture inside the
+        range. That is the right thing to do for a *calibrated* component, but it is
+        one-sided when the component is *shifted*: a sharp component whose mean the
+        flow's per-cell error has pushed to 1.03 has essentially all of its truncated
+        mass within a scale or two of 1.0, whereas the shoulder value it came from was
+        at 0.97. Interior shifts are symmetric and average out; edge shifts pile up.
+        Run 20260917-193720 showed exactly this on every numeric column: 2-6x the real
+        mass in the outer 1/256 bins, 63-82% of the real mass in the shoulders, and a
+        gradient-boosted real-vs-synthetic detector at AUC 0.77-0.97 while the linear
+        one read ~0.53. A numpy replay of the mechanism -- uniform truth, component
+        mean = truth + N(0, sigma), sharp scale -- reproduces the measured ratios:
+        2.7x at sigma 0.04 (Adult's), 5.6x with shoulders at 0.77 at sigma 0.1
+        (creditcard's).
+
+        ``reflect`` folds the mass back instead: a component at 1.03 draws at ~0.97,
+        where it belongs. For a uniform marginal this is exact -- fold(U ⊛ noise) is U
+        again for any symmetric noise narrower than the range -- so the flow's per-cell
+        error cannot distort the encoded marginal at all, only its position. The
+        likelihood is changed to match (sum over the three preimages of a bin, divided by
+        the mass on ``[-3, 3]``), so training and sampling still agree exactly. A genuine
+        point mass at an edge (a top-coded maximum, a zero atom) is still representable:
+        a sharp component centred *on* the edge folds onto itself.
+        """
+
         super().__init__()
+        if boundary not in {"truncate", "reflect"}:
+            raise ValueError("boundary must be 'truncate' or 'reflect'")
+        self.boundary = boundary
         self.components = components
         self.zero_inflated = zero_inflated
         if zero_inflated_likelihood not in {"legacy", "mixture", "output_mixture"}:
@@ -174,20 +208,46 @@ class MixtureLogisticHead(nn.Module):
             lower = torch.where(is_atom, torch.full_like(lower, atom_lower), lower)
             upper = torch.where(is_atom, torch.full_like(upper, atom_upper), upper)
         inverse_scale = torch.exp(-log_scales)
-        bin_log_probability = self._log_sigmoid_difference(
-            (upper.unsqueeze(-1) - means) * inverse_scale,
-            (lower.unsqueeze(-1) - means) * inverse_scale,
-            # Precision bins can be much narrower than a quantile step. Compute
-            # their width before subtracting a far-away mean to avoid losing it
-            # to cancellation in saturated logistic tails.
-            gap=(upper - lower).unsqueeze(-1) * inverse_scale
-            if self.output_bins is not None or exact_atom else None,
+        # Precision bins can be much narrower than a quantile step. Compute their
+        # width before subtracting a far-away mean to avoid losing it to
+        # cancellation in saturated logistic tails.
+        gap = (
+            (upper - lower).unsqueeze(-1) * inverse_scale
+            if self.output_bins is not None or exact_atom else None
         )
-        truncation_log_mass = self._log_sigmoid_difference(
-            (1.0 - means) * inverse_scale,
-            (-1.0 - means) * inverse_scale,
+
+        def interval_log_mass(low: torch.Tensor, high: torch.Tensor) -> torch.Tensor:
+            return self._log_sigmoid_difference(
+                (high.unsqueeze(-1) - means) * inverse_scale,
+                (low.unsqueeze(-1) - means) * inverse_scale,
+                gap=gap,
+            )
+
+        if self.boundary == "reflect":
+            # A bin's mass is its own plus that of its two mirror images, one through
+            # each edge: [l, u] -> [2 - u, 2 - l] and [-2 - u, -2 - l]. The images tile
+            # [-3, 3] exactly once as the bins tile [-1, 1], so dividing by the mass on
+            # [-3, 3] makes this a proper distribution over the encoded range, and the
+            # sampler below (draw on [-3, 3], fold once) realizes precisely it.
+            bin_log_probability = torch.logsumexp(
+                torch.stack(
+                    (
+                        interval_log_mass(lower, upper),
+                        interval_log_mass(2.0 - upper, 2.0 - lower),
+                        interval_log_mass(-2.0 - upper, -2.0 - lower),
+                    )
+                ),
+                dim=0,
+            )
+            span = self.REFLECTION_RANGE
+        else:
+            bin_log_probability = interval_log_mass(lower, upper)
+            span = 1.0
+        support_log_mass = self._log_sigmoid_difference(
+            (span - means) * inverse_scale,
+            (-span - means) * inverse_scale,
         )
-        log_probability = bin_log_probability - truncation_log_mass
+        log_probability = bin_log_probability - support_log_mass
         if exact_atom:
             # A continuous point has exactly zero logistic mass, not the
             # numerical width floor used to keep log differences well behaved.
@@ -276,6 +336,11 @@ class MixtureLogisticHead(nn.Module):
         ``negative_log_likelihood`` uses the same component truncation mass.
         Exact agreement for rounded outputs additionally requires output-precision
         bins and, for zero-inflated heads, the mixture likelihood option.
+
+        Under ``boundary="reflect"`` the draw is truncated to ``[-3, 3]`` instead and
+        folded once at each edge, which is exactly the distribution the reflected
+        likelihood scores (see ``__init__``). Truncation is what turned a shifted
+        component into a pile at the edge; folding puts it back on the shoulder.
         """
 
         parameters = self.distribution_parameters(hidden)
@@ -284,8 +349,9 @@ class MixtureLogisticHead(nn.Module):
         selected_means = means.gather(-1, components.unsqueeze(-1)).squeeze(-1)
         selected_log_scales = log_scales.gather(-1, components.unsqueeze(-1)).squeeze(-1)
         scale = selected_log_scales.exp()
-        lower = (-1.0 - selected_means) / scale
-        upper = (1.0 - selected_means) / scale
+        span = self.REFLECTION_RANGE if self.boundary == "reflect" else 1.0
+        lower = (-span - selected_means) / scale
+        upper = (span - selected_means) / scale
         noise = random_uniform(
             tuple(selected_means.shape), selected_means.device, generator, selected_means.dtype
         )
@@ -301,6 +367,10 @@ class MixtureLogisticHead(nn.Module):
             log_one_minus_u + F.logsigmoid(-lower), log_u + F.logsigmoid(-upper)
         )
         result = selected_means + scale * (log_cdf - log_survival)
+        if self.boundary == "reflect":
+            # One fold through each edge; a draw on [-3, 3] never needs more.
+            result = torch.where(result > 1.0, 2.0 - result, result)
+            result = torch.where(result < -1.0, -2.0 - result, result)
         if self.zero_inflated:
             zero_noise = random_uniform(
                 tuple(result.shape), result.device, generator, result.dtype
@@ -348,6 +418,11 @@ class HeterogeneousDecoder(nn.Module):
         zero_likelihood = str(model_config.get("zero_inflated_likelihood", "legacy"))
         if zero_likelihood not in {"legacy", "mixture", "output_mixture"}:
             raise ValueError("zero_inflated_likelihood must be 'legacy', 'mixture' or 'output_mixture'")
+        # ``truncate`` is the historical behaviour, so a checkpoint whose saved config
+        # predates the option decodes exactly as it was trained to.
+        boundary = str(model_config.get("numeric_boundary", "truncate"))
+        if boundary not in {"truncate", "reflect"}:
+            raise ValueError("numeric_boundary must be 'truncate' or 'reflect'")
         value_heads: list[nn.Module] = []
         zero_values: list[float] = []
         for feature in schema.features:
@@ -362,6 +437,7 @@ class HeterogeneousDecoder(nn.Module):
                         zero_inflated,
                         torch.from_numpy(preprocessor.encoded_quantile_knots(feature.name)),
                         zero_inflated_likelihood=zero_likelihood,
+                        boundary=boundary,
                         atom_interval=(
                             preprocessor.numeric_atom_interval(feature.name)
                             if zero_inflated and zero_likelihood == "output_mixture" else None
