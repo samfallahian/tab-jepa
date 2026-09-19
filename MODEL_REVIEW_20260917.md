@@ -243,6 +243,85 @@ within ~0.9-1.1 including adult `capital-gain`; `roc_auc_boosted` falling well b
 Note that with `reflect` the decoder is trained under a different likelihood, so the representation
 stage's absolute `decode_numeric` numbers are not comparable with earlier runs.
 
+## 2d. Run 20260918-130942 — reflect + selection + EMA 0.999 — and the budget fix (2026-09-18)
+
+| Dataset | Retention | Worst std ratio | outer-bin ratio (median) | Detect AUC lr / boosted | Overall | Utility |
+|---|---:|---:|---:|---:|---:|---:|
+| creditcard_fraud | 30.2% → 24.8% | 2.83 → **0.75** | 4.4 → **0.75** | 0.607 → 0.592 / 0.966 → 0.952 | 0.931 → 0.937 | 1.095 → 1.056 |
+| adult | 74.3% → 72.8% | 1.55 → 0.91 | 2.3 → 0.86 | 0.538 → 0.527 / 0.773 → 0.785 | 0.964 → 0.969 | 0.966 → 0.966 |
+| magic_gamma | 86.4% → **87.8%** | 0.86 → 0.73 | 1.5 → 0.45 | 0.516 → 0.531 / 0.752 → 0.749 | 0.971 → 0.964 | 1.001 → 1.000 |
+| california_housing | 74.8% → **80.5%** | 1.20 → 0.86 | 1.8 → 0.91 | 0.542 → 0.563 / 0.867 → 0.840 | 0.951 → 0.944 | 0.873 → **0.925** |
+| online_shoppers | 46.9% → **48.3%** | 0.79 → 0.60 | 2.9 → 0.72 | 0.526 → 0.546 / 0.791 → 0.789 | 0.959 → 0.950 | 1.002 → 1.042 |
+| bank_marketing | 39.1% → 39.2% | 1.23 → 0.69 | 1.8 → 0.80 | 0.533 → 0.557 / 0.725 → 0.722 | 0.958 → 0.946 | 0.985 → 0.981 |
+
+**Reflect did exactly what the replay said.** The outer-bin pile is gone on every column of every
+dataset (median ratio 1.5-4.4x → 0.45-0.91). Adult `capital-gain` went 1.55 → 1.06 as the pile stopped
+landing on the 99999 tie. The representation stage ran to 58-60 of 60 on four datasets (was cut at
+16-30) and the decoder-on-target NLL improved everywhere (housing 2.50 → 1.81, oracle retention
+0.915 → 0.950); housing utility recovered 0.873 → 0.925 and its retention rose to 80.5%.
+
+**What removing the pile exposed: systematic under-dispersion.** Every dataset's median std ratio is now *below* one
+(0.80-0.95; column minima 0.60-0.91) and the outer bins are *under*-filled (0.3-0.9). Truncation had been compensating —
+over-filling the edges by roughly the mass the generator was failing to put in the shoulders (the
+old shoulders read 0.63-0.82 of real while the pile explained only about a quarter of that
+deficit; the rest was in the interior, at 1.05-1.2). So the generator was already shrinking toward
+the centre in the earlier runs; the pile hid it in the std ratio and the boosted detector saw it
+either way (0.73-0.97 both runs, essentially unchanged). This is now the dominant marginal defect
+and the reason the boosted AUC did not move.
+
+Where the shrinkage comes from is not settled by the logs. It is not the weight average: at
+epoch 240 the EMA flow's association error is equal to or better than raw on every dataset (bank
+0.181 vs 0.178, shoppers 0.189 vs 0.205, housing 0.113 vs 0.117, adult 0.065 vs 0.062) while its
+marginal and detection errors are far better, so `flow_ema_decay: 0.999` stays. The two
+candidates are the flow's own output dispersion in embedding space and the two refinement rounds —
+each re-draw is a *conditional* sample whose residual is small in the unconditionally-normalized
+units, and a flow that under-produces conditional variance regresses every re-drawn cell toward
+its conditional mean; two rounds compound. The Aug-17 sweep already showed marginal fidelity
+falling slightly with rounds (0.9638 → 0.9603 → 0.9596 at R = 0/2/4), which is consistent.
+
+**Cheapest decisive check, on this run's checkpoints, no training:** sample each dataset at
+`--refinement-rounds 0` into a scratch directory and compare `std_ratio` / `outer_bin_mass_ratio`
+with the shipped R=2 sample. If R=0 reads ~1.0 the shrinkage is the refinement's conditionals; if
+it reads the same 0.6-0.9 it is the flow itself and longer flow training (below) is the lever.
+
+```bash
+R=artifacts/runs/20260918-130942; S=artifacts/diagnostics/r0-vs-r2; mkdir -p $S
+for d in california_housing online_shoppers magic_gamma; do
+  tabjepa-sample --checkpoint $R/checkpoints/$d/checkpoint.pt --rows 20000 --seed 17 \
+    --refinement-rounds 0 --output $S/$d.r0.csv
+  tabjepa-evaluate --real $R/checkpoints/$d/holdout.csv --generated $S/$d.r0.csv \
+    --metadata metadata/$d.yaml --checkpoint $R/checkpoints/$d/checkpoint.pt --output $S/$d.r0.json --seed 17
+done
+```
+
+A new per-evaluation diagnostic, `sample_std_ratio` (encoded-axis spread of the sampled batch
+over the validation split's, geometric mean over numeric columns; `train.py`
+`_association_metrics`), now reads this during training, before it reaches a report.
+
+**Both epoch budgets were binding — fixed with a plateau-triggered anneal.** Representation best
+epoch 58-60 of 60 on four datasets; flow quality score still falling at 240 of 240 on four
+(adult picked 230, magic and shoppers 240, and the last six EMA scores on adult and magic are
+still trending down). The cosine schedule cannot fix this: it lays the decay over the budget, so
+any early stop is at a high learning rate and any budget large enough to be safe is spent in full
+everywhere. `training.lr_schedule: plateau_anneal` (`train.py` `_Schedule`) holds the peak rate
+while the stage's selection metric improves — the target-decode score for the representation
+stage, the quality score (in evaluations) for the flow — then decays once over
+`*_anneal_epochs` and stops; if the remaining budget is exactly one anneal it starts regardless.
+Configs: `representation_epochs 120 / representation_anneal_epochs 20`, `flow_epochs 600 /
+flow_anneal_epochs 60 / flow_quality_patience 6`. The `cosine` mode is bit-identical to the old
+schedule (tested) and remains the code default; smoke configs stay on it. Verified with a
+torch-free stub: peak held, anneal of exactly the configured length to the floor, stop on
+completion, budget-forced anneal landing on the last epoch, invalid configurations rejected.
+
+Cost: the peak phase now runs until the metric stalls, so adult is roughly 60-80 representation
+epochs and 250-350 flow epochs (the quality curve was still improving at 240); creditcard, whose
+quality best was at epoch 100-110 in both runs, should stall by ~170 and end near 230 — close to
+its current cost. Worst case (never stalls) is 120 + 600 epochs; on creditcard that is ~10 h.
+
+**Not changed.** The categorical/mixed pair losses remain as in §2c. `capital-gain`, `balance` and
+several zero-inflated columns still under-produce zeros or edge atoms by 20-50%; with the pile gone
+those are now the generator's own errors and belong with the under-dispersion question.
+
 ## 3. Diagnostics added (so §2 cannot hide again)
 
 - `tabjepa-evaluate` numeric column reports gain `std_ratio` and `outer_bin_mass_ratio` (candidate
