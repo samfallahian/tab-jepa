@@ -19,6 +19,7 @@ from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.models.tokenizer import TypeAwareTokenizer
 from tabjepa.schema import ValueState
 from tabjepa.train import (
+    _Schedule,
     _association_term,
     _build_association_reference,
     _build_schedule,
@@ -413,6 +414,83 @@ def _validation_pieces(
     return model, _build_validation_set(loader, sampler, seed=5, association=reference)
 
 
+def _schedule_run(schedule, steps_per_epoch, epochs, optimizer, stall_from=None):
+    """Drive a schedule epoch by epoch; return per-epoch LR factors and the stop epoch."""
+
+    factors, stopped = [], None
+    for epoch in range(1, epochs + 1):
+        for _ in range(steps_per_epoch):
+            schedule.step()
+        factors.append(optimizer.param_groups[0]["lr"])
+        stalled = stall_from is not None and epoch >= stall_from
+        if schedule.control("stage", epoch, stalled):
+            stopped = epoch
+            break
+    return factors, stopped
+
+
+def test_cosine_schedule_mode_is_the_historical_schedule() -> None:
+    parameter = torch.nn.Parameter(torch.zeros(2))
+    reference_optimizer = torch.optim.AdamW([parameter], lr=1.0)
+    optimizer = torch.optim.AdamW([parameter], lr=1.0)
+    config = {"warmup_fraction": 0.03, "min_lr_fraction": 0.05}
+    reference = _build_schedule(reference_optimizer, 50 * 10, config)
+    schedule = _Schedule(optimizer, steps_per_epoch=10, max_epochs=50, config=config)
+    for _ in range(500):
+        reference.step()
+        schedule.step()
+        assert optimizer.param_groups[0]["lr"] == pytest.approx(
+            reference_optimizer.param_groups[0]["lr"], abs=1e-12
+        )
+    # On the cosine schedule a stall still means stop, immediately.
+    assert schedule.control("stage", 50, stalled=False) is False
+    assert schedule.control("stage", 50, stalled=True) is True
+
+
+def test_plateau_anneal_holds_the_peak_until_a_stall_then_decays_and_stops(capsys) -> None:
+    """Run 20260918 hit both epoch budgets while its selection metrics were still
+    improving; the remedy cannot be a larger budget-shaped cosine, because any
+    early stop on one lands at a high learning rate. The plateau schedule holds
+    the peak while the metric improves, then anneals for a fixed length and ends."""
+
+    parameter = torch.nn.Parameter(torch.zeros(2))
+    optimizer = torch.optim.AdamW([parameter], lr=1.0)
+    schedule = _Schedule(
+        optimizer, steps_per_epoch=10, max_epochs=100,
+        config={"lr_schedule": "plateau_anneal", "min_lr_fraction": 0.05}, anneal_epochs=3,
+    )
+    factors, stopped = _schedule_run(schedule, 10, 100, optimizer, stall_from=7)
+
+    assert stopped == 10 and schedule.anneal_reason == "plateau"
+    assert factors[:7] == pytest.approx([1.0] * 7)          # peak held (warmup is 4 steps)
+    assert factors[7] > factors[8] > factors[9]              # one cosine over three epochs
+    assert factors[9] == pytest.approx(0.05, abs=1e-6)       # ends on the floor
+    assert "anneal begins epoch=8 epochs=3 reason=plateau" in capsys.readouterr().out
+
+
+def test_plateau_anneal_is_forced_when_the_budget_leaves_exactly_one_anneal() -> None:
+    parameter = torch.nn.Parameter(torch.zeros(2))
+    optimizer = torch.optim.AdamW([parameter], lr=1.0)
+    schedule = _Schedule(
+        optimizer, steps_per_epoch=10, max_epochs=8,
+        config={"lr_schedule": "plateau_anneal"}, anneal_epochs=3,
+    )
+    factors, stopped = _schedule_run(schedule, 10, 8, optimizer)
+    assert stopped == 8 and schedule.anneal_reason == "budget"
+    assert factors[4] == pytest.approx(1.0) and factors[-1] == pytest.approx(0.05, abs=1e-6)
+
+
+def test_plateau_anneal_rejects_impossible_configurations() -> None:
+    parameter = torch.nn.Parameter(torch.zeros(2))
+    optimizer = torch.optim.AdamW([parameter], lr=1.0)
+    with pytest.raises(ValueError, match="positive"):
+        _Schedule(optimizer, 10, 10, {"lr_schedule": "plateau_anneal"}, anneal_epochs=0)
+    with pytest.raises(ValueError, match="smaller than"):
+        _Schedule(optimizer, 10, 10, {"lr_schedule": "plateau_anneal"}, anneal_epochs=10)
+    with pytest.raises(ValueError, match="lr_schedule"):
+        _Schedule(optimizer, 10, 10, {"lr_schedule": "linear"})
+
+
 def test_the_association_diagnostic_is_reported_and_stable(
     adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata
 ) -> None:
@@ -441,11 +519,17 @@ def test_the_association_diagnostic_is_reported_and_stable(
     metrics = validate(model, validation, torch.device("cpu"), sample_associations=True)
     again = validate(model, validation, torch.device("cpu"), sample_associations=True)
 
-    assert {"assoc_error", "assoc_retention"} <= set(metrics)
+    assert {"assoc_error", "assoc_retention", "sample_std_ratio"} <= set(metrics)
     assert 0.0 <= metrics["assoc_error"] <= 1.0
     assert 0.0 <= metrics["assoc_retention"] <= 1.0
     assert metrics["assoc_error"] == pytest.approx(again["assoc_error"])
     assert metrics["assoc_retention"] == pytest.approx(again["assoc_retention"])
+    # Encoded-axis dispersion of the sample against the validation split: the
+    # under-dispersion run 20260918 showed (raw std ratios 0.6-0.95) read here as < 1.
+    assert metrics["sample_std_ratio"] > 0.0
+    assert metrics["sample_std_ratio"] == pytest.approx(again["sample_std_ratio"])
+    assert validation.association.numeric_columns
+    assert len(validation.association.encoded_std) == len(validation.association.numeric_columns)
 
     # Off during the representation stage, where the flow is untrained.
     without = validate(model, validation, torch.device("cpu"))
