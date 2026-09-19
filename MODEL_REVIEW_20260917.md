@@ -322,6 +322,105 @@ its current cost. Worst case (never stalls) is 120 + 600 epochs; on creditcard t
 several zero-inflated columns still under-produce zeros or edge atoms by 20-50%; with the pile gone
 those are now the generator's own errors and belong with the under-dispersion question.
 
+## 2e. Run 20260918-195538 — plateau anneal — and the two decisive checks (2026-09-18, later)
+
+Four datasets, same seeds. Against 20260918-130942:
+
+| Dataset | Retention | Overall | Detect AUC lr / boosted | Utility | Worst std ratio | Rep. epochs (stall → stop, best) | Flow epochs (stall → stop, best) |
+|---|---:|---:|---:|---:|---:|---|---|
+| magic_gamma | 87.8 → **89.5%** | 0.964 → **0.978** | 0.531 → **0.506** / 0.749 → 0.700 | 1.000 → 1.004 | 0.73 → 0.82 | 97 → 116, 114 | 301 → 360, **360** |
+| california_housing | 80.5 → 80.9% | 0.944 → **0.972** | 0.563 → **0.512** / 0.840 → 0.812 | 0.925 → 0.922 | 0.86 → 0.86 | 80 → 99, 92 | 291 → 350, 340 |
+| online_shoppers | 48.3 → **57.3%** | 0.950 → 0.962 | 0.546 → 0.530 / 0.789 → 0.757 | 1.042 → 1.009 | 0.60 → 0.70 | 51 → 70, 63 | 441 → 500, **500** |
+| bank_marketing | 39.2 → **53.6%** | 0.946 → 0.955 | 0.557 → 0.548 / 0.722 → 0.722 | 0.981 → 1.024 | 0.69 → 0.73 | 48 → 67, 62 | 401 → 460, 450 |
+
+The plateau schedule behaved as designed on all eight stage-runs: every anneal was triggered by a
+plateau, none by the budget, and the best epoch was in the anneal every time. Retention moved by
++9 and +14 points on the two datasets that had been stuck since September 7, and the linear
+detector reached 0.506 / 0.512 on magic and housing. The boosted detector improved on three of four
+but still reads 0.70-0.81: the under-dispersion of §2d is still there (worst std ratios 0.70-0.86).
+
+**Decisive check 1 — refinement is not the shrinkage.** R=0 samples from both runs' checkpoints
+(`artifacts/diagnostics/r0-vs-r2`, `r0-vs-r3`) are as under-dispersed as the shipped R=2 samples or
+more so (shoppers median std ratio 0.66 at R=0 vs 0.80 at R=2 on the earlier run; 0.82 vs 0.90 on
+this one), with worse detection AUC and association fidelity. Refinement slightly *helps* every
+metric, so it stays at 2 and is off the suspect list; the shrinkage is in the flow's unconditional
+sample.
+
+**Decisive check 2 — it is a ceiling of the trained flow, not undertraining.** `sample_std_ratio`
+(encoded-axis spread of the diagnostic sample over the validation split's) rises from 0.4-0.6 at
+epoch 1 to 0.93 by epoch ~120 and then holds at 0.93-0.94 for 200+ epochs at peak learning rate on
+every dataset, moving again only during the anneal (magic 0.942 → 0.962, housing 0.941 → 0.954).
+The raw weights scatter around the same mean (0.80-1.07 evaluation to evaluation), so the
+averaging is not what contracts. Whatever limits the flow's dispersion at ~0.94 in encoded units —
+which the tails then turn into 0.7-0.9 in raw units — it is not more of the same training.
+
+**Two diagnostics added to partition the remaining 6%** (`flow.py`, `train.py`): `flow_residual_std`,
+the flow's own normalized-residual spread on its unconditional pass (calibration makes the real value
+exactly 1.0), and `oracle_std_ratio`, the decoder's spread when fed *real* target embeddings. Flow at
+0.94 with oracle at 1.0 puts it in the flow; oracle below 1.0 puts it in the decoder or the target
+encoder's compression of edge values. Read these first on the next run.
+
+**Applied: longer anneals.** The anneal delivered 4-7% of the *total* score reduction but 15-30% of
+the *remaining* score (magic 0.053 → 0.037, bank 0.091 → 0.069) in its 60 epochs, with the best
+epoch at its end on all four datasets, and the representation best epochs at 114/116, 92/99, 63/70,
+62/67 -- all inside the anneal. `flow_anneal_epochs` 60 → 120, `representation_anneal_epochs`
+20 → 30; maxima raised to 800 / 160 so they stay ceilings (the flow stalled at 291-441, the
+representation at 48-97). Expected cost: +60 flow epochs and +10 representation epochs per dataset.
+
+**Next experiments for the dispersion ceiling, in order of cost.** (1) Free, on this run's
+checkpoints: sample at `--flow-steps 512 --refinement-rounds 0` and compare `std_ratio` with the
+128-step R=0 sample — the Aug-17 step sweep showed 32 steps under-dispersing marginals with
+diminishing returns to 512, so some of the 6% may still be integration error at 128. (2) One
+variable: `model.flow_dropout: 0.0`. Dropout regularizes the velocity field toward a smoother
+one, and a smoother field contracts samples toward density; flow-matching models are commonly
+trained without it. (3) One variable: `model.flow_layers: 6 → 8` — an MSE-trained field that lacks
+capacity for the sharp parts of the target (categorical clusters, quantile-uniform edges) is
+smoothed the same way. (4) If the two new diagnostics put the shrinkage in the *decoder*
+(`oracle_std_ratio` < 1), the target encoder is compressing edge values and the lever is the
+tokenizer's RBF resolution (`numerical_rbf_bins: 32`) or the clean-reconstruction weight, not the
+flow.
+
+## 2f. Run 20260919-010038 — longer anneals — and the partition of the dispersion ceiling (2026-09-19)
+
+Only the anneal lengths changed (60 → 120, 20 → 30), and nothing moved beyond noise: retention
+magic 89.5 → 90.8, housing 80.9 → 82.0, shoppers 57.3 → 57.0, bank 53.6 → 53.4; worst std ratios
+0.63-0.83 either way; boosted AUC ±0.02. The anneal's score gain was the same size as at 60 epochs,
+and on bank the best flow epoch (360) came *before* the anneal began (421). The schedule is saturated:
+training budget is no longer where quality is left.
+
+**The two partition diagnostics answered the question.** On every dataset `oracle_std_ratio` =
+1.00 (decoder unbiased on real target embeddings), `flow_residual_std` = 0.97-1.00 (the flow
+reproduces its target's per-dimension variance), and yet `sample_std_ratio` = 0.93-0.96. Not the
+decoder, not refinement (r0-vs-r4 again: R=0 equal or worse), not undertraining, not the average,
+and not the flow's marginal variances. The flow puts the right *amount* of variance into each of
+the 192 dimensions but not along the *directions* the decoder's linear readout uses: the real
+target embeddings are low-rank (effective rank ~40-75 of 192), per-dimension normalization inflates
+mid-variance dimensions to unit scale, the flow matches every dimension, and the result has a more
+isotropic covariance than the truth — so `W·h` sees ~7% less variance along `W`. Matching 192
+marginal variances is not matching the covariance.
+
+**Implemented, at the user's request, all three candidates** (ablate one flag at a time):
+
+1. **`model.flow_residual_whitening: true`** (`flow.py` `set_residual_covariance`, `normalize`,
+   `denormalize`; `train.py` `_calibrate_flow_residuals` accumulates the full per-column
+   covariance with a Welford merge). Each column's residual is rotated into the principal basis of
+   its training covariance and scaled per eigen-axis, floored at `flow_residual_scale_floor` so a
+   near-null axis is neither inflated nor divided by zero. In that basis per-axis variance *is*
+   variance along the data-bearing directions, which is the quantity that was 7% short. Verified in
+   numpy: the streaming covariance matches `np.cov` to 2e-14, normalize/denormalize invert to
+   4e-14, data axes come out at unit variance with vanishing cross-correlation, floored noise axes
+   stay below one. Checkpoints gain two `(C, D, D)` buffers; `run_flow_from_checkpoint` refuses to
+   change it. The calibration log now prints the eigen-spectrum and the residual covariance's
+   effective rank — read that number: it is how many axes the flow actually has to model.
+2. **`model.flow_dropout: 0.0`** (was 0.1 via the model dropout).
+3. **`model.flow_layers: 8`** (was 6).
+
+Tests: whitening inverse/unit-variance/floor/validation, and a calibrate → checkpoint → reload
+round trip on the Adult fixture. What to read first on the next run: `flow_residual_std` should
+still be ~1.0 (now per principal axis) and `sample_std_ratio` should move off 0.93-0.96 toward 1.0
+if the covariance argument is right; if it does not, the shrinkage is nonlinear in the embedding and
+the remaining lever is the target encoder, not the flow.
+
 ## 3. Diagnostics added (so §2 cannot hide again)
 
 - `tabjepa-evaluate` numeric column reports gain `std_ratio` and `outer_bin_mass_ratio` (candidate
