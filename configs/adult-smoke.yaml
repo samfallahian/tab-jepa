@@ -20,6 +20,11 @@ model:
   # onto the edge; see MixtureLogisticHead.__init__ and MODEL_REVIEW_20260917.md 2c.
   numeric_boundary: reflect
   flow_normalize_residuals: true
+  # Whiten each column's residual in its principal basis rather than per dimension:
+  # run 20260919-010038 had per-dimension variance right (flow_residual_std 0.97-1.00)
+  # and the decoder unbiased (oracle_std_ratio 1.00) yet decoded values 4-7% under-
+  # dispersed -- variance in the right amount, not along the directions the decoder reads.
+  flow_residual_whitening: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
   flow_solver: heun

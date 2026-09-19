@@ -31,8 +31,8 @@ metadata YAML. See [METADATA_INSTRUCTION.md](METADATA_INSTRUCTION.md) and
 ## 2. Current reference configuration
 
 All seven standard dataset configs now use the recipe tested in run
-`20260913-192601`, with the September 18 schedule: up to 120 representation epochs and
-600 flow epochs under a plateau-triggered anneal (see `training.lr_schedule`), no joint stage,
+`20260913-192601`, with the September 18 schedule: up to 160 representation epochs and
+800 flow epochs under a plateau-triggered anneal (see `training.lr_schedule`), no joint stage,
 normalized residuals, shared decoder heads, independent transformer initialization,
 clean reconstruction weight 0.25, and sample-quality checkpoint selection. These
 are shared experiment settings; the full seven-dataset results are reviewed in
@@ -81,13 +81,15 @@ model:
   numeric_likelihood_bins: quantile
   numeric_boundary: reflect
   flow_normalize_residuals: true
+  flow_residual_whitening: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
   flow_solver: heun
   embedding_dim: 192
   context_layers: 6
   predictor_layers: 3
-  flow_layers: 6
+  flow_layers: 8
+  flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4
   dropout: 0.1
@@ -109,10 +111,10 @@ training:
   flow_selection: sample_quality
   flow_quality_interval: 10
   lr_schedule: plateau_anneal
-  representation_epochs: 120
-  representation_anneal_epochs: 20
-  flow_epochs: 600
-  flow_anneal_epochs: 60
+  representation_epochs: 160
+  representation_anneal_epochs: 30
+  flow_epochs: 800
+  flow_anneal_epochs: 120
   flow_quality_patience: 6
   joint_epochs: 0
   learning_rate: 0.0003
@@ -526,7 +528,9 @@ Training proceeds in this order:
   (all full configs).
 - `representation_anneal_epochs`, `flow_anneal_epochs`, `joint_anneal_epochs`: positive
   integers, required for each stage that runs under `plateau_anneal`, and smaller than
-  that stage's epoch budget. Reference values: 20 / 60 / (joint is off).
+  that stage's epoch budget. Reference values: 30 / 120 / (joint is off) — raised from 20 / 60
+  after run `20260918-195538` put the best flow epoch at the end of the 60-epoch anneal on all
+  four datasets, the anneal alone removing 15-30% of the remaining quality score.
 
 Under `cosine` the decay is laid out over the whole epoch budget, so the budget *is* the
 schedule: any early stop lands at a high learning rate, and a budget generous enough to
@@ -553,7 +557,8 @@ evaluation epoch, so the final annealed weights are scored.
 
 - Type: nonnegative integer
 - Required: yes
-- Reference value: `120` (a maximum under `plateau_anneal`; was `60` under `cosine`)
+- Reference value: `160` (a maximum under `plateau_anneal`; was `60` under `cosine`). Run
+  `20260918-195538` stalled at epochs 48-97 and annealed to 67-116.
 
 Number of epochs for the JEPA, online tokenizer/encoder, predictor, missingness heads, and heterogeneous value decoders.
 
@@ -563,7 +568,8 @@ Setting this to `0` is supported operationally, but a new model would then train
 
 - Type: nonnegative integer
 - Required: yes
-- Reference value: `600` (a maximum under `plateau_anneal`; was `240` under `cosine`)
+- Reference value: `800` (a maximum under `plateau_anneal`; was `240` under `cosine`). Run
+  `20260918-195538` stalled at epochs 291-441 and annealed to 350-500.
 
 Number of flow-only epochs. The online/EMA JEPA components and heterogeneous decoder remain fixed during this stage.
 
@@ -922,6 +928,21 @@ where the chain is already breaking for another reason.
 - `model.independent_transformer_init`: true in supplied configs; code default false.
 - `model.separate_decoder_heads`: false; predictor and generative heads remain shared.
 - `model.flow_normalize_residuals`: true. Statistics are calibrated on training rows.
+- `model.flow_residual_whitening`: true (September 19; code default false, requires
+  `flow_normalize_residuals`). Rotates each column's residual into the principal basis of its
+  training covariance before scaling, with the same `flow_residual_scale_floor` applied to
+  each eigen-standard-deviation. Per-dimension scaling matches 192 marginal variances, which
+  is not the covariance: run `20260919-010038` had `flow_residual_std` 0.97-1.00 and
+  `oracle_std_ratio` 1.00 while decoded values were still 4-7% under-dispersed -- the flow put
+  the right variance in each dimension but not along the directions the decoder reads. In the
+  principal basis those coincide. The calibration log prints the eigen-spectrum summary and
+  the residual covariance's effective rank per column. Adds two `(C, D, D)` buffers to the
+  checkpoint; a flow-only retrain cannot change it (it is in the guarded flow keys).
+- `model.flow_layers`: 8 (was 6) and `model.flow_dropout`: 0.0 (was the model dropout, 0.1),
+  both September 19, applied together with whitening at the user's request. Dropout
+  regularizes the velocity field toward a smoother one, and a smoother field contracts samples
+  toward density; the extra depth is capacity for the sharp, correlated parts of the target.
+  Ablate by reverting one flag at a time.
 - `model.flow_residual_scale_floor`: 0.05; finite and positive.
 - `model.flow_solver`: `heun`; full configs use 128 integration steps.
 - `model.flow_dropout`: optional override; omitted to use the model dropout.
@@ -939,7 +960,15 @@ batch's standard deviation on the *encoded* axis divided by the validation split
 does not enter selection. It reads 1.0 for a generator that neither shrinks nor inflates
 and is independent of the inverse transform and of tail shape; run `20260918-130942`
 showed raw-space std ratios of 0.6-0.95 on every dataset once the boundary pile was
-gone, and this is the number that says during training whether that is happening. The sample-quality winner is restored before
+gone, and this is the number that says during training whether that is happening. On run
+`20260918-195538` it climbed to 0.93 by epoch ~120 and then held there for 200+ epochs at
+peak rate, rising only during the anneal (to 0.95-0.96) -- a ceiling of the trained flow,
+not undertraining, and not the weight average (raw weights scatter around the same mean).
+Two companions partition it: `flow_residual_std` (the flow's own normalized-residual
+spread on its unconditional pass; calibration makes the real value 1.0) and
+`oracle_std_ratio` (the decoder's spread when fed real target embeddings, computed once
+per flow stage). Flow at 0.93 with oracle at 1.0 puts the shrinkage in the flow; the
+converse puts it in the decoder or target encoder. The sample-quality winner is restored before
 saving. The two trackers selected the same epoch in the latest run; their agreement
 does not establish a selection-rule gain.
 
