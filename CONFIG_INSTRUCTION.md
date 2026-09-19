@@ -31,7 +31,8 @@ metadata YAML. See [METADATA_INSTRUCTION.md](METADATA_INSTRUCTION.md) and
 ## 2. Current reference configuration
 
 All seven standard dataset configs now use the recipe tested in run
-`20260913-192601`: 60 representation epochs, up to 240 flow epochs, no joint stage,
+`20260913-192601`, with the September 18 schedule: up to 120 representation epochs and
+600 flow epochs under a plateau-triggered anneal (see `training.lr_schedule`), no joint stage,
 normalized residuals, shared decoder heads, independent transformer initialization,
 clean reconstruction weight 0.25, and sample-quality checkpoint selection. These
 are shared experiment settings; the full seven-dataset results are reviewed in
@@ -107,8 +108,12 @@ training:
   flow_ema_decay: 0.999
   flow_selection: sample_quality
   flow_quality_interval: 10
-  representation_epochs: 60
-  flow_epochs: 240
+  lr_schedule: plateau_anneal
+  representation_epochs: 120
+  representation_anneal_epochs: 20
+  flow_epochs: 600
+  flow_anneal_epochs: 60
+  flow_quality_patience: 6
   joint_epochs: 0
   learning_rate: 0.0003
   joint_learning_rate: 3.0e-05
@@ -515,11 +520,40 @@ Training proceeds in this order:
 2. residual flow training with the JEPA backbone held fixed;
 3. optional low-rate joint fine-tuning.
 
+### `training.lr_schedule`, `*_anneal_epochs` (September 18)
+
+- `lr_schedule`: `cosine` (code default, the historical behaviour) or `plateau_anneal`
+  (all full configs).
+- `representation_anneal_epochs`, `flow_anneal_epochs`, `joint_anneal_epochs`: positive
+  integers, required for each stage that runs under `plateau_anneal`, and smaller than
+  that stage's epoch budget. Reference values: 20 / 60 / (joint is off).
+
+Under `cosine` the decay is laid out over the whole epoch budget, so the budget *is* the
+schedule: any early stop lands at a high learning rate, and a budget generous enough to
+be safe is spent in full on every dataset whether or not it converged. Run
+`20260918-130942` hit both budgets -- representation best epoch 58-60 of 60 on four
+datasets, flow quality still improving at 240 of 240 on four -- and the only remedy the
+cosine schedule offers is a larger budget that costs hours where it is not needed.
+
+`plateau_anneal` separates the two decisions. After a short warmup (15% of one anneal)
+the learning rate holds at its peak for as long as the stage's *selection* metric keeps
+improving. When that metric has stalled for its patience -- `early_stopping_patience`
+epochs for the representation and joint stages and for a loss-selected flow,
+`flow_quality_patience` quality evaluations for a sample-quality-selected flow -- the
+rate follows one cosine down to `min_lr_fraction` over `*_anneal_epochs` and the stage
+stops. If the remaining budget is exactly one anneal, the anneal starts regardless, so
+every run ends with a decay phase (where most of the flow's sample quality has been
+gained) and no run pays for epochs after convergence. Selection still restores the best
+epoch it saw in either phase. The log records `<stage> anneal begins epoch=E epochs=N
+reason=plateau|budget` and `<stage> stop epoch=E ... anneal_reason=...`. With
+`flow_quality_interval: 10` and `flow_anneal_epochs: 60` the anneal ends on an
+evaluation epoch, so the final annealed weights are scored.
+
 ### `training.representation_epochs`
 
 - Type: nonnegative integer
 - Required: yes
-- Reference value: `60`
+- Reference value: `120` (a maximum under `plateau_anneal`; was `60` under `cosine`)
 
 Number of epochs for the JEPA, online tokenizer/encoder, predictor, missingness heads, and heterogeneous value decoders.
 
@@ -529,7 +563,7 @@ Setting this to `0` is supported operationally, but a new model would then train
 
 - Type: nonnegative integer
 - Required: yes
-- Reference value: `240`
+- Reference value: `600` (a maximum under `plateau_anneal`; was `240` under `cosine`)
 
 Number of flow-only epochs. The online/EMA JEPA components and heterogeneous decoder remain fixed during this stage.
 
@@ -556,7 +590,7 @@ AdamW learning rate used independently by:
 - representation training;
 - flow-only training.
 
-Each stage creates a fresh optimizer with linear warmup and cosine learning-rate decay to the configured floor.
+Each stage creates a fresh optimizer with linear warmup and, depending on `lr_schedule`, either a cosine decay laid over the whole budget or a plateau-triggered anneal to the configured floor.
 
 ### `training.joint_learning_rate`
 
@@ -899,7 +933,13 @@ where the chain is already breaking for another reason.
 - `training.lambda_constraint`: 0 in this common recipe; synthesis still enforces schema constraints.
 
 Sample-quality selection balances marginal error, detection error, and strong-pair
-association error on validation data. The sample-quality winner is restored before
+association error on validation data. Each quality evaluation also logs
+`sample_std_ratio` (September 18): the geometric mean over numeric columns of the sampled
+batch's standard deviation on the *encoded* axis divided by the validation split's. It
+does not enter selection. It reads 1.0 for a generator that neither shrinks nor inflates
+and is independent of the inverse transform and of tail shape; run `20260918-130942`
+showed raw-space std ratios of 0.6-0.95 on every dataset once the boundary pile was
+gone, and this is the number that says during training whether that is happening. The sample-quality winner is restored before
 saving. The two trackers selected the same epoch in the latest run; their agreement
 does not establish a selection-rule gain.
 
@@ -924,10 +964,10 @@ cosine schedule still at 2.5e-4, because the validation loss had reached its hig
 noise floor, while Adult -- which ran its budget -- took its quality score from 0.075 at
 epoch 60 to 0.038 at epoch 210, almost entirely during LR decay. Stopping under a
 cosine schedule sized for the full budget always stops at a high learning rate. Use
-`training.flow_quality_patience` (default 0 = run the budget) to stop after that many
-consecutive quality *evaluations* -- raw and averaged variants counted as one -- without
-a new best; with `flow_quality_interval: 10` a patience of 3 is 30 epochs. Under
-`flow_selection: loss` nothing changes.
+`training.flow_quality_patience` (default 0 = run the budget) to stop -- or, under
+`lr_schedule: plateau_anneal`, to start the anneal -- after that many consecutive
+quality *evaluations* (raw and averaged variants counted as one) without a new best; the
+full configs use 6, i.e. 60 epochs. Under `flow_selection: loss` nothing changes.
 
 ## Running the consolidated configurations
 
