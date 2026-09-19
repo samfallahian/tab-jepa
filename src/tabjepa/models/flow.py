@@ -53,6 +53,19 @@ class ResidualFlow(nn.Module):
         self.scale_floor = float(model_config.get("flow_residual_scale_floor", 0.05))
         if not math.isfinite(self.scale_floor) or self.scale_floor <= 0:
             raise ValueError("flow_residual_scale_floor must be finite and positive")
+        # Whitening rotates each column's residual into its principal basis before
+        # scaling. Per-dimension scaling matches 192 marginal variances, which is not
+        # the covariance: run 20260919-010038 showed the flow reproducing every
+        # dimension's variance (``flow_residual_std`` 0.97-1.00) and the decoder
+        # unbiased on real embeddings (``oracle_std_ratio`` 1.00) while decoded values
+        # were still 4-7% under-dispersed -- the variance was in the right amount but
+        # not along the directions the decoder reads. In the principal basis, matching
+        # per-axis variance *is* matching variance along the data-bearing directions,
+        # and the target's effective rank (~40-75 of 192) becomes a set of axes the
+        # flow can see rather than a correlation it has to infer.
+        self.whiten_residuals = bool(model_config.get("flow_residual_whitening", False))
+        if self.whiten_residuals and not self.normalize_residuals:
+            raise ValueError("flow_residual_whitening requires flow_normalize_residuals")
         # Scalar defaults broadcast until training calibrates per-column/dimension
         # statistics. Legacy configs have no extra state-dict keys.
         self.register_buffer(
@@ -60,6 +73,14 @@ class ResidualFlow(nn.Module):
         )
         self.register_buffer(
             "residual_scale", torch.tensor(1.0), persistent=self.normalize_residuals
+        )
+        # (columns, dim, dim): ``z = (r - location) @ whiten`` and ``r = z @ unwhiten +
+        # location``. Identity-like scalars until calibrated.
+        self.register_buffer(
+            "residual_whiten", torch.tensor(1.0), persistent=self.whiten_residuals
+        )
+        self.register_buffer(
+            "residual_unwhiten", torch.tensor(1.0), persistent=self.whiten_residuals
         )
         self.solver = str(model_config.get("flow_solver", "euler"))
         if self.solver not in {"euler", "heun"}:
@@ -81,10 +102,20 @@ class ResidualFlow(nn.Module):
         self.output = nn.Sequential(
             nn.LayerNorm(embedding_dim), nn.Linear(embedding_dim, embedding_dim)
         )
+        # Diagnostic only, never serialized: per unconditional ``sample`` call, the mean
+        # over (column, dimension) of the sampled *normalized* residual's standard
+        # deviation over rows. Calibration makes the real residual unit-variance per
+        # dimension, so this reads 1.0 for a flow that reproduces the marginal spread
+        # of its own target and below 1.0 for one that contracts -- which separates
+        # "the flow under-disperses in embedding space" from "the decoder shrinks
+        # what it is given". Run 20260918-195538's decoded values sat at 0.93-0.95 of
+        # the real encoded spread for 200 epochs; this says whether the flow did it.
+        self.sample_dispersion_log: list[float] = []
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
-        # Calibration expands scalar defaults to (columns, embedding_dim).
-        for name in ("residual_location", "residual_scale"):
+        # Calibration expands scalar defaults to (columns, embedding_dim) or, for the
+        # whitening matrices, (columns, embedding_dim, embedding_dim).
+        for name in ("residual_location", "residual_scale", "residual_whiten", "residual_unwhiten"):
             key = prefix + name
             if key in state_dict:
                 setattr(
@@ -101,6 +132,49 @@ class ResidualFlow(nn.Module):
             raise ValueError("residual statistics must be finite")
         self.residual_location = location.to(self.residual_location).detach().clone()
         self.residual_scale = scale.to(self.residual_scale).clamp_min(self.scale_floor).detach().clone()
+
+    @torch.no_grad()
+    def set_residual_covariance(self, location: torch.Tensor, covariance: torch.Tensor) -> None:
+        """Calibrate whitening from per-column residual covariances ``(C, D, D)``.
+
+        Eigen-decomposes each covariance; the per-axis standard deviation is floored
+        at ``scale_floor`` exactly as the per-dimension scale is, so a near-null
+        principal direction is neither inflated to unit variance nor divided by zero.
+        ``residual_scale`` is set to the floored eigen-standard-deviations so the
+        calibration log and diagnostics keep their meaning.
+        """
+
+        if not self.whiten_residuals:
+            raise RuntimeError("set_residual_covariance requires flow_residual_whitening")
+        if location.ndim != 2 or covariance.shape != (*location.shape, location.shape[1]):
+            raise ValueError("covariance must have shape (columns, dimensions, dimensions)")
+        if not bool(torch.isfinite(location).all() & torch.isfinite(covariance).all()):
+            raise ValueError("residual statistics must be finite")
+        symmetric = 0.5 * (covariance + covariance.transpose(-1, -2)).double()
+        eigenvalues, eigenvectors = torch.linalg.eigh(symmetric)
+        scale = eigenvalues.clamp_min(0.0).sqrt().clamp_min(self.scale_floor)
+        whiten = eigenvectors / scale.unsqueeze(-2)             # V diag(1/s)
+        unwhiten = eigenvectors.transpose(-1, -2) * scale.unsqueeze(-1)  # diag(s) V^T
+        device = self.output[0].weight.device
+        self.residual_location = location.to(device=device, dtype=torch.float32).detach().clone()
+        self.residual_scale = scale.to(device=device, dtype=torch.float32).detach().clone()
+        self.residual_whiten = whiten.to(device=device, dtype=torch.float32).detach().clone()
+        self.residual_unwhiten = unwhiten.to(device=device, dtype=torch.float32).detach().clone()
+
+    def normalize(self, residual: torch.Tensor) -> torch.Tensor:
+        """Encoder-space residual ``(B, C, D)`` -> the flow's unit-scale coordinates."""
+
+        centered = residual - self.residual_location
+        if self.whiten_residuals and self.residual_whiten.ndim == 3:
+            return torch.einsum("bcd,cde->bce", centered, self.residual_whiten)
+        return centered / self.residual_scale
+
+    def denormalize(self, normalized: torch.Tensor) -> torch.Tensor:
+        """Inverse of :meth:`normalize`."""
+
+        if self.whiten_residuals and self.residual_unwhiten.ndim == 3:
+            return torch.einsum("bce,ced->bcd", normalized, self.residual_unwhiten) + self.residual_location
+        return self.residual_location + self.residual_scale * normalized
 
     def velocity(
         self,
@@ -189,9 +263,7 @@ class ResidualFlow(nn.Module):
         # and at ``lambda_flow: 1.0`` it was not down-weighted. The backbone can still
         # adapt to the flow through the conditioning path, which is the deliberate
         # channel for it.
-        residual_1 = (
-            target_embeddings.detach() - predicted.detach() - self.residual_location
-        ) / self.residual_scale
+        residual_1 = self.normalize(target_embeddings.detach() - predicted.detach())
         residual_0, time = self._draw(residual_1, generator)
         residual_t = (1.0 - time[:, None, None]) * residual_0 + time[:, None, None] * residual_1
         # Observed columns are supplied through memory. Their clean target residuals
@@ -254,5 +326,7 @@ class ResidualFlow(nn.Module):
                 residual = residual + 0.5 * step_size * (velocity + next_velocity)
             else:
                 residual = proposal
-        generated = predicted + self.residual_location + self.residual_scale * residual
+        if bool(active.all()):
+            self.sample_dispersion_log.append(float(residual.float().std(dim=0).mean()))
+        generated = predicted + self.denormalize(residual)
         return torch.where(active, generated, predicted)

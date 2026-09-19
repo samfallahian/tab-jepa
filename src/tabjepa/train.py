@@ -695,6 +695,7 @@ def _calibrate_flow_residuals(
     if not model.flow.normalize_residuals:
         return
     model.eval()
+    whiten = model.flow.whiten_residuals
     count = 0
     mean = second = None
     for values, states in loader:
@@ -703,17 +704,41 @@ def _calibrate_flow_residuals(
         _, _, predicted, _, target = model._encode(values, states, mask)
         residual = (target - predicted).cpu().double()
         batch_mean = residual.mean(dim=0)
-        batch_second = ((residual - batch_mean) ** 2).sum(dim=0)
+        centered = residual - batch_mean
+        # Whitening needs the full per-column covariance; the diagonal path keeps
+        # the per-dimension second moment it always used.
+        batch_second = (
+            torch.einsum("bcd,bce->cde", centered, centered) if whiten
+            else centered.square().sum(dim=0)
+        )
         rows = len(values)
         if mean is None:
             mean, second = batch_mean, batch_second
         else:
             delta = batch_mean - mean
-            second += batch_second + delta.square() * count * rows / (count + rows)
+            correction = count * rows / (count + rows)
+            second += batch_second + (
+                torch.einsum("cd,ce->cde", delta, delta) if whiten else delta.square()
+            ) * correction
             mean += delta * rows / (count + rows)
         count += rows
     if count < 2:
         raise ValueError("flow normalization requires at least two training rows")
+    if whiten:
+        model.flow.set_residual_covariance(mean.float(), (second / count))
+        scale = model.flow.residual_scale
+        # Effective rank of the *residual* covariance per column, from the floored
+        # eigen-spectrum: how many principal axes the flow actually has to model.
+        spectrum = scale.double().square()
+        share = spectrum / spectrum.sum(dim=-1, keepdim=True)
+        rank = torch.exp(-(share * share.clamp_min(1e-12).log()).sum(dim=-1))
+        print(
+            f"flow calibration rows={count} whitening=principal "
+            f"eigen_sd_min={scale.min():.4f} eigen_sd_median={scale.median():.4f} "
+            f"eigen_sd_max={scale.max():.4f} floor={model.flow.scale_floor:.4f} "
+            f"effective_rank_median={rank.median():.1f}"
+        )
+        return
     scale = (second / count).clamp_min(0).sqrt()
     model.flow.set_residual_statistics(mean.float(), scale.float())
     print(
@@ -1030,6 +1055,7 @@ def _association_metrics(
     """
 
     generator = torch.Generator().manual_seed(seed)
+    model.flow.sample_dispersion_log.clear()
     values, states = model.sample_unconditional(
         reference.rows,
         device,
@@ -1064,6 +1090,11 @@ def _association_metrics(
                 ratios.append(float(np.std(encoded.values[observed, column])) / real_std)
         if ratios:
             metrics["sample_std_ratio"] = float(np.exp(np.mean(np.log(np.maximum(ratios, 1e-6)))))
+    # The first pass of ``sample_unconditional`` is the only all-active one, so the
+    # first entry is the unconditional flow's own dispersion; refinement passes are
+    # partially conditioned and are not recorded.
+    if model.flow.sample_dispersion_log:
+        metrics["flow_residual_std"] = model.flow.sample_dispersion_log[0]
     if reference.quality_frame is not None:
         metrics.update(sample_fidelity_metrics(reference.quality_frame, frame, schema, seed=seed))
     return metrics
@@ -1096,10 +1127,21 @@ def _oracle_metrics(
     frame = reference.preprocessor.inverse_transform(encoded)
     frame, _ = reference.preprocessor.reconstruct_derived(frame)
     candidate = association_matrix(frame, reference.preprocessor.schema)
-    return {
+    metrics = {
         "oracle_assoc_error": mean_absolute_error(reference.real_matrix, candidate, reference.pairs),
         "oracle_assoc_retention": retention(reference.real_matrix, candidate, reference.pairs),
     }
+    # Dispersion of the decoder's draw from *real* target embeddings. Near 1.0 here
+    # with ``sample_std_ratio`` below it puts the shrinkage in the flow; below 1.0 here
+    # puts it in the decoder or the target encoder.
+    ratios = []
+    for column, real_std in zip(reference.numeric_columns, reference.encoded_std):
+        observed = encoded.states[:, column] == int(ValueState.OBSERVED)
+        if observed.sum() >= 2:
+            ratios.append(float(np.std(encoded.values[observed, column])) / real_std)
+    if ratios:
+        metrics["oracle_std_ratio"] = float(np.exp(np.mean(np.log(np.maximum(ratios, 1e-6)))))
+    return metrics
 
 
 @torch.no_grad()
@@ -1315,7 +1357,7 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     relationship = np.asarray(payload["relationship_matrix"], dtype=np.float32)
     del payload
     flow_keys = {
-        "flow_normalize_residuals",
+        "flow_normalize_residuals", "flow_residual_whitening",
         "flow_residual_scale_floor", "flow_dropout", "flow_layers", "flow_solver",
     }
     model_config = deepcopy(saved_config["model"])
