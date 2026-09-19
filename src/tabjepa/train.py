@@ -40,6 +40,7 @@ from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.flow import ResidualFlow
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.relationships import learn_relationship_matrix
+from tabjepa.schema import ValueState
 from tabjepa.synthesis import synthesize
 
 
@@ -151,6 +152,11 @@ class AssociationReference:
     flow_steps: int
     refinement_rounds: int
     quality_frame: pd.DataFrame | None = None
+    # Per numeric column: index and the validation split's encoded-axis standard
+    # deviation over observed cells. ``sample_std_ratio`` divides the sampled batch's
+    # spread by this; it reads 1.0 when the generator neither shrinks nor inflates.
+    numeric_columns: tuple[int, ...] = ()
+    encoded_std: tuple[float, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -224,6 +230,19 @@ def _build_association_reference(
     quality = config.get("flow_selection", "loss") == "sample_quality"
     if not pairs and not quality:
         return None
+    encoded = preprocessor.transform(validation_frame)
+    numeric_columns: list[int] = []
+    encoded_std: list[float] = []
+    for index, feature in enumerate(preprocessor.schema.features):
+        if not feature.is_numeric:
+            continue
+        observed = encoded.states[:, index] == int(ValueState.OBSERVED)
+        if observed.sum() < 2:
+            continue
+        spread = float(np.std(encoded.values[observed, index]))
+        if spread > 0:
+            numeric_columns.append(index)
+            encoded_std.append(spread)
     return AssociationReference(
         preprocessor=preprocessor,
         real_matrix=real_matrix,
@@ -234,6 +253,8 @@ def _build_association_reference(
             config.get("association_refinement_rounds", sampling_rounds)
         ),
         quality_frame=validation_frame.copy(deep=True) if quality else None,
+        numeric_columns=tuple(numeric_columns),
+        encoded_std=tuple(encoded_std),
     )
 
 
@@ -290,6 +311,115 @@ def _build_schedule(
         return floor + (1.0 - floor) * cosine
 
     return torch.optim.lr_scheduler.LambdaLR(optimizer, factor)
+
+
+class _Schedule:
+    """Warmup, then either a budget-shaped cosine or a plateau-triggered anneal.
+
+    ``cosine`` is the historical schedule: decay is laid out over the whole epoch
+    budget, so the budget *is* the schedule. Two consequences kept showing up in
+    the logs. Any early stop lands at a high learning rate -- creditcard's flow was
+    once cut at epoch 73 of 240 with the rate at 2.5e-4 of 3e-4 -- and a budget
+    generous enough to be safe is spent in full on every dataset, converged or
+    not. On run 20260918 the representation stage's best epoch was 58-60 of 60 on
+    four datasets and the flow's quality score was still improving at 240 of 240 on
+    four, so both budgets were binding, while the only remedy on offer was a
+    bigger budget that would cost hours where it was not needed.
+
+    ``plateau_anneal`` separates the two decisions. The rate stays at its peak for
+    as long as the stage's *selection* metric keeps improving; when that metric has
+    stalled for its patience -- or the budget is close enough that the anneal must
+    start now -- the rate follows one cosine down to ``min_lr_fraction`` over
+    ``anneal_epochs`` and the stage ends. Every run therefore finishes with a decay
+    phase, which is where most of the flow's sample quality has been gained, and no
+    run pays for epochs after convergence. Selection continues to pick the best
+    epoch it saw, in either phase.
+    """
+
+    def __init__(
+        self,
+        optimizer: torch.optim.Optimizer,
+        steps_per_epoch: int,
+        max_epochs: int,
+        config: dict,
+        anneal_epochs: int = 0,
+    ):
+        self.mode = str(config.get("lr_schedule", "cosine"))
+        if self.mode not in {"cosine", "plateau_anneal"}:
+            raise ValueError("lr_schedule must be 'cosine' or 'plateau_anneal'")
+        self.steps_per_epoch = max(1, int(steps_per_epoch))
+        self.max_epochs = max(1, int(max_epochs))
+        self.anneal_epochs = int(anneal_epochs)
+        if self.mode == "plateau_anneal":
+            if self.anneal_epochs <= 0:
+                raise ValueError("plateau_anneal requires a positive *_anneal_epochs")
+            if self.anneal_epochs >= self.max_epochs:
+                raise ValueError("*_anneal_epochs must be smaller than the stage's epoch budget")
+        total_steps = self.steps_per_epoch * self.max_epochs
+        self.warmup = max(1, int(total_steps * float(config.get("warmup_fraction", 0.03))))
+        if self.mode == "plateau_anneal":
+            # Warmup is a fraction of the *anneal*, not of a budget that may never be
+            # reached; the budget-shaped fraction would make it a function of a guess.
+            self.warmup = max(1, int(self.anneal_epochs * self.steps_per_epoch * 0.15))
+        self.floor = float(config.get("min_lr_fraction", 0.05))
+        self.total_steps = total_steps
+        self.step_count = 0
+        self.anneal_start: int | None = None
+        self.anneal_reason = ""
+        self._scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, self._factor)
+
+    def _cosine(self, progress: float) -> float:
+        return self.floor + (1.0 - self.floor) * 0.5 * (1.0 + math.cos(math.pi * min(1.0, progress)))
+
+    def _factor(self, step: int) -> float:
+        if step < self.warmup:
+            return (step + 1) / self.warmup
+        if self.mode == "cosine":
+            return self._cosine((step - self.warmup) / max(1, self.total_steps - self.warmup))
+        if self.anneal_start is None or step < self.anneal_start:
+            return 1.0
+        return self._cosine((step - self.anneal_start) / max(1, self.anneal_steps))
+
+    @property
+    def anneal_steps(self) -> int:
+        return self.anneal_epochs * self.steps_per_epoch
+
+    @property
+    def annealing(self) -> bool:
+        return self.anneal_start is not None
+
+    @property
+    def finished(self) -> bool:
+        return self.annealing and self.step_count >= self.anneal_start + self.anneal_steps
+
+    def step(self) -> None:
+        self._scheduler.step()
+        self.step_count += 1
+
+    def control(self, stage: str, epoch: int, stalled: bool) -> bool:
+        """Decide, after an epoch's evaluation, whether the stage should stop.
+
+        Under ``cosine`` this is the old rule: stop when ``stalled``. Under
+        ``plateau_anneal`` a stall starts the anneal instead, the anneal is also
+        started when the remaining budget is exactly one anneal, and the stage stops
+        once the anneal has run its course.
+        """
+
+        if self.mode == "cosine":
+            return stalled
+        if not self.annealing:
+            reason = "plateau" if stalled else (
+                "budget" if epoch >= self.max_epochs - self.anneal_epochs else ""
+            )
+            if reason:
+                self.anneal_start = self.step_count
+                self.anneal_reason = reason
+                print(
+                    f"{stage} anneal begins epoch={epoch + 1} epochs={self.anneal_epochs} "
+                    f"reason={reason}"
+                )
+            return False
+        return self.finished
 
 
 class _BestWeights:
@@ -501,7 +631,10 @@ def train_representation(
         float(config["weight_decay"]),
     )
     total_steps = max(1, epochs * len(loader))
-    schedule = _build_schedule(optimizer, total_steps, config)
+    schedule = _Schedule(
+        optimizer, len(loader), epochs, config,
+        anneal_epochs=int(config.get("representation_anneal_epochs", 0)),
+    )
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
     completed_steps = 0
     for epoch in range(1, epochs + 1):
@@ -538,8 +671,11 @@ def train_representation(
         _report_epoch(
             "representation", epoch, epochs, started, _average(epoch_metrics), metrics
         )
-        if exhausted:
-            print(f"representation early stop epoch={epoch} best_epoch={best.best_epoch}")
+        if schedule.control("representation", epoch, exhausted):
+            print(
+                f"representation stop epoch={epoch} best_epoch={best.best_epoch} "
+                f"schedule={schedule.mode} anneal_reason={schedule.anneal_reason or 'n/a'}"
+            )
             break
     best.restore()
     print(f"representation best_epoch={best.best_epoch} score={best.best_score:.4f}")
@@ -661,7 +797,10 @@ def train_flow(
         float(config["learning_rate"]),
         float(config["weight_decay"]),
     )
-    schedule = _build_schedule(optimizer, max(1, epochs * len(loader)), config)
+    schedule = _Schedule(
+        optimizer, len(loader), epochs, config,
+        anneal_epochs=int(config.get("flow_anneal_epochs", 0)),
+    )
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
     sample_best = _BestWeights(model, 0) if quality else None
     for epoch in range(1, epochs + 1):
@@ -739,9 +878,15 @@ def train_flow(
         _report_epoch(
             "flow", epoch, epochs, started, {"flow": float(np.mean(losses))}, metrics
         )
-        if exhausted:
+        # Under quality selection ``exhausted`` is the quality patience; under loss
+        # selection it is the loss patience. Either stops the stage outright on the
+        # cosine schedule and starts the anneal on the plateau schedule.
+        if schedule.control("flow", epoch, exhausted):
             stopper = sample_best if sample_best is not None else best
-            print(f"flow early stop epoch={epoch} best_epoch={stopper.best_epoch}")
+            print(
+                f"flow stop epoch={epoch} best_epoch={stopper.best_epoch} "
+                f"schedule={schedule.mode} anneal_reason={schedule.anneal_reason or 'n/a'}"
+            )
             break
     selected = sample_best if sample_best is not None else best
     selected.restore()
@@ -766,7 +911,10 @@ def train_joint(
         float(config["joint_learning_rate"]),
         float(config["weight_decay"]),
     )
-    schedule = _build_schedule(optimizer, max(1, epochs * len(loader)), config)
+    schedule = _Schedule(
+        optimizer, len(loader), epochs, config,
+        anneal_epochs=int(config.get("joint_anneal_epochs", 0)),
+    )
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
     # Joint tuning is optional: retain the incoming flow checkpoint when every
     # fine-tuning epoch makes the same validation objective worse.
@@ -812,8 +960,11 @@ def train_joint(
         exhausted = best.update(score, epoch)
         _report_selection("joint", epoch, epochs, score, best, optimizer)
         _report_epoch("joint", epoch, epochs, started, _average(metrics), validation_metrics)
-        if exhausted:
-            print(f"joint early stop epoch={epoch} best_epoch={best.best_epoch}")
+        if schedule.control("joint", epoch, exhausted):
+            print(
+                f"joint stop epoch={epoch} best_epoch={best.best_epoch} "
+                f"schedule={schedule.mode} anneal_reason={schedule.anneal_reason or 'n/a'}"
+            )
             break
     best.restore()
     print(f"joint best_epoch={best.best_epoch} score={best.best_score:.4f}")
@@ -899,6 +1050,20 @@ def _association_metrics(
         "assoc_error": mean_absolute_error(reference.real_matrix, candidate, reference.pairs),
         "assoc_retention": retention(reference.real_matrix, candidate, reference.pairs),
     }
+    if reference.numeric_columns:
+        # Dispersion on the *encoded* axis, where the real marginal is uniform, so this
+        # is independent of the inverse transform and of tail shape. Run 20260918 read
+        # raw-space std ratios of 0.6-0.95 on every dataset once the edge pile was gone;
+        # this number, measured every quality evaluation, says whether the generator is
+        # shrinking (below 1) or inflating (above 1) before any of that reaches a
+        # report. Geometric mean over columns, so 0.5x and 2x do not cancel.
+        ratios = []
+        for column, real_std in zip(reference.numeric_columns, reference.encoded_std):
+            observed = encoded.states[:, column] == int(ValueState.OBSERVED)
+            if observed.sum() >= 2:
+                ratios.append(float(np.std(encoded.values[observed, column])) / real_std)
+        if ratios:
+            metrics["sample_std_ratio"] = float(np.exp(np.mean(np.log(np.maximum(ratios, 1e-6)))))
     if reference.quality_frame is not None:
         metrics.update(sample_fidelity_metrics(reference.quality_frame, frame, schema, seed=seed))
     return metrics
