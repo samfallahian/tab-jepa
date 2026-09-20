@@ -421,6 +421,61 @@ still be ~1.0 (now per principal axis) and `sample_std_ratio` should move off 0.
 if the covariance argument is right; if it does not, the shrinkage is nonlinear in the embedding and
 the remaining lever is the target encoder, not the flow.
 
+## 2g. Run 20260919-203732 — residual whitening was wrong; reverted (2026-09-19)
+
+| Dataset | Retention | Assoc | Overall | Utility | Detect AUC | Univariate | Std ratio |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| magic_gamma | 90.8 → **26.5%** | 0.962 → 0.812 | 0.977 → 0.907 | 1.008 → 0.994 | 0.509 → 0.569 | 0.965 → 0.954 | 0.83 → 0.82 |
+| california_housing | 82.0 → **28.2%** | 0.941 → 0.797 | 0.969 → 0.919 | 0.932 → 0.708 | 0.520 → 0.543 | 0.976 → 0.962 | 0.82 → 0.86 |
+| online_shoppers | 57.0 → **15.9%** | 0.931 → 0.875 | 0.970 → 0.890 | 1.038 → 0.993 | 0.513 → 0.632 | 0.976 → 0.950 | 0.63 → 0.65 |
+| bank_marketing | 53.4 → **25.7%** | 0.942 → 0.912 | 0.941 → 0.884 | 1.011 → 0.867 | 0.573 → 0.665 | 0.969 → 0.953 | 0.70 → 0.48 |
+
+**My change, my error.** Univariate fidelity and std ratio barely moved while joint structure
+collapsed, which localizes the damage to the flow; `oracle_assoc_retention` (0.91-0.98) and
+`oracle_std_ratio` (0.98-1.00) confirm the representation and the decoder were untouched. The
+calibration line says the rest:
+
+```
+flow calibration ... whitening=principal eigen_sd_min=0.0500 eigen_sd_median=0.0500
+                     eigen_sd_max=8.3580 floor=0.0500 effective_rank_median=2.5
+```
+
+The median eigen-standard-deviation *equals the floor* on all five datasets, and the residual
+covariance's effective rank is **2.5-3.3 of 192**. §2f justified whitening on the target
+embeddings having effective rank ~40-75; that number comes from `collapse_diagnostics`, which
+measures **L2-normalized embeddings pooled across columns**. The quantity whitening actually acts
+on is the **per-column residual covariance**, and it is nearly rank 3 — a column's target embedding
+is dominated by that column's own value, so it lies near a one-dimensional curve in 192 dimensions.
+I cited one quantity as evidence for a claim about a different one.
+
+The consequence is mechanical. Whitening a rank-3 covariance yields ~3 unit-variance axes and ~189
+axes pinned at the floor. The flow transports isotropic noise in all 192 dimensions, so its MSE
+objective is dominated by driving 189 null directions to zero while the axes that carry the data —
+and every cross-column correlation — get a ~3/192 share of the gradient. The flow stalled almost
+immediately: best epoch 20-70 of a 200-250 epoch stage, against 360-460 in the run before. Per-
+dimension scaling leaves the normalized residual full-rank and well conditioned (fitted scales
+0.039-2.19, essentially all clear of the floor), which is why it had been working.
+
+**Fix.** All sixteen configs reverted to the `20260919-010038` model block, verified field by field
+against that run's saved configs: whitening off, `flow_layers` 8 → 6, `flow_dropout` 0.0 removed.
+The two depth/dropout flags were bundled with whitening and were never evaluated on their own; if
+retried, one at a time against that baseline. `ResidualFlow.set_residual_covariance` now **raises**
+when more than half the principal axes sit at the scale floor, reporting the floored share and the
+median effective rank, so this cannot be produced silently again. The `flow_residual_std` diagnostic's
+docstring is corrected: its 1.0 reference holds only under per-dimension scaling. Tests replace the
+two whitening tests with four: an exact-inverse/unit-variance test on a well-conditioned covariance,
+a guard test built on a rank-3 fixture that reproduces the real spectrum (91% floored, effective rank
+2.8 of 32), a checkpoint round trip, and the misuse checks.
+
+**What this does not overturn.** The under-dispersion of §2f is still real and still unexplained:
+`sample_std_ratio` sat at 0.93-0.96 with the flow matching per-dimension variance and the decoder
+unbiased. Whitening was one hypothesis about it and it is now refuted. The next attempt should not
+be another normalization scheme — the residual being effectively rank 3 per column is itself the
+interesting finding, and it says the flow is modelling a very low-dimensional object inside a
+192-dimensional token. Worth measuring before changing anything: the *joint* rank of the residual
+across columns (whether the columns share those 3 axes or use different ones), which decides whether
+the flow's cross-column job is small or large.
+
 ## 3. Diagnostics added (so §2 cannot hide again)
 
 - `tabjepa-evaluate` numeric column reports gain `std_ratio` and `outer_bin_mass_ratio` (candidate
