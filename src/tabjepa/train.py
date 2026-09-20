@@ -1092,7 +1092,10 @@ def _association_metrics(
             metrics["sample_std_ratio"] = float(np.exp(np.mean(np.log(np.maximum(ratios, 1e-6)))))
     # The first pass of ``sample_unconditional`` is the only all-active one, so the
     # first entry is the unconditional flow's own dispersion; refinement passes are
-    # partially conditioned and are not recorded.
+    # partially conditioned and are not recorded. Its 1.0 reference holds for
+    # per-dimension scaling, where every normalized dimension has unit variance by
+    # construction; under whitening with a floor most axes are far below unit variance
+    # and the number is not interpretable against 1.0.
     if model.flow.sample_dispersion_log:
         metrics["flow_residual_std"] = model.flow.sample_dispersion_log[0]
     if reference.quality_frame is not None:

@@ -54,15 +54,34 @@ class ResidualFlow(nn.Module):
         if not math.isfinite(self.scale_floor) or self.scale_floor <= 0:
             raise ValueError("flow_residual_scale_floor must be finite and positive")
         # Whitening rotates each column's residual into its principal basis before
-        # scaling. Per-dimension scaling matches 192 marginal variances, which is not
-        # the covariance: run 20260919-010038 showed the flow reproducing every
-        # dimension's variance (``flow_residual_std`` 0.97-1.00) and the decoder
-        # unbiased on real embeddings (``oracle_std_ratio`` 1.00) while decoded values
-        # were still 4-7% under-dispersed -- the variance was in the right amount but
-        # not along the directions the decoder reads. In the principal basis, matching
-        # per-axis variance *is* matching variance along the data-bearing directions,
-        # and the target's effective rank (~40-75 of 192) becomes a set of axes the
-        # flow can see rather than a correlation it has to infer.
+        # scaling, instead of scaling per dimension.
+        #
+        # **This made things much worse and is off by default. Read before enabling.**
+        # The motivation was real -- per-dimension scaling matches D marginal variances,
+        # which is not the covariance -- but the premise was wrong. It rested on the
+        # target embeddings having effective rank ~40-75 of 192; that figure comes from
+        # ``collapse_diagnostics``, which measures *L2-normalized* embeddings *pooled
+        # across columns*. The quantity that actually matters here, the per-column
+        # residual covariance, has effective rank **2.5-3.3** on every benchmark
+        # dataset: a column's target embedding is dominated by that column's own value,
+        # so it lies near a one-dimensional curve in 192 dimensions.
+        #
+        # Whitening such a covariance produces ~3 unit-variance axes and ~189 axes
+        # pinned at ``flow_residual_scale_floor``. The flow transports isotropic noise
+        # in all 192 dimensions, so its MSE objective becomes dominated by collapsing
+        # 189 null directions while the axes carrying the data -- and all cross-column
+        # structure -- receive a ~3/192 share of the gradient. Run 20260919-203732
+        # measured the result: association retention 90.8 -> 26.5, 82.0 -> 28.2,
+        # 57.0 -> 15.9, 53.4 -> 25.7, with the flow's best epoch at 20-70 of 200-250
+        # rather than 360-460, while ``oracle_assoc_retention`` (0.91-0.98) and
+        # ``oracle_std_ratio`` (~1.00) confirmed the representation and decoder were
+        # untouched. Per-dimension scaling leaves the normalized residual full-rank and
+        # well conditioned (fitted scales 0.039-2.19, almost all clear of the floor),
+        # which is why it works.
+        #
+        # ``set_residual_covariance`` now refuses a spectrum this degenerate. A
+        # defensible version of this idea would have to model the low-rank structure
+        # rather than whiten it -- it is not a scaling change.
         self.whiten_residuals = bool(model_config.get("flow_residual_whitening", False))
         if self.whiten_residuals and not self.normalize_residuals:
             raise ValueError("flow_residual_whitening requires flow_normalize_residuals")
@@ -152,7 +171,27 @@ class ResidualFlow(nn.Module):
             raise ValueError("residual statistics must be finite")
         symmetric = 0.5 * (covariance + covariance.transpose(-1, -2)).double()
         eigenvalues, eigenvectors = torch.linalg.eigh(symmetric)
-        scale = eigenvalues.clamp_min(0.0).sqrt().clamp_min(self.scale_floor)
+        raw_scale = eigenvalues.clamp_min(0.0).sqrt()
+        scale = raw_scale.clamp_min(self.scale_floor)
+        # A floored axis is one the whitened flow must drive to zero from unit-variance
+        # noise, contributing loss but no information. When most axes are floored, the
+        # objective is dominated by that collapse and cross-column structure is lost --
+        # measured, not hypothetical: see the class comment and run 20260919-203732.
+        floored = float((raw_scale <= self.scale_floor).double().mean())
+        if floored > 0.5:
+            share = scale.square() / scale.square().sum(dim=-1, keepdim=True)
+            rank = float(
+                torch.exp(-(share * share.clamp_min(1e-12).log()).sum(dim=-1)).median()
+            )
+            raise ValueError(
+                f"flow_residual_whitening: {floored:.0%} of principal axes are at the "
+                f"scale floor {self.scale_floor} and the residual covariance's median "
+                f"effective rank is {rank:.1f} of {scale.shape[-1]}. Whitening this "
+                "spectrum leaves the flow transporting isotropic noise onto a "
+                "near-degenerate target and destroys cross-column structure (run "
+                "20260919-203732: association retention fell by 30-45 points). Use "
+                "per-dimension scaling (flow_residual_whitening: false)."
+            )
         whiten = eigenvectors / scale.unsqueeze(-2)             # V diag(1/s)
         unwhiten = eigenvectors.transpose(-1, -2) * scale.unsqueeze(-1)  # diag(s) V^T
         device = self.output[0].weight.device
