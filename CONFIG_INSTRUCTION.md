@@ -81,15 +81,13 @@ model:
   numeric_likelihood_bins: quantile
   numeric_boundary: reflect
   flow_normalize_residuals: true
-  flow_residual_whitening: true
   flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
   flow_solver: heun
   embedding_dim: 192
   context_layers: 6
   predictor_layers: 3
-  flow_layers: 8
-  flow_dropout: 0.0
+  flow_layers: 6
   attention_heads: 6
   feedforward_multiplier: 4
   dropout: 0.1
@@ -928,21 +926,22 @@ where the chain is already breaking for another reason.
 - `model.independent_transformer_init`: true in supplied configs; code default false.
 - `model.separate_decoder_heads`: false; predictor and generative heads remain shared.
 - `model.flow_normalize_residuals`: true. Statistics are calibrated on training rows.
-- `model.flow_residual_whitening`: true (September 19; code default false, requires
-  `flow_normalize_residuals`). Rotates each column's residual into the principal basis of its
-  training covariance before scaling, with the same `flow_residual_scale_floor` applied to
-  each eigen-standard-deviation. Per-dimension scaling matches 192 marginal variances, which
-  is not the covariance: run `20260919-010038` had `flow_residual_std` 0.97-1.00 and
-  `oracle_std_ratio` 1.00 while decoded values were still 4-7% under-dispersed -- the flow put
-  the right variance in each dimension but not along the directions the decoder reads. In the
-  principal basis those coincide. The calibration log prints the eigen-spectrum summary and
-  the residual covariance's effective rank per column. Adds two `(C, D, D)` buffers to the
-  checkpoint; a flow-only retrain cannot change it (it is in the guarded flow keys).
-- `model.flow_layers`: 8 (was 6) and `model.flow_dropout`: 0.0 (was the model dropout, 0.1),
-  both September 19, applied together with whitening at the user's request. Dropout
-  regularizes the velocity field toward a smoother one, and a smoother field contracts samples
-  toward density; the extra depth is capacity for the sharp, correlated parts of the target.
-  Ablate by reverting one flag at a time.
+- `model.flow_residual_whitening`: **false everywhere — tried on September 19 and reverted.**
+  It rotates each column's residual into the principal basis of its training covariance before
+  scaling. The motivation was sound (per-dimension scaling matches D marginal variances, not
+  the covariance) but the premise was not: it assumed the residual had effective rank ~40-75 of
+  192, a figure that belongs to *pooled, L2-normalized* target embeddings. The per-column
+  residual covariance has effective rank **2.5-3.3**, because a column's target embedding is
+  dominated by that column's own value. Whitening it produces ~3 unit-variance axes and ~189
+  pinned at `flow_residual_scale_floor`, so the flow's objective is spent collapsing null
+  directions: run `20260919-203732` lost 30-45 points of association retention on all four
+  datasets while `oracle_assoc_retention` and `oracle_std_ratio` showed the representation and
+  decoder untouched. Calibration now raises on a spectrum this degenerate rather than producing
+  it. Per-dimension scaling keeps the normalized residual full-rank and well conditioned
+  (fitted scales 0.039-2.19), which is why it works.
+- `model.flow_layers`: 6 and `model.flow_dropout`: unset (the model dropout, 0.1). Depth 8 and
+  dropout 0.0 were bundled with whitening in that same reverted run and were never evaluated
+  on their own; if retried, change one at a time against the `20260919-010038` baseline.
 - `model.flow_residual_scale_floor`: 0.05; finite and positive.
 - `model.flow_solver`: `heun`; full configs use 128 integration steps.
 - `model.flow_dropout`: optional override; omitted to use the model dropout.
