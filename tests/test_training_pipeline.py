@@ -748,73 +748,104 @@ def test_normalized_checkpoint_restores_fitted_statistics(
     torch.testing.assert_close(restored.flow.residual_scale, torch.full_like(location, 0.05))
 
 
-def test_whitening_is_an_exact_inverse_pair_and_unit_variance_on_data_axes() -> None:
-    """Per-dimension scaling matches 192 marginal variances, not the covariance.
-    Whitening rotates into the principal basis first, so unit variance per axis is
-    unit variance along the directions the decoder reads."""
+def _correlated_residual(columns: int, dim: int, rows: int) -> torch.Tensor:
+    """Full-rank but correlated residuals: every axis clears the scale floor."""
+
+    mixing = torch.eye(dim) + 0.35 * torch.randn(dim, dim) / dim**0.5
+    base = torch.randn(rows, columns, dim) @ mixing
+    return base * torch.linspace(0.4, 1.6, dim)
+
+
+def test_whitening_inverts_exactly_and_gives_unit_variance_per_axis() -> None:
+    """The happy path, on a covariance that is not degenerate. Whether whitening is a
+    good idea is a separate question -- see the guard test below and the class comment
+    on ``ResidualFlow`` -- but where it applies it must be an exact change of basis."""
 
     torch.manual_seed(3)
     flow = ResidualFlow({**_model_config(), 'flow_normalize_residuals': True,
                          'flow_residual_whitening': True}).eval()
-    columns, dim = 3, flow.output[1].in_features
-    rows = 4000
-    # Low-rank, correlated residuals with a little isotropic noise, per column.
-    loadings = torch.randn(columns, 4, dim)
-    residual = torch.einsum('bck,ckd->bcd', torch.randn(rows, columns, 4), loadings) * 2.0
-    residual = residual + 0.02 * torch.randn(rows, columns, dim)
+    columns, dim, rows = 3, flow.output[1].in_features, 6000
+    residual = _correlated_residual(columns, dim, rows)
     location = residual.mean(0)
     centered = residual - location
     covariance = torch.einsum('bcd,bce->cde', centered, centered) / rows
 
     flow.set_residual_covariance(location, covariance)
+
     assert flow.residual_whiten.shape == (columns, dim, dim)
     normalized = flow.normalize(residual)
-    torch.testing.assert_close(flow.denormalize(normalized), residual, atol=1e-4, rtol=1e-4)
-    # Four data-bearing axes at unit variance; the rest are floored, not inflated.
-    variances = normalized.var(0, unbiased=False).sort(dim=-1, descending=True).values
-    torch.testing.assert_close(variances[:, :4], torch.ones(columns, 4), atol=0.05, rtol=0)
-    assert bool((variances[:, 4:] < 0.5).all())
-    # Cross-axis correlations vanish.
-    z = normalized[:, 0]
-    off_diagonal = torch.cov(z.T) - torch.diag(torch.diag(torch.cov(z.T)))
-    assert float(off_diagonal.abs().max()) < 0.05
-    # ``residual_scale`` carries the floored eigen-standard-deviations.
-    assert float(flow.residual_scale.min()) == pytest.approx(0.05)
+    torch.testing.assert_close(flow.denormalize(normalized), residual, atol=1e-3, rtol=1e-3)
+    torch.testing.assert_close(
+        normalized.var(0, unbiased=False), torch.ones(columns, dim), atol=0.1, rtol=0
+    )
+    z = torch.cov(normalized[:, 0].T)
+    assert float((z - torch.diag(torch.diag(z))).abs().max()) < 0.1
+    # Nothing was clamped, so the recorded scales are the true eigen-standard-deviations.
+    assert float(flow.residual_scale.min()) > flow.scale_floor
 
-    with pytest.raises(ValueError, match="requires flow_normalize_residuals"):
-        ResidualFlow({**_model_config(), 'flow_residual_whitening': True})
-    plain = ResidualFlow({**_model_config(), 'flow_normalize_residuals': True})
-    with pytest.raises(RuntimeError, match="flow_residual_whitening"):
-        plain.set_residual_covariance(location, covariance)
+
+def test_whitening_refuses_the_degenerate_spectrum_that_broke_run_20260919() -> None:
+    """The per-column residual covariance has effective rank 2.5-3.3 of 192 on every
+    benchmark dataset -- a column's target embedding is dominated by that column's own
+    value. Whitening it leaves ~3 unit-variance axes and ~189 pinned at the floor, so
+    the flow spends its objective collapsing null directions and loses the cross-column
+    structure: retention fell by 30-45 points on all four datasets of run
+    20260919-203732. Calibration must refuse this rather than produce it silently."""
+
+    torch.manual_seed(5)
+    flow = ResidualFlow({**_model_config(), 'flow_normalize_residuals': True,
+                         'flow_residual_whitening': True}).eval()
+    columns, dim, rows = 3, flow.output[1].in_features, 4000
+    loadings = torch.randn(columns, 3, dim)
+    residual = torch.einsum('bck,ckd->bcd', torch.randn(rows, columns, 3), loadings) * 2.0
+    residual = residual + 0.002 * torch.randn(rows, columns, dim)
+    location = residual.mean(0)
+    centered = residual - location
+    covariance = torch.einsum('bcd,bce->cde', centered, centered) / rows
+
+    with pytest.raises(ValueError, match="scale floor"):
+        flow.set_residual_covariance(location, covariance)
+    with pytest.raises(ValueError, match="effective rank"):
+        flow.set_residual_covariance(location, covariance)
 
 
 def test_whitened_calibration_survives_a_checkpoint_round_trip(
     adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata, tmp_path,
 ) -> None:
-    from torch.utils.data import DataLoader, TensorDataset
-
     from tabjepa.checkpoint import load_checkpoint, save_checkpoint
-    from tabjepa.train import _calibrate_flow_residuals
 
+    torch.manual_seed(7)
     prep = TabularPreprocessor(adult_metadata.schema).fit(adult_frame)
-    encoded = prep.transform(adult_frame)
-    values, states = torch.from_numpy(encoded.values), torch.from_numpy(encoded.states)
     config = {**_model_config(), 'flow_normalize_residuals': True, 'flow_residual_whitening': True}
-    relationship = np.eye(values.shape[1], dtype=np.float32)
-    model = TabJEPAFlowModel(adult_metadata.schema, prep, torch.from_numpy(relationship), config).eval()
-    _calibrate_flow_residuals(model, DataLoader(TensorDataset(values, states), batch_size=3),
-                             torch.device('cpu'))
-    assert model.flow.residual_whiten.ndim == 3
-    with torch.no_grad():
-        _, _, predicted, _, target = model._encode(values, states, torch.ones_like(states).bool())
-        residual = target - predicted
-        torch.testing.assert_close(model.flow.denormalize(model.flow.normalize(residual)),
-                                   residual, atol=1e-4, rtol=1e-4)
+    relationship = np.eye(len(adult_metadata.schema.features), dtype=np.float32)
+    model = TabJEPAFlowModel(adult_metadata.schema, prep, torch.from_numpy(relationship), config)
+    columns, dim = len(relationship), model.flow.output[1].in_features
+    residual = _correlated_residual(columns, dim, 6000)
+    location = residual.mean(0)
+    centered = residual - location
+    model.flow.set_residual_covariance(
+        location, torch.einsum('bcd,bce->cde', centered, centered) / len(residual)
+    )
+
     path = save_checkpoint(tmp_path / 'model.pt', model, prep, relationship, {'model': config})
     restored, _, _ = load_checkpoint(path, torch.device('cpu'))
+
     torch.testing.assert_close(restored.flow.residual_whiten, model.flow.residual_whiten)
     torch.testing.assert_close(restored.flow.residual_unwhiten, model.flow.residual_unwhiten)
     torch.testing.assert_close(restored.flow.residual_location, model.flow.residual_location)
+    torch.testing.assert_close(
+        restored.flow.normalize(residual), model.flow.normalize(residual), atol=1e-5, rtol=1e-5
+    )
+
+
+def test_whitening_requires_normalization_and_rejects_misuse() -> None:
+    with pytest.raises(ValueError, match="requires flow_normalize_residuals"):
+        ResidualFlow({**_model_config(), 'flow_residual_whitening': True})
+    plain = ResidualFlow({**_model_config(), 'flow_normalize_residuals': True})
+    location = torch.zeros(2, plain.output[1].in_features)
+    covariance = torch.eye(plain.output[1].in_features).expand(2, -1, -1)
+    with pytest.raises(RuntimeError, match="flow_residual_whitening"):
+        plain.set_residual_covariance(location, covariance)
 
 
 def test_calibration_uses_training_residual_statistics(
