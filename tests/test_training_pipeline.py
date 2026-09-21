@@ -1111,6 +1111,81 @@ def test_raw_and_averaged_flow_compete_without_changing_optimizer_target(
         torch.testing.assert_close(v, expected[k], rtol=0, atol=0)
 
 
+@pytest.mark.parametrize('ema_wins', [False, True])
+def test_weight_averaging_competes_under_loss_selection_too(
+    adult_frame, adult_metadata, monkeypatch, ema_wins,
+):
+    """Heart Disease selects on loss because a sampled quality score on its 45-row
+    validation split is noise -- which used to deny it weight averaging entirely, on the
+    dataset with the noisiest gradients in the suite (212 rows at batch 32 is seven
+    optimizer steps per epoch). Raw and averaged weights now compete on that same
+    validation loss, which needs no sampling."""
+
+    import tabjepa.train as training
+
+    model, validation = _validation_pieces(adult_frame, adult_metadata, association_rows=0)
+    raw = model.flow
+    raw_seen, averaged_seen, calls = [], [], []
+
+    def fake_validate(model_, validation_, device, sample_associations=False, oracle=None):
+        assert sample_associations is False
+        calls.append(model_.flow is raw)
+        if model_.flow is raw:
+            raw_seen.append({k: v.clone() for k, v in raw.state_dict().items()})
+            value = 1.0
+        else:
+            averaged_seen.append({k: v.clone() for k, v in model_.flow.state_dict().items()})
+            value = 0.5 if ema_wins else 2.0
+        return {'flow': value, 'flow_uncond': value}
+
+    monkeypatch.setattr(training, 'validate', fake_validate)
+    training.train_flow(
+        model, validation.loader, MaskSampler(adult_metadata.schema, MaskingConfig()),
+        torch.device('cpu'),
+        {'flow_epochs': 2, 'flow_selection': 'loss', 'flow_ema_decay': .99,
+         'learning_rate': .001, 'weight_decay': 0., 'gradient_clip_norm': 1.,
+         'early_stopping_patience': 0},
+        validation,
+    )
+
+    # Both variants are scored every epoch, and the optimizer's module is left installed.
+    assert calls == [True, False, True, False]
+    assert model.flow is raw
+    expected = averaged_seen[0] if ema_wins else raw_seen[0]
+    for key, value in raw.state_dict().items():
+        torch.testing.assert_close(value, expected[key], rtol=0, atol=0)
+
+
+def test_loss_selection_with_averaging_counts_patience_once_per_epoch(
+    adult_frame, adult_metadata, monkeypatch,
+) -> None:
+    """Scoring two variants must not halve the effective patience, or it would pull the
+    anneal trigger (and, on the cosine schedule, the stop) forward."""
+
+    import tabjepa.train as training
+
+    model, validation = _validation_pieces(adult_frame, adult_metadata, association_rows=0)
+    raw = model.flow
+    epochs_seen = []
+
+    def fake_validate(model_, validation_, device, sample_associations=False, oracle=None):
+        if model_.flow is raw:
+            epochs_seen.append(1)
+        return {'flow': 1.0, 'flow_uncond': 1.0}          # never improves after epoch 1
+
+    monkeypatch.setattr(training, 'validate', fake_validate)
+    training.train_flow(
+        model, validation.loader, MaskSampler(adult_metadata.schema, MaskingConfig()),
+        torch.device('cpu'),
+        {'flow_epochs': 10, 'flow_selection': 'loss', 'flow_ema_decay': .99,
+         'learning_rate': .001, 'weight_decay': 0., 'gradient_clip_norm': 1.,
+         'early_stopping_patience': 3},
+        validation,
+    )
+    # Best at epoch 1, then three stale epochs -> stop at epoch 4, not epoch 2.
+    assert len(epochs_seen) == 4
+
+
 def test_training_seed_cli_preserves_split_seed(monkeypatch):
     import sys
 
