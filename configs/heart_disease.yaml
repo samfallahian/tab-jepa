@@ -43,9 +43,12 @@ masking:
   maximum_random_mask_rate: 1.0
 training:
   seed: 42
-  # Heart's validation split is 45 rows; a sample-quality score on it is noise, and it
-  # was the only dataset to select the raw over the averaged flow. Select on loss.
-  flow_ema_decay: 0.0
+  # Heart's validation split is 45 rows; a sample-quality score on it is noise, so it
+  # selects on loss. Weight averaging is still on (2026-09-20): raw and averaged weights
+  # are compared on that same validation loss, which needs no sampling. 212 training rows
+  # at batch 32 is seven optimizer steps per epoch -- the noisiest gradients in the suite,
+  # and the case where averaging should matter most.
+  flow_ema_decay: 0.999
   flow_selection: loss
   flow_quality_interval: 10
   # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's
