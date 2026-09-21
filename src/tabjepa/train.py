@@ -31,6 +31,7 @@ from tabjepa.data.metadata import load_metadata
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.device import (
     available_devices,
+    configure_determinism,
     configure_matmul_precision,
     resolve_device,
     seed_everything,
@@ -294,6 +295,11 @@ def _build_schedule(
     config: dict,
 ) -> torch.optim.lr_scheduler.LambdaLR:
     """Linear warmup into cosine decay, floored at ``min_lr_fraction``.
+
+    Retained as the reference implementation of the pre-September-18 schedule.
+    Training goes through :class:`_Schedule`, whose ``cosine`` mode a test pins to
+    this function step for step; keeping it is what makes that equivalence a
+    check rather than a claim.
 
     A pre-LN transformer stack started at full learning rate spends its first few
     hundred steps poorly conditioned, and a constant rate never lets the flow
@@ -1237,9 +1243,10 @@ def run(config: dict) -> Path:
     print(f"seeds split_validation={seed} training={training_seed}")
     device = resolve_device(config.get("device", "auto"))
     precision = configure_matmul_precision(config.get("float32_matmul_precision"))
+    deterministic = configure_determinism(bool(config.get("deterministic", False)))
     print(
         f"device={device} availability={available_devices()} "
-        f"float32_matmul_precision={precision}"
+        f"float32_matmul_precision={precision} deterministic={deterministic}"
     )
 
     data_config = config["data"]
@@ -1389,6 +1396,7 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     print(f"seeds split_validation={seed} training={training_seed}")
     device = resolve_device(config.get("device", "auto"))
     configure_matmul_precision(config.get("float32_matmul_precision"))
+    configure_determinism(bool(config.get("deterministic", False)))
     model, preprocessor, saved_config = load_checkpoint(source, device)
     payload = torch.load(source, map_location="cpu", weights_only=False)
     split = payload.get("split")

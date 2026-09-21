@@ -88,7 +88,16 @@ def configure_matmul_precision(precision: str | None) -> str:
 
 
 def seed_everything(seed: int) -> None:
-    """Seed Python, NumPy, and PyTorch without forcing unsupported determinism."""
+    """Seed Python, NumPy, and PyTorch without forcing unsupported determinism.
+
+    Seeding alone does **not** make a CUDA run bit-reproducible. Measured on two
+    runs of identical source and configuration at seed 42: ``magic_gamma`` and
+    ``california_housing`` (one discrete column each) reproduced every epoch
+    exactly, while ``adult``, ``online_shoppers`` and ``bank_marketing`` (9-10
+    discrete columns) diverged from the first epoch, ending 0.6, 5.6 and 9.1
+    points apart in association retention. See :func:`configure_determinism` and
+    the reproducibility section of the README.
+    """
 
     random.seed(seed)
     np.random.seed(seed)
@@ -100,6 +109,30 @@ def seed_everything(seed: int) -> None:
         # ``torch.manual_seed`` does not reach the MPS generator, so without this a
         # seeded run is not reproducible on the backend this project actually uses.
         torch.mps.manual_seed(seed)
+
+
+def configure_determinism(enabled: bool) -> bool:
+    """Ask PyTorch for deterministic kernels, returning whether it was requested.
+
+    ``warn_only=True`` deliberately: several ops this model uses have no
+    deterministic CUDA implementation, and a hard failure mid-run is worse than a
+    warning plus a nearly-reproducible run. Expect it to be slower, and expect
+    warnings rather than silence -- they name the ops that remain nondeterministic,
+    which is useful information rather than noise.
+
+    This is off by default because the benchmark numbers in the repository were
+    produced without it, and turning it on changes kernel selection and therefore
+    the numbers. Turn it on when a comparison needs to be exactly repeatable;
+    otherwise prefer replicates with ``--training-seed``.
+    """
+
+    if not enabled:
+        return False
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    if hasattr(torch.backends, "cudnn"):
+        torch.backends.cudnn.deterministic = True
+        torch.backends.cudnn.benchmark = False
+    return True
 
 
 def random_uniform(
