@@ -782,8 +782,14 @@ def train_flow(
     decay = float(config.get("flow_ema_decay", 0.0))
     if not math.isfinite(decay) or not 0 <= decay < 1:
         raise ValueError("flow_ema_decay must be finite and in [0, 1)")
-    if decay and not quality:
-        raise ValueError("flow EMA comparison requires sample_quality selection")
+    # Weight averaging is available under both selection rules. Under sample quality
+    # the two variants are compared on the sampled quality score; under loss selection
+    # they are compared on the same validation loss the stage already selects on, which
+    # needs no sampling. Heart Disease is the case that motivated this: it is the one
+    # dataset whose 45-row validation split makes a sampled quality score noise, so it
+    # selects on loss -- and it was therefore the only dataset denied weight averaging,
+    # despite being the one that needs it most (212 training rows at batch 32 is seven
+    # optimizer steps per epoch, so its gradients are by far the noisiest in the suite).
     # Under sample-quality selection the *loss* criterion must not end the stage.
     # It used to: ``early_stopping_patience`` counted stale loss epochs regardless of
     # ``flow_selection``, so on run 20260917 the creditcard flow stopped at epoch
@@ -857,7 +863,38 @@ def train_flow(
         score = metrics["flow"] + metrics["flow_uncond"]
         if not quality:
             score += _association_term(metrics, config)
-        exhausted = best.update(score, epoch)
+        if averaged is not None and not quality:
+            # Score the averaged weights on the same objective, then record whichever
+            # variant won -- with that variant installed, so the snapshot holds it.
+            # ``best.update`` is still called exactly once per epoch, leaving the
+            # patience count (and therefore the anneal trigger) unchanged.
+            raw_flow = model.flow
+            try:
+                model.flow = averaged
+                averaged_metrics = validate(
+                    model, validation, device, sample_associations=False,
+                    oracle=frozen_oracle,
+                )
+                averaged_score = (
+                    averaged_metrics["flow"] + averaged_metrics["flow_uncond"]
+                    + _association_term(averaged_metrics, config)
+                )
+                print(f"flow_ema epoch={epoch} score={averaged_score:.6f} "
+                      + _format_metrics(averaged_metrics))
+                if averaged_score < score:
+                    exhausted = best.update(averaged_score, epoch)
+                    if best.best_epoch == epoch:
+                        best_variant = "ema"
+                    score = averaged_score
+                else:
+                    model.flow = raw_flow
+                    exhausted = best.update(score, epoch)
+                    if best.best_epoch == epoch:
+                        best_variant = "raw"
+            finally:
+                model.flow = raw_flow
+        else:
+            exhausted = best.update(score, epoch)
         if sample_best is not None:
             if exhausted and not loss_plateau_reported:
                 # Informational only: the stage is selected and, if at all, stopped
