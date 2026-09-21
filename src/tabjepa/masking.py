@@ -171,7 +171,21 @@ class MaskSampler:
                 # No fitted frequencies available: fall back to id magnitude, which is
                 # rarity-ordered only for learned vocabularies.
                 score = candidate_values
-            rarest = discrete_columns[score.argmax(dim=1)]
+            # Ties are broken toward the lowest column index. ``argmax`` gives no
+            # tie-breaking guarantee on CUDA, and this branch is the one place a
+            # single ambiguous comparison changes the *mask*, and therefore every
+            # loss, gradient and selected epoch downstream. Ties are common here:
+            # missing and unknown ids all score zero, and two columns can easily
+            # share a category frequency. With one discrete column argmax is
+            # trivially deterministic, which is exactly why magic_gamma and
+            # california_housing reproduced bit-for-bit across two runs at seed 42
+            # while bank_marketing (10 discrete columns) moved 9.1 points of
+            # association retention. Subtracting a monotone penalty smaller than any
+            # frequency difference that matters makes the choice reproducible.
+            tiebreak = torch.arange(
+                score.shape[1], device=device, dtype=score.dtype
+            ) * torch.finfo(score.dtype).eps * 8.0
+            rarest = discrete_columns[(score - tiebreak).argmax(dim=1)]
             result = torch.where(
                 use_rare.unsqueeze(1), F.one_hot(rarest, column_count).bool(), result
             )
