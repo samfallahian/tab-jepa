@@ -44,9 +44,9 @@ masking:
   maximum_random_mask_rate: 1.0
 training:
   seed: 42
-  # Heart's validation split is 45 rows; a sample-quality score on it is noise, and it
-  # was the only dataset to select the raw over the averaged flow. Select on loss.
-  flow_ema_decay: 0.0
+  # Matches the full config's loss selection, and exercises the same raw-vs-averaged
+  # comparison on the validation loss (0.99 here, 0.999 in the full config).
+  flow_ema_decay: 0.99
   flow_selection: loss
   flow_quality_interval: 1
   representation_epochs: 1
