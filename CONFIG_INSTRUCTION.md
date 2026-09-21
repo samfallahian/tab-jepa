@@ -44,12 +44,16 @@ Data paths, split fractions, relationship neighborhoods, batch sizes and output
 folders remain dataset-specific. Heart Disease keeps batch 32 and 15% validation/test
 splits; Credit Card Fraud keeps batch 512. The other full configs use batch 256.
 Heart Disease also selects its flow on the latent loss (`flow_selection: loss`,
-`flow_ema_decay: 0.0`, `association_rows: 0`): its validation split is 45 rows, a
-sample-quality score on it is noise, and it was the only dataset that chose the raw flow
-over the averaged one. Every other full config uses `flow_ema_decay: 0.999` as of
-September 18 -- the averaged flow beat the raw weights at all 25 quality evaluations
-of the Adult run, usually by about 2x on the score, and 0.99 at ~102 steps per epoch
-averaged over roughly one epoch where 0.999 averages over ten.
+`association_rows: 0`): its validation split is 45 rows, so a sample-quality score on it is
+noise. It keeps `flow_ema_decay: 0.999` as of September 20 — averaging is compared on the
+validation loss there, so loss selection no longer means no averaging.
+`configs/heart_disease-small.yaml` is an untested capacity candidate for it (~1.4M
+parameters against the shared 11.1M, for 212 training rows); run it with
+`--config-suffix small` and compare before adopting.
+
+Every full config uses `flow_ema_decay: 0.999` (September 18) -- the averaged flow beat the
+raw weights at all 25 quality evaluations of the Adult run, usually by about 2x on the score,
+and 0.99 at ~102 steps per epoch averages over roughly one epoch where 0.999 averages over ten.
 Smoke configs retain reduced capacity and row limits, one epoch per active stage,
 and 4-step/one-round generation while exercising the same new model features.
 
@@ -1037,13 +1041,22 @@ no new architecture changes are enabled.
 
 ## Flow stability and training replicates (September 14)
 
-`training.flow_ema_decay` is 0.99 in the supplied full/smoke configs. It must be in
-`[0, 1)`; 0 disables averaging. Positive values require `flow_selection: sample_quality`.
-Raw and averaged flow weights compete on the same validation draws at the existing
-quality interval; the winning ordinary flow weights are saved. This averages flow
-parameters, not encoder/decoder parameters or residual calibration statistics.
-Logs identify the selected `variant=raw|ema`. Evaluation sampling cost increases at
-quality-check epochs; the optimizer budget is unchanged.
+`training.flow_ema_decay` is 0.999 in the supplied full configs (0.99 in smoke). It must
+be in `[0, 1)`; 0 disables averaging. Raw and averaged flow weights compete and the winning
+ordinary flow weights are saved. This averages flow parameters, not encoder/decoder
+parameters or residual calibration statistics. Logs identify the selected
+`variant=raw|ema`; the optimizer budget is unchanged either way.
+
+**Both selection rules support it (September 20).** Under `flow_selection: sample_quality`
+the two variants are compared on the sampled quality score at the quality interval, which
+adds sampling cost at those epochs. Under `flow_selection: loss` they are compared on the
+same validation loss the stage already selects on, every epoch, which needs no sampling but
+runs the validation pass twice. `best` is still updated exactly once per epoch, with the
+winning variant installed, so `early_stopping_patience` — and therefore the plateau anneal
+trigger — counts as before. It previously refused to run without `sample_quality`, which
+denied averaging to `heart_disease`: the one dataset that selects on loss (a sampled score
+on its 45-row validation split is noise) and the one with the noisiest gradients in the
+suite, at seven optimizer steps per epoch.
 
 `training.seed` optionally overrides training randomness while top-level `seed`
 retains split and validation-draw control. Both `tabjepa-train` and the runner accept

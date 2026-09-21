@@ -476,6 +476,67 @@ interesting finding, and it says the flow is modelling a very low-dimensional ob
 across columns (whether the columns share those 3 axes or use different ones), which decides whether
 the flow's cross-column job is small or large.
 
+## 2h. Run 20260920-013947 — recovered, plus what heart_disease actually needs (2026-09-20)
+
+The revert landed exactly: magic_gamma and california_housing reproduce the last good run to
+four decimals (0.9772 / 90.8% and 0.9694 / 82.0%), bank_marketing improved (0.9413 -> 0.9669,
+detection AUC 0.573 -> 0.526) and adult, back in the set, reached its best retention yet at
+**77.4%** (was 72.8%). online_shoppers is 0.9704 -> 0.9596 / 57.0 -> 55.8%, inside run-to-run
+noise. heart_disease is the outlier at 0.8183 overall, 34.6% retention and 0.742 detection AUC.
+
+**Most of heart's deficit is the measurement, and that is quantifiable.** Its holdout is 45
+rows and its utility test is 12 rows. Two simulations on the real data, using the shipped
+association code and a classifier matched to the evaluator's objective:
+
+| measured against heart's 45-row holdout | perfect generator | TabJEPA | real-vs-real floor |
+|---|---:|---:|---:|
+| association retention | **0.724** ± 0.003 | 0.346 | — |
+| detection AUC (45 vs 45, mean over 20 subsamples) | 0.533 ± 0.063 | 0.607 ± 0.077 | 0.481 ± 0.062 |
+
+A "perfect generator" here is 20,000 rows resampled from heart's own training split — a model
+that has learned the training distribution exactly. It scores **0.724** retention, not 1.0,
+because the 45-row reference declares **48 of 91 column pairs structured** where the full
+302-row dataset has 33, and only 29 of those 48 are structured in the full data: the threshold
+picks up 19 spurious pairs that nothing can reproduce. Against a well-estimated reference the
+same generator scores 0.954. So heart's 34.6% is roughly *half of what is achievable*, not a
+third — still real headroom, but the metric is biased against it by ~28 points before the model
+is involved. Detection tells the same story: at n=45 a perfect generator already scores 0.53
+and the spread across subsamples is ±0.08, so the single reported 0.742 carries an enormous
+error bar. TabJEPA is about one standard deviation above the perfect generator — a real gap,
+modestly sized.
+
+**Change 1 (applied, well-supported): heart gets weight averaging.** It was the only dataset
+without it, because `flow_ema_decay > 0` used to require `flow_selection: sample_quality` and
+heart selects on loss. That restriction was an implementation detail of the raw/averaged
+*comparison*, not of averaging: under loss selection the two variants can be compared on the
+validation loss the stage already computes, with no sampling. `train_flow` now does that, and
+heart's config sets `flow_ema_decay: 0.999`. Weight averaging is the most consistently positive
+thing in this project (it won 25 of 25 comparisons on Adult), and heart is where it should
+matter most: 212 training rows at batch 32 is **seven optimizer steps per epoch**, the noisiest
+gradients in the suite. `best` is still updated once per epoch with the winning variant
+installed, so patience and the anneal trigger are unchanged; the sample-quality path is
+untouched. Two tests cover the new branch, including one asserting patience is not
+double-counted.
+
+**Change 2 (applied, a candidate — not the default): `configs/heart_disease-small.yaml`.** The
+shared architecture is 11.1M parameters trained on 212 rows. Two arguments for less: ordinary
+small-data regularization, and the September 19 finding that a column's residual has effective
+rank 2.5-3.3 *regardless* of `embedding_dim`, so most of a 192-dimensional token is null space.
+The candidate is ~1.4M parameters (dim 96, depths 3/2/3) and is **untested** — it is a separate
+config rather than a default precisely because I cannot validate it here, and heart trains in
+ten minutes, so the ablation is cheap. The file carries the commands. Read univariate fidelity
+first: heart's is already the lowest in the suite (0.9057), and if the capacity cut makes it
+worse, that is the signal to stop.
+
+**Change 3 (applied): the reference size is now visible.** `summary.md` gains a `Ref rows`
+column, and the legend states the ceiling measured above. `Retention` and `Detect AUC` are only
+comparable between datasets at similar reference sizes, and nothing in the table said so.
+
+**Not changed.** heart's `association_rows: 0` stays — the sampled diagnostic would score
+against a 45-row matrix. The §2f under-dispersion (`sample_std_ratio` 0.93-0.96 on the other
+datasets) remains open and still should not be attacked with another normalization scheme; the
+next measurement there is the joint cross-column residual rank.
+
 ## 3. Diagnostics added (so §2 cannot hide again)
 
 - `tabjepa-evaluate` numeric column reports gain `std_ratio` and `outer_bin_mass_ratio` (candidate
