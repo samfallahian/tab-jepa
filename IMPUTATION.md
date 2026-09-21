@@ -57,9 +57,15 @@ that were already in the source, and a null there is a statement about the world
 gap. Without the flag the model is asked to invent a value for every one of them,
 destroying the information instead of conditioning on it.
 
-`adult` reads from `artifacts/adult/holdout.csv` rather than the full CSV, because it is
-the only dataset trained so far and imputing training rows measures memorisation. Others
-fall back to the full CSV automatically; pass `--source full` to force it.
+`--source auto` prefers `artifacts/<name>/holdout.csv` and falls back to the full CSV,
+because imputing training rows measures memorisation rather than imputation. That default
+path is the one plain `tabjepa-train` writes; the benchmark runner with
+`--isolate-checkpoints` writes holdouts to
+`artifacts/runs/<timestamp>/checkpoints/<name>/holdout.csv` instead, which `auto` will not
+find. After a benchmark run, either point `--source` at the run's holdout or accept the
+full-CSV fallback and read the results knowing training rows are included. The `rows` and
+`source` columns above describe a generation made with `auto` when only `adult` had been
+trained into its config's own directory.
 
 ## What the pre-existing nulls mean
 
@@ -115,8 +121,25 @@ creditcard's `Time`, which `encode_imputation` would otherwise reject as unmodel
 
 ## Scoring
 
-Join the three files on position: score `imputed[mask]` against `complete[mask]`, which
-is exactly the set of cells with known truth.
+The supported path is `tabjepa-evaluate --incomplete`, which scores only the cells that
+were filled and additionally verifies that observed cells were left alone:
+
+```bash
+tabjepa-evaluate \
+  --real data/imputation/adult/adult_complete.csv \
+  --generated outputs/adult-imputed.csv \
+  --incomplete data/imputation/adult/adult_mcar20_masked.csv \
+  --metadata metadata/adult.yaml \
+  --output outputs/adult-imputation-evaluation.json
+```
+
+The `imputation` section of that report gives numeric RMSE/MAE, categorical accuracy,
+the requested-cell count, and `altered_observed_cells` — which must be zero. Ground
+truth that is itself null is not scored. See
+[EVALUATION.md](EVALUATION.md#imputed-data) for the definitions.
+
+To score by hand instead, join the three files on position: `imputed[mask]` against
+`complete[mask]` is exactly the set of cells with known truth.
 
 ```python
 truth  = pd.read_csv("data/imputation/adult/adult_complete.csv")

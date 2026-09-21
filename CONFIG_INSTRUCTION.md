@@ -30,13 +30,17 @@ metadata YAML. See [METADATA_INSTRUCTION.md](METADATA_INSTRUCTION.md) and
 
 ## 2. Current reference configuration
 
-All seven standard dataset configs now use the recipe tested in run
-`20260913-192601`, with the September 18 schedule: up to 160 representation epochs and
-800 flow epochs under a plateau-triggered anneal (see `training.lr_schedule`), no joint stage,
-normalized residuals, shared decoder heads, independent transformer initialization,
-clean reconstruction weight 0.25, and sample-quality checkpoint selection. These
-are shared experiment settings; the full seven-dataset results are reviewed in
-[RUN_REVIEW_20260917_123251.md](RUN_REVIEW_20260917_123251.md).
+All seven standard dataset configs share one recipe: up to 160 representation epochs and
+800 flow epochs under a plateau-triggered anneal (see `training.lr_schedule`), no joint
+stage, normalized residuals, reflected numeric boundaries, shared decoder heads,
+independent transformer initialization, clean reconstruction weight 0.25, flow weight
+averaging, and sample-quality checkpoint selection. Epoch counts are **maxima**: each
+stage anneals and stops once its selection metric plateaus.
+
+The latest benchmark results are summarised in the README; how each setting was arrived
+at — including the changes that were tried and reverted — is recorded in the review
+documents at the repository root, of which
+[MODEL_REVIEW.md](MODEL_REVIEW.md) is the most complete.
 All full and smoke configs explicitly set split/validation seed 17 and training
 seed 42. Direct training therefore uses the same seeds as the latest benchmark.
 
@@ -171,7 +175,11 @@ The seed controls the train/validation split, Python randomness, NumPy randomnes
 
 An explicit value such as `mps` or `cuda` is a requirement. Training raises an error if that backend is unavailable instead of silently falling back.
 
-Use `cpu` when debugging backend-specific numerical behavior or when deterministic comparison with a CPU baseline is more important than speed.
+Use `cpu` when debugging backend-specific numerical behavior or when deterministic comparison with a CPU baseline is more important than speed. An explicit CUDA index (`cuda:1`) is accepted for placing two runs on two GPUs by hand.
+
+Two further optional top-level keys are documented in their own sections below:
+`float32_matmul_precision` (TF32) and `deterministic` (deterministic kernels). Both
+default to the behaviour that produced the committed benchmark numbers.
 
 ## 4. `data` parameters
 
@@ -427,8 +435,7 @@ for Shoppers and restores Bank's legacy likelihoods because its utility fell at
 both seeds. All seven datasets' full/smoke configs explicitly use training seed
 42 and split seed 17. The other five datasets retain their established objectives. The paired
 wrapper and baseline YAML copies have been removed; completed run directories
-retain their effective configs and checkpoints. See
-[RUN_REVIEW_20260915_175648.md](RUN_REVIEW_20260915_175648.md).
+retain their effective configs and checkpoints. See [MODEL_REVIEW.md](MODEL_REVIEW.md).
 
 ### `model.relationship_bias_strength`
 
@@ -908,6 +915,25 @@ Before starting a long run, verify:
 The current loader converts values with `int(...)` and `float(...)` but does not yet perform a complete configuration-schema validation before model construction. Invalid combinations may therefore fail inside PyTorch. Follow this checklist when creating a new YAML file.
 
 
+## Optional: determinism
+
+`deterministic` is an optional top-level key, alongside `device`, default `false`. When
+true, training requests deterministic kernels via
+`torch.use_deterministic_algorithms(True, warn_only=True)` and disables cuDNN
+benchmarking. `warn_only` is deliberate: several ops here have no deterministic CUDA
+implementation, and a warning naming them is more useful than a crash mid-run.
+
+It is off by default because the benchmark numbers in this repository were produced
+without it and enabling it changes kernel selection. It is worth enabling when a
+comparison must be exactly repeatable, and worth knowing about regardless: seeding alone
+does **not** make a CUDA run bit-reproducible here. Two runs of identical source and
+configuration at the same training seed reproduced `magic_gamma` and
+`california_housing` (one discrete column each) exactly, but diverged from the first
+epoch on `adult`, `online_shoppers` and `bank_marketing` (9-10 discrete columns), ending
+0.6, 5.6 and 9.1 points apart in association retention. Sampling and evaluation are
+separately reproducible from their `--seed` alone, because they draw from explicit CPU
+generators.
+
 ## Optional: float32 matmul precision
 
 `float32_matmul_precision` is an optional top-level key, alongside `device`. It takes
@@ -1035,9 +1061,9 @@ which recipe produced them; omit it for the first run with the promoted settings
 Dry runs print commands without creating or modifying artifacts. The runner uses
 `output.checkpoint_name` for sampling and checkpoint-aware evaluation.
 
-See [RUN_REVIEW_20260913_192601.md](RUN_REVIEW_20260913_192601.md) for the measured
-results motivating this rollout. The September 14 section below adds a raw-versus-averaged flow comparison;
-no new architecture changes are enabled.
+The measured results motivating this rollout, and every later change, are recorded in
+[MODEL_REVIEW.md](MODEL_REVIEW.md). The September 14 section below adds a
+raw-versus-averaged flow comparison; no new architecture changes are enabled.
 
 ## Flow stability and training replicates (September 14)
 
@@ -1065,4 +1091,5 @@ For controlled training replicates, use `--training-seed 123 --seed 17`, then
 `--training-seed 456 --seed 17`. Keep the config split seed fixed. Run folders now
 save copies of the input YAMLs and record training seed overrides. They do not create
 separate model-checkpoint directories per seed; preserve checkpoints separately if
-needed. See [RUN_REVIEW_20260914.md](RUN_REVIEW_20260914.md).
+needed. See [MODEL_REVIEW.md](MODEL_REVIEW.md), and the reproducibility section of the
+README for how much two runs at one seed can differ.

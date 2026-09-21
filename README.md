@@ -18,7 +18,42 @@ The current vertical slice accepts a user-provided CSV plus a dataset metadata Y
 - schema-aware synthetic/imputed data evaluation covering statistical fidelity,
   relationships, distinguishability, downstream utility, constraints, and privacy signals.
 
-The complete design is documented in [IMPLEMENTATION_PLAN.md](IMPLEMENTATION_PLAN.md).
+## Where it stands
+
+Latest full benchmark (`artifacts/runs/20260920-145945`, training seed 42, sampling and
+evaluation seed 17, 20,000 generated rows). `Detect AUC` targets 0.5; `Retention` is the
+share of association strength kept over column pairs whose real association exceeds 0.2:
+
+| Dataset | Overall | Univariate | Detect AUC | Utility | Constraints | Retention | Ref rows |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `magic_gamma` | 0.9772 | 0.9652 | 0.509 | 1.008 | 1.000 | 90.8% | 1,902 |
+| `california_housing` | 0.9694 | 0.9755 | 0.520 | 0.932 | 1.000 | 82.0% | 2,064 |
+| `adult` | 0.9599 | 0.9770 | 0.546 | 0.986 | 1.000 | 77.3% | 3,256 |
+| `online_shoppers` | 0.9684 | 0.9722 | 0.511 | 1.022 | 1.000 | 52.2% | 1,233 |
+| `bank_marketing` | 0.9656 | 0.9753 | 0.527 | 1.033 | 1.000 | 51.8% | 1,116 |
+| `heart_disease` | 0.8839 | 0.9062 | 0.609 | 1.100 | 1.000 | 32.1% | 45 |
+
+Constraint validity is 1.000 on every dataset — no generated row violates a declared
+bound, category support, nullability rule or row constraint. `heart_disease` is a
+deliberate low-data stress test and its metrics are dominated by a 45-row reference: a
+*perfect* generator scores only 0.724 retention and ~0.53 detection AUC against it, so
+read that row against those ceilings rather than against the other datasets. See
+[EVALUATION.md](EVALUATION.md) for why, and read **Reproducibility** below before
+attributing any difference between two runs to a change.
+
+**How it works, in one paragraph.** Each cell becomes a token: a per-column type-aware
+tokenizer embeds the value (radial basis features for numerics, a lookup for categories)
+together with its column identity and its state — observed, naturally missing, or masked.
+A pre-LN transformer set encoder reads the observed tokens, with an attention bias learned
+from column relationships; a predictor cross-attends to that context to produce one
+embedding per masked column. Those predictions are deterministic, so a rectified flow
+models the *residual* between them and the EMA target encoder's embeddings — jointly,
+over all masked columns in one integration, which is what lets it carry cross-column
+structure. Heterogeneous probabilistic decoders turn embeddings back into values: a
+discretized truncated mixture of logistics for numerics, a softmax for categories, and a
+separate head for missingness. Training is two stages, representation then flow; the same
+checkpoint then serves unconditional synthesis, arbitrary-column conditioning, imputation
+and row completion, because all four are the same masked operation.
 Every supported YAML setting is documented in
 [CONFIG_INSTRUCTION.md](CONFIG_INSTRUCTION.md).
 The dataset metadata contract is documented in
@@ -43,6 +78,14 @@ tabjepa-sample \
   --rows 100 \
   --output outputs/adult-synthetic.csv
 ```
+
+`tabjepa-train --config configs/adult.yaml` writes to the config's `output.directory`
+(`artifacts/adult/`), which is where the examples below read from. The benchmark runner
+with `--isolate-checkpoints` instead writes to
+`artifacts/runs/<timestamp>/checkpoints/<dataset>/`, leaving earlier weights untouched;
+after a benchmark run, substitute that path (or
+`artifacts/runs/latest/checkpoints/adult/`) in any command below. Both directories hold
+`checkpoint.pt` and the `holdout.csv` to evaluate against.
 
 Class conditioning and arbitrary feature conditioning use the same generalized
 interface. Supply any modeled columns as a JSON object; they are validated against
@@ -245,7 +288,20 @@ tabjepa-evaluate \
 ```
 
 See [EVALUATION.md](EVALUATION.md) for metric definitions, interpretation, caveats,
-and the Python API.
+and the Python API. Four report fields are worth knowing about specifically, because
+the headline aggregates hide what they measure:
+
+- `associations_over_threshold.retention` (also `scripts/association_retention.py`) —
+  association strength kept over the pairs that carry real structure.
+  `association_fidelity` averages over a mostly-empty matrix and moves very little.
+- `columns[].std_ratio` and `columns[].outer_bin_mass_ratio` — spread and boundary mass
+  against the real column. The Kolmogorov-Smirnov statistic is a quantile-space measure
+  and cannot see a tail ten times too long; these can.
+- `detection.roc_auc_boosted` — a gradient-boosted detector alongside the linear one,
+  which is nearly blind to lost interactions.
+
+`scripts/run_benchmarks.sh` surfaces the worst `std_ratio` and the reference row count
+per dataset in `summary.md`.
 
 For a quick integration check:
 
@@ -377,7 +433,7 @@ The convention these metadata files follow for nulls and sentinel tokens is
 documented in
 [METADATA_INSTRUCTION.md](METADATA_INSTRUCTION.md#6-declaring-missing-values).
 
-## Device selection
+## Device, precision and determinism
 
 The default `device: auto` checks:
 
@@ -387,7 +443,139 @@ The default `device: auto` checks:
 
 Set `device: cuda`, `device: mps`, or `device: cpu` to require a specific backend.
 An unavailable explicitly requested backend produces an error instead of silently
-changing the experiment.
+changing the experiment. An explicit index (`device: cuda:1`) is accepted for placing
+two runs on two GPUs by hand; the benchmark runner's `--gpus` does not need it, because
+it pins each worker with `CUDA_VISIBLE_DEVICES`.
+
+Two optional top-level keys, both off by default so that the numbers above stay
+reproducible from the committed configs:
+
+| key | default | effect |
+|---|---|---|
+| `float32_matmul_precision` | `highest` | `high` enables TF32 on Ampere and later. This model is small (11M parameters over ~30 tokens per row), so a step is dominated by kernel-launch overhead and the remaining arithmetic runs at fp32 rates — measured 46 ms per step at batch 256 on an H200 against ~3 ms of ideal TF32 work. The largest single speedup available, at the cost of changed numerics. |
+| `deterministic` | `false` | Requests deterministic kernels (`warn_only`, so unsupported ops warn instead of failing). Slower, changes kernel selection, and does not make every op deterministic. |
+
+### Reproducibility
+
+Fixing the seed does **not** make a CUDA training run bit-reproducible, and the effect
+is large enough to matter when comparing configurations. Two runs of identical source
+and configuration at the same training seed:
+
+| Dataset | Discrete columns | Retention | Overall | Detect AUC |
+|---|---:|---:|---:|---:|
+| `magic_gamma` | 1 | ±0.0 | ±0.0000 | ±0.000 |
+| `california_housing` | 1 | ±0.0 | ±0.0000 | ±0.000 |
+| `adult` | 9 | 0.6 pts | 0.0025 | 0.005 |
+| `online_shoppers` | 9 | 5.6 pts | 0.0011 | 0.008 |
+| `bank_marketing` | 10 | **9.1 pts** | 0.0227 | 0.037 |
+
+The two near-numeric datasets reproduced every epoch exactly; the categorical-heavy ones
+diverged from the first epoch. The pattern tracks the number of discrete columns, which
+points at the categorical path — embedding gradients and the tie-break in the
+rare-category mask branch, the latter now made deterministic. Practical consequences:
+
+- On `bank_marketing` and `online_shoppers`, a difference of a few retention points
+  between runs is **not** evidence about a configuration change. Use two or three
+  `--training-seed` replicates before concluding anything.
+- `magic_gamma` and `california_housing` are the reliable regression checks: they
+  reproduce to four decimal places, so any movement there is real.
+- Set `deterministic: true` if a comparison must be exactly repeatable, accepting the
+  speed cost and that it changes the numbers relative to the table above.
+
+Sampling and evaluation are separately reproducible from `--seed` alone: both draw from
+explicit CPU generators rather than global state.
+
+### The current recipe
+
+Every full config shares one recipe; only data paths, batch size, split fractions,
+`relationship_top_k` and a few documented per-dataset exceptions differ. Each setting is
+defined in [CONFIG_INSTRUCTION.md](CONFIG_INSTRUCTION.md); the short version:
+
+- **Two stages.** Representation training (JEPA encoder, predictor, decoders), then
+  flow training against a frozen backbone. The joint stage exists but is off
+  (`joint_epochs: 0`).
+- **Budgets are maxima, not targets.** `lr_schedule: plateau_anneal` holds the learning
+  rate at its peak while the stage's selection metric improves, then decays it over
+  `*_anneal_epochs` and stops. Every run therefore ends with a decay phase — where most
+  of the flow's sample quality is gained — and none pays for epochs after convergence.
+  The alternative (`cosine`, the historical schedule) lays decay over the whole budget,
+  so any early stop lands at a high learning rate.
+- **Selection on sampled quality.** The flow stage scores marginal error, detection
+  error and strong-pair association error on generated validation rows, rather than on
+  the latent loss alone, because the two disagree. `heart_disease` selects on loss
+  instead: a sampled score on its 45-row validation split is noise.
+- **Weight averaging.** `flow_ema_decay: 0.999` keeps an exponential average of the flow
+  weights and saves whichever of raw/averaged scores better; it won every comparison on
+  Adult. Works under both selection rules. Set `0` for a raw-only control. Encoder and
+  decoder weights are not averaged.
+- **Numeric decoding.** A discretized, truncated mixture of logistics with
+  `numeric_boundary: reflect`, which folds probability mass that falls outside the
+  encoded range back inside instead of piling it on the boundary. Online Shoppers also
+  uses `zero_inflated_likelihood: output_mixture` and
+  `numeric_likelihood_bins: output_precision`; Bank keeps `legacy`/`quantile`, where the
+  correction lowered utility at both seeds tested.
+- **Sampling.** Heun integration, 128 steps, `refinement_rounds: 2` — two pseudo-Gibbs
+  re-decoding passes, which is what lifted association retention out of a long plateau.
+
+[MODEL_REVIEW.md](MODEL_REVIEW.md) records how each of these was arrived at, including
+the changes that were tried and reverted, and ends with the open questions.
+
+### Replicates and controlled comparisons
+
+Use `scripts/run_benchmarks.sh --training-seed 123 --seed 17` to change training
+randomness while preserving the config's split/validation seed and the sampling and
+evaluation seed. The runner's `--seed` alone does not change training. Run logs record
+both seeds, and every run stores copies of the configs it used plus a `source.sha256`
+fingerprint of the executed code, so two runs can be compared for real.
+
+Given the run-to-run spread documented under **Reproducibility**, a comparison on
+`bank_marketing` or `online_shoppers` needs replicates; one run each is enough only on
+`magic_gamma` and `california_housing`. Change one variable per run — most of the
+regressions in this project's history came from bundles.
+
+From the repository root, run all seven datasets with one shared training seed:
+
+```bash
+bash scripts/run_benchmarks.sh --training-seed 42 --seed 17 --isolate-checkpoints
+```
+
+This trains, samples and evaluates every dataset. A failed dataset is recorded;
+the others continue, and the script exits nonzero if any failed. Add `--fail-fast`
+to stop on the first error, or `--smoke --bootstrap 0` for a reduced pipeline check.
+Add `--dry-run` to inspect the commands without training or writing artifacts.
+
+Each run stores its own `checkpoints/<dataset>/` (weights and holdout), resolved
+`configs/`, `source.sha256`, logs, generated CSVs and evaluations. Earlier weights
+are preserved. Follow `artifacts/runs/latest/run.log` for stage progress and
+`artifacts/runs/latest/logs/<dataset>.log` for epochs; results accumulate in
+`artifacts/runs/latest/summary.md`.
+
+To regenerate and evaluate a saved run, use `--isolate-checkpoints --stage
+postprocess --out <run-directory>` with its original dataset selection. Use
+`--stage evaluate` to re-score existing samples. The runner uses archived configs
+and preserves training status, durations, logs and the original `run.env`;
+the new invocation is recorded in `last-invocation.env`.
+
+### Known limitations
+
+- **Cross-column structure is the weakest dimension.** Retention is 78-91% on the
+  numeric-heavy tables but 52-58% on `bank_marketing` and `online_shoppers`, where the
+  losses are concentrated in categorical and mixed pairs. Decoding from real target
+  embeddings retains 88-97%, so the structure is present in the learned representation
+  and the flow's joint sample is what loses it.
+- **Generated numeric columns are slightly under-dispersed.** Standard-deviation ratios
+  run 0.60-0.93. The flow reproduces its target's per-dimension variance (~1.0) and the
+  decoder is unbiased on real embeddings (~1.0), so the loss is in the covariance
+  *between* those dimensions; a per-column principal-basis whitening was tried and made
+  things much worse, for reasons documented in
+  [MODEL_REVIEW.md](MODEL_REVIEW.md) §2g.
+- **A linear detector flatters the model.** Logistic detection AUC is 0.51-0.55 while a
+  gradient-boosted detector on the same features reads 0.70-0.85. Both are reported.
+- **The holdouts have informed the recipe.** They are no longer untouched test data. An
+  independent confirmation needs fresh splits and seeds, not a repeat of these runs.
+- **`heart_disease` is a stress test, not a target.** At 212 training rows and a 45-row
+  reference its metrics are mostly measurement noise;
+  `configs/heart_disease-small.yaml` is an untested capacity candidate for it.
 
 ## Dataset attribution
 
@@ -415,61 +603,3 @@ Unbalanced Classification, *IEEE Symposium Series on Computational Intelligence*
 The CSVs under `data/` are the redistributions the project was set up against, and
 they are not always identical to the canonical UCI files — see the `dataset.notes`
 field of each metadata file for the specific differences.
-
-### Controlled training seeds and flow averaging
-
-Use `scripts/run_benchmarks.sh --training-seed 123 --seed 17 --fail-fast` to change
-training randomness while preserving the config's split/validation seed and using
-sampling/evaluation seed 17. The runner's `--seed` alone does not change training.
-Run logs record both seeds, and each run now includes copies of the input configs.
-
-Current configs compare raw flow weights with an exponential weight average
-(`training.flow_ema_decay: 0.99`) on validation fidelity; the better candidate is
-saved. Set it to 0 for the raw-only control. No encoder/decoder averaging is added.
-Classification evaluation JSON now reports class counts and per-class recall so
-minority-class failures are visible alongside aggregate utility.
-
-### Reviewed numeric decoder settings and full benchmark
-
-The paired seed-42/123 review is in
-[RUN_REVIEW_20260915_175648.md](RUN_REVIEW_20260915_175648.md).
-Online Shoppers retains `zero_inflated_likelihood: output_mixture` and
-`numeric_likelihood_bins: output_precision`. Bank retains `legacy` / `quantile`:
-the correction lowered its utility at both seeds. The other five datasets keep
-their established objectives. All seven datasets' full and smoke configs explicitly
-use training seed 42; top-level split/validation seed remains 17.
-
-The corrections distinguish exact continuous zeros from nearby positive values
-and use actual rounding intervals for declared-precision outputs. They require
-retraining; existing checkpoint sampling and parameter shapes are unchanged.
-The temporary numeric-baseline configs and paired wrapper have been removed.
-Completed experiments retain their configs, checkpoints, holdouts and reports.
-
-From the repository root, run all seven datasets with one shared training seed:
-
-```bash
-bash scripts/run_benchmarks.sh --training-seed 42 --seed 17 --isolate-checkpoints
-```
-
-This trains, samples and evaluates every dataset. A failed dataset is recorded;
-the others continue, and the script exits nonzero if any failed. Add `--fail-fast`
-to stop on the first error, or `--smoke --bootstrap 0` for a reduced pipeline check.
-Add `--dry-run` to inspect the commands without training or writing artifacts.
-
-Each run stores its own `checkpoints/<dataset>/` (weights and holdout), resolved
-`configs/`, `source.sha256`, logs, generated CSVs and evaluations. Earlier weights
-are preserved. Follow `artifacts/runs/latest/run.log` for stage progress and
-`artifacts/runs/latest/logs/<dataset>.log` for epochs; results accumulate in
-`artifacts/runs/latest/summary.md`.
-
-To regenerate and evaluate a saved run, use `--isolate-checkpoints --stage
-postprocess --out <run-directory>` with its original dataset selection. Use
-`--stage evaluate` to re-score existing samples. The runner uses archived configs
-and preserves training status, durations, logs and the original `run.env`;
-the new invocation is recorded in `last-invocation.env`.
-
-Numeric reports include exact-zero rates (divided by all rows) and observed-value
-99th percentiles. Aggregate scores are unchanged. Shoppers' quality gain is modest,
-tails still vary by seed, and strong dependencies remain underfit. These reviewed
-holdouts have now informed the recipe: use fresh seeds and an untouched split for
-an independent confirmation rather than calling a repeat an unbiased final test.

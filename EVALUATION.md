@@ -30,6 +30,14 @@ roughly 0.15% of its rows. An actual training-split reference collides on 100%.
 Evaluating against an unrelated real dataset is unaffected: the check looks for rows
 that *are* training rows, not for rows that are missing from the holdout.
 
+Where that file is depends on how the model was trained. `tabjepa-train --config
+configs/adult.yaml` writes it to the config's `output.directory`
+(`artifacts/adult/holdout.csv`, used in the examples here). `scripts/run_benchmarks.sh
+--isolate-checkpoints` writes it to
+`artifacts/runs/<timestamp>/checkpoints/<dataset>/holdout.csv` alongside that run's
+checkpoint, so a benchmark run's reference lives with the run rather than in a shared
+directory.
+
 ## Synthetic data
 
 ```bash
@@ -100,6 +108,33 @@ The evaluator builds mixed-type association matrices for both datasets:
 `association_fidelity` is one minus the mean absolute difference between the two
 matrices. The matrices and their column order are included in the JSON for diagnosis.
 
+**Read association retention instead of `association_fidelity`.** Most cells of the
+matrix carry no association in either dataset, so their mean is dominated by cells that
+are correctly near zero and cannot move: `association_fidelity` read 0.919 on two Adult
+runs whose individual pairs differed substantially. Retention is the mean share of each
+pair's real association that the candidate reproduces, over the pairs whose *real*
+association exceeds `0.2`, capped at one per pair so overshooting is not rewarded:
+
+```bash
+python3 scripts/association_retention.py --real artifacts/<run>/holdout.csv \
+  --generated outputs/adult-synthetic.csv --metadata metadata/adult.yaml --bootstrap 60
+```
+
+The script shares its measures with the evaluator (they agree to 3e-16) and bootstraps a
+band. At 20,000 generated rows, sampling noise is sd 0.5-0.6% and the 95% band is ±1.1%,
+so run-to-run retention differences above about 1.1 points are real *sampling* effects —
+but see the reproducibility caveat below before attributing them to a change.
+`scripts/run_benchmarks.sh` reports retention per dataset in `summary.md`.
+
+Because the threshold and the denominator both come from the real reference, retention is
+**biased downward by a small reference**, and the bias is large. Measured on Heart
+Disease, whose holdout is 45 rows: that reference declares 48 of 91 column pairs
+structured where the full 302-row dataset has 33, so 19 are spurious and nothing can
+reproduce them. A *perfect* generator — 20,000 rows resampled from the dataset's own
+training split — scores **0.724** retention against it, against 0.954 with a
+well-estimated reference. Compare retention only between datasets with comparable
+reference sizes; `summary.md` prints a `Ref rows` column for exactly this reason.
+
 ### Detection
 
 A cross-validated, regularized logistic classifier attempts to distinguish real rows
@@ -108,10 +143,22 @@ is balanced by sampling the same row count from each source.
 
 - ROC AUC near `0.5` means this detector cannot distinguish the datasets.
 - `detection_quality` maps chance performance to `1.0` and perfect separability to
-  `0.0`.
+  `0.0`, and is the term that enters `overall_quality`.
+- `roc_auc_boosted` is a gradient-boosted classifier fitted on the same folds and
+  features. It enters no aggregate and no selection score; it is reported because the
+  logistic detector is *linear* and therefore nearly blind to a lost interaction between
+  two columns or to an over-long tail. On run 20260918 california_housing read 0.5045 on
+  the logistic detector while its strongest correlations retained about 40%; the boosted
+  detector read 0.867. Treat the logistic number as the comparable one across model
+  versions and the boosted number as the honest one.
 
 This is a useful comparison between model versions, not proof that the distributions
 are identical. Use `--max-detection-rows` to control its runtime.
+
+Like retention, detection is biased by a small reference: the classifier is balanced to
+`min(real_rows, candidate_rows)` per class, and at 45 rows per class a perfect generator
+already scores about 0.53 with a spread of ±0.08 across subsamples. A single detection
+AUC on a small holdout carries an error bar wide enough to swamp most model differences.
 
 ### Downstream utility
 
@@ -165,3 +212,21 @@ For stable comparisons between model versions, keep the real holdout, random see
 row budget, and metadata fixed. Avoid evaluating against rows used to tune acceptance
 thresholds, and inspect important subgroups separately when aggregate scores can hide
 localized failures.
+
+## How much of a difference is real
+
+Evaluation noise and training noise are separate, and both matter:
+
+- **Sampling noise**, from drawing a finite candidate set: sd 0.5-0.6% on retention at
+  20,000 rows, bounded by `scripts/association_retention.py --bootstrap`.
+- **Training noise**, from a training run that is not bit-reproducible: measured on two
+  runs of identical source and configuration at the same seed, association retention
+  differed by 0.0 points on `magic_gamma` and `california_housing` (one discrete column
+  each, reproduced exactly epoch for epoch), 0.6 on `adult`, 5.6 on `online_shoppers`
+  and **9.1** on `bank_marketing` (9-10 discrete columns). Overall quality moved up to
+  0.023 and detection AUC up to 0.037 over the same pairs.
+
+The second is the larger effect on categorical-heavy datasets and it is not reduced by
+fixing the seed — see the reproducibility section of the README. Before attributing a
+change on those datasets to a configuration difference, reproduce it with two or three
+`--training-seed` replicates.
