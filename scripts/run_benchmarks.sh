@@ -675,8 +675,8 @@ lines = [
     "",
     "## Results",
     "",
-    "| Dataset | Status | Overall | Univariate | Assoc | Detect AUC | Utility | Constraints | Retention | Std ratio | Train |",
-    "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+    "| Dataset | Status | Overall | Univariate | Assoc | Detect AUC | Utility | Constraints | Retention | Std ratio | Ref rows | Train |",
+    "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
 ]
 for record in records:
     statuses = [record.get(f"{s}_status") for s in ("train", "sample", "evaluate")]
@@ -687,7 +687,7 @@ for record in records:
                   if record.get(f"{s}_status") not in ("ok", "skipped", "reused")]
         status = "FAILED: " + ",".join(failed)
     lines.append(
-        "| `{dataset}` | {status} | {overall} | {univ} | {assoc} | {auc} | {util} | {cons} | {ret} | {spread} | {train} |".format(
+        "| `{dataset}` | {status} | {overall} | {univ} | {assoc} | {auc} | {util} | {cons} | {ret} | {spread} | {refrows} | {train} |".format(
             dataset=record["dataset"], status=status,
             overall=fmt(record.get("overall")), univ=fmt(record.get("univariate")),
             assoc=fmt(record.get("associations")), auc=fmt(record.get("roc_auc")),
@@ -695,6 +695,7 @@ for record in records:
             cons=fmt(record.get("constraint_validity")),
             ret=record.get("retention") or "n/a",
             spread=fmt(record.get("worst_std_ratio"), "{:.2f}x"),
+            refrows=fmt(record.get("real_rows"), "{:,.0f}"),
             train=hms(record.get("train_seconds")),
         )
     )
@@ -708,7 +709,12 @@ lines += [
     "`Assoc` is known to hide, so read it first when comparing runs. `Std ratio` is the",
     "numeric column whose synthetic standard deviation is furthest from the real one",
     "(1.00x is faithful); `Univariate` is a quantile-space score and cannot see a tail",
-    "that is ten times too long, so check this column before trusting it.",
+    "that is ten times too long, so check this column before trusting it. `Ref rows` is",
+    "the size of the real holdout every other column is measured against -- read it with",
+    "`Retention` and `Detect AUC`, both of which are biased by a small reference. At 45",
+    "rows (heart_disease) a *perfect* generator scores only ~0.72 retention and ~0.53",
+    "detection AUC, because the reference declares 48 column pairs structured where the",
+    "full dataset has 33; treat those two columns as comparable only at similar Ref rows.",
     "",
 ]
 
