@@ -1067,6 +1067,46 @@ raw-versus-averaged flow comparison; no new architecture changes are enabled.
 
 ## Flow stability and training replicates (September 14)
 
+### Optional decoder moment objectives (September 21)
+
+The frozen-backbone flow stage now supports two independent, **experimental**
+sample-level losses. Both default to zero; existing configs and checkpoint sampling
+are unchanged. See [FLOW_MOMENT_REVIEW.md](FLOW_MOMENT_REVIEW.md) for measurements,
+the objective, limitations, and an ablation protocol.
+
+| Training setting | Default | Meaning |
+|---|---:|---|
+| `flow_sample_joint_weight` | `0.0` | Match decoder probability marginals and cross-column contingency tables. |
+| `flow_sample_readout_weight` | `0.0` | Match decoder readout means and full within-column second moments. |
+| `flow_sample_interval` | `32` | Apply the auxiliary gradient every N optimizer steps, starting at step zero. |
+| `flow_sample_steps` | `128` | Differentiable ODE steps; start with the same value used at inference. |
+| `flow_sample_rows` | `128` | Maximum generated rows per auxiliary update, capped at the current batch size. |
+| `flow_sample_reference_rows` | `2048` | Maximum training rows used once to fit the frozen oracle reference. |
+| `flow_sample_bins` | `16` | Equal-width encoded numeric bins for joint probabilities. |
+| `flow_sample_start_epoch` | `1` | First epoch eligible for auxiliary updates. |
+
+Weights must be finite and nonnegative. Rows, reference rows and bins must be at
+least two; other integer settings must be positive. A one-row final training batch
+skips the auxiliary update. The reported `sample_joint` and `sample_readout` losses
+are bias-corrected estimates and can be negative on individual batches.
+
+The weights apply **per auxiliary update**, with no interval multiplier. Increasing
+the interval reduces both cost and average auxiliary influence. The objectives run
+only in `train_flow`, not in representation or joint training. They use a frozen
+decoder copy and training-only reference latents; validation/test rows never define
+the objective. Generation is unconditional with zero refinement rounds, uses the
+configured Euler/Heun solver in eval mode, and checkpoints velocity activations.
+This increases training cost substantially when enabled, but adds no sampling cost
+or saved model parameters. A smaller integration budget should be validated against
+the deployed budget to avoid learning a correction specific to a coarse solver.
+
+For separate first ablations, try joint weight `1.0` with readout weight `0.0`, and
+readout weight `0.1` with joint weight `0.0`. These are starting points, not validated
+benchmark settings. Preserve the baseline model/normalization settings and select
+on sample quality. Use `--flow-from-checkpoint` with a distinct output directory to
+reuse the representation and split; that command initializes a **new flow**, so run
+a matching zero-weight control too.
+
 `training.flow_ema_decay` is 0.999 in the supplied full configs (0.99 in smoke). It must
 be in `[0, 1)`; 0 disables averaging. Raw and averaged flow weights compete and the winning
 ordinary flow weights are saved. This averages flow parameters, not encoder/decoder
