@@ -40,6 +40,7 @@ from tabjepa.evaluation import sample_fidelity_metrics
 from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.flow import ResidualFlow
 from tabjepa.models.model import TabJEPAFlowModel
+from tabjepa.models.sample_moments import DecoderMomentLoss
 from tabjepa.relationships import learn_relationship_matrix
 from tabjepa.schema import ValueState
 from tabjepa.synthesis import synthesize
@@ -809,6 +810,42 @@ def train_flow(
     quality_patience = int(config.get("flow_quality_patience", 0))
     if quality_patience < 0:
         raise ValueError("flow_quality_patience must be nonnegative")
+    sample_weights = {
+        name: float(config.get(f"flow_{name}_weight", 0.0))
+        for name in ("sample_joint", "sample_readout")
+    }
+    if any(not math.isfinite(weight) or weight < 0 for weight in sample_weights.values()):
+        raise ValueError("flow sample weights must be finite and nonnegative")
+    sample_objective = None
+    if any(sample_weights.values()):
+        sample_options = {
+            "interval": int(config.get("flow_sample_interval", 32)),
+            "steps": int(config.get("flow_sample_steps", 128)),
+            "rows": int(config.get("flow_sample_rows", 128)),
+            "reference_rows": int(config.get("flow_sample_reference_rows", 2048)),
+            "bins": int(config.get("flow_sample_bins", 16)),
+            "start_epoch": int(config.get("flow_sample_start_epoch", 1)),
+        }
+        for key, value in sample_options.items():
+            minimum = 2 if key in {"rows", "reference_rows", "bins"} else 1
+            if value < minimum:
+                raise ValueError(f"flow_sample_{key} must be >= {minimum}")
+        model.eval()
+        reference_targets = []
+        remaining = sample_options["reference_rows"]
+        with torch.no_grad():
+            for values, states in loader:
+                target = model.jepa.encode_target(values[:remaining].to(device),
+                                                  states[:remaining].to(device))
+                reference_targets.append(target)
+                remaining -= len(target)
+                if remaining <= 0:
+                    break
+        sample_objective = DecoderMomentLoss(
+            model.decoder, torch.cat(reference_targets), bins=sample_options["bins"],
+        )
+        del reference_targets
+        print(f"flow sample_objective weights={sample_weights} options={sample_options}")
     _calibrate_flow_residuals(model, loader, device)
     averaged = deepcopy(model.flow).eval().requires_grad_(False) if decay else None
     best_variant = "raw"
@@ -840,11 +877,13 @@ def train_flow(
     )
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
     sample_best = _BestWeights(model, 0) if quality else None
+    sample_step = 0
     for epoch in range(1, epochs + 1):
         # ``validate`` puts the whole model in eval mode; only the flow returns to
         # training mode, so the backbone stays deterministic across every epoch.
         model.flow.train()
         losses: list[float] = []
+        sample_losses: list[dict[str, float]] = []
         started = time.monotonic()
         for values, states in loader:
             values, states = values.to(device), states.to(device)
@@ -852,6 +891,33 @@ def train_flow(
             loss = model.flow_loss(values, states, target_mask, backbone_grad=False)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
+            if (sample_objective is not None
+                    and epoch >= sample_options["start_epoch"]
+                    and sample_step % sample_options["interval"] == 0
+                    and len(values) >= 2):
+                # Optimize the actual unconditional sampler, not a one-step
+                # denoising estimate (whose conditional mean is under-dispersed).
+                # Keep eval mode through backward: checkpoint recomputation must
+                # see the same dropout-free field as the forward integration.
+                model.flow.eval()
+                try:
+                    rows = min(len(values), sample_options["rows"])
+                    mask = torch.ones_like(states[:rows], dtype=torch.bool)
+                    with torch.no_grad():
+                        memory, padding, predicted, queries, _ = model._encode(
+                            values[:rows], states[:rows], mask,
+                        )
+                    generated = model.flow.integrate(
+                        predicted, queries, memory, padding, sample_options["steps"],
+                        checkpoint_velocity=True,
+                    )
+                    terms = sample_objective(generated)
+                    auxiliary = sum(sample_weights[name] * term for name, term in terms.items())
+                    auxiliary.backward()
+                    sample_losses.append({name: float(term.detach()) for name, term in terms.items()})
+                finally:
+                    model.flow.train()
+            sample_step += 1
             torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
             optimizer.step()
             if averaged is not None:
@@ -944,7 +1010,9 @@ def train_flow(
 
         _report_selection("flow", epoch, epochs, score, best, optimizer)
         _report_epoch(
-            "flow", epoch, epochs, started, {"flow": float(np.mean(losses))}, metrics
+            "flow", epoch, epochs, started,
+            {"flow": float(np.mean(losses)), **(_average(sample_losses) if sample_losses else {})},
+            metrics,
         )
         # Under quality selection ``exhausted`` is the quality patience; under loss
         # selection it is the loss patience. Either stops the stage outright on the
@@ -1416,7 +1484,11 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
             raise ValueError(f"flow-only training cannot change model.{key}")
     data = config["data"]
     metadata = load_metadata(project_path(data["metadata_path"], config))
-    if metadata.schema.to_dict() != preprocessor.schema.to_dict():
+    current_schema, saved_schema = metadata.schema.to_dict(), preprocessor.schema.to_dict()
+    for schema in (current_schema, saved_schema):
+        schema["metadata"] = dict(schema["metadata"])
+        schema["metadata"].pop("metadata_path", None)
+    if current_schema != saved_schema:
         raise ValueError("metadata must match the checkpoint schema")
     csv_path = project_path(data["csv_path"], config)
     frame = load_csv_dataset(csv_path, metadata)

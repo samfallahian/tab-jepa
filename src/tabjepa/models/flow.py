@@ -6,6 +6,7 @@ import math
 
 import torch
 from torch import nn
+from torch.utils.checkpoint import checkpoint
 
 from tabjepa.device import random_normal
 from tabjepa.models.initialization import initialize_transformer_layers
@@ -75,9 +76,9 @@ class ResidualFlow(nn.Module):
         # 57.0 -> 15.9, 53.4 -> 25.7, with the flow's best epoch at 20-70 of 200-250
         # rather than 360-460, while ``oracle_assoc_retention`` (0.91-0.98) and
         # ``oracle_std_ratio`` (~1.00) confirmed the representation and decoder were
-        # untouched. Per-dimension scaling leaves the normalized residual full-rank and
-        # well conditioned (fitted scales 0.039-2.19, almost all clear of the floor),
-        # which is why it works.
+        # untouched. Per-dimension scaling preserves rank and correlated directions;
+        # it does not make a low-rank residual full-rank or guarantee conditioning.
+        # Its better benchmark results are empirical, not evidence of full rank.
         #
         # ``set_residual_covariance`` now refuses a spectrum this degenerate. A
         # defensible version of this idea would have to model the low-rank structure
@@ -332,8 +333,39 @@ class ResidualFlow(nn.Module):
         generator: torch.Generator | None = None,
         target_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        return self.integrate(
+            predicted, queries, memory, memory_padding, steps, generator, target_mask,
+            record_dispersion=True,
+        )
+
+    def integrate(
+        self,
+        predicted: torch.Tensor,
+        queries: torch.Tensor,
+        memory: torch.Tensor,
+        memory_padding: torch.Tensor,
+        steps: int,
+        generator: torch.Generator | None = None,
+        target_mask: torch.Tensor | None = None,
+        *,
+        checkpoint_velocity: bool = False,
+        record_dispersion: bool = False,
+    ) -> torch.Tensor:
+        """The sampling ODE, optionally differentiable for sample-level losses.
+
+        Checkpoint velocity evaluations to avoid retaining every transformer's
+        activations. Callers training through this path must use eval mode, just
+        as inference does; eval mode does not disable parameter gradients.
+        """
         if steps <= 0:
             raise ValueError("steps must be positive")
+
+        def field(residual, time):
+            args = (residual, time, predicted, queries, memory, memory_padding)
+            if checkpoint_velocity and torch.is_grad_enabled():
+                return checkpoint(self.velocity, *args, use_reentrant=False)
+            return self.velocity(*args)
+
         active = (
             torch.ones_like(predicted[..., 0], dtype=torch.bool)
             if target_mask is None else target_mask
@@ -349,23 +381,14 @@ class ResidualFlow(nn.Module):
                 device=predicted.device,
                 dtype=predicted.dtype,
             )
-            velocity = self.velocity(
-                residual,
-                time,
-                predicted,
-                queries,
-                memory,
-                memory_padding,
-            ).masked_fill(~active, 0.0)
+            velocity = field(residual, time).masked_fill(~active, 0.0)
             proposal = residual + step_size * velocity
             if self.solver == "heun":
-                next_velocity = self.velocity(
-                    proposal, time + step_size, predicted, queries, memory, memory_padding
-                ).masked_fill(~active, 0.0)
+                next_velocity = field(proposal, time + step_size).masked_fill(~active, 0.0)
                 residual = residual + 0.5 * step_size * (velocity + next_velocity)
             else:
                 residual = proposal
-        if bool(active.all()):
+        if record_dispersion and predicted.shape[0] > 1 and bool(active.all()):
             self.sample_dispersion_log.append(float(residual.float().std(dim=0).mean()))
         generated = predicted + self.denormalize(residual)
         return torch.where(active, generated, predicted)
