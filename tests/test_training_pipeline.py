@@ -887,8 +887,9 @@ def test_independent_initialization_preserves_exact_ema_copy(
         torch.testing.assert_close(online, target, rtol=0, atol=0)
 
 
+@pytest.mark.parametrize("sample_moments", [False, True])
 def test_flow_only_reuses_representation_and_split(
-    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata, tmp_path,
+    adult_frame: pd.DataFrame, adult_metadata: DatasetMetadata, tmp_path, sample_moments,
 ) -> None:
     from tabjepa.checkpoint import save_checkpoint
     from tabjepa.config import load_config
@@ -901,6 +902,12 @@ def test_flow_only_reuses_representation_and_split(
     config['device'] = 'cpu'
     config['model'] = _model_config()
     config['training'].update(flow_epochs=1, association_rows=0, flow_selection='loss', flow_ema_decay=0., seed=123)
+    if sample_moments:
+        config['training'].update(
+            flow_sample_joint_weight=1., flow_sample_readout_weight=0.1,
+            flow_sample_steps=2, flow_sample_rows=4, flow_sample_reference_rows=5,
+            flow_sample_interval=1,
+        )
     config['output']['directory'] = str(tmp_path / 'candidate')
     indices = {'train_indices': [0, 1, 2, 3, 4], 'validation_indices': [5, 6],
                'test_indices': [7], 'source_rows': len(adult_frame), 'seed': 17}
@@ -908,6 +915,11 @@ def test_flow_only_reuses_representation_and_split(
     rel = np.eye(len(prep.schema.features), dtype=np.float32)
     model = TabJEPAFlowModel(prep.schema, prep, torch.from_numpy(rel), config['model'])
     source = save_checkpoint(tmp_path / 'original.pt', model, prep, rel, config, split=indices)
+    # A checkpoint copied from the training server has a different metadata path,
+    # although its feature/constraint schema is identical.
+    payload = torch.load(source, weights_only=False)
+    payload['preprocessor']['schema']['metadata']['metadata_path'] = '/training-host/adult.yaml'
+    torch.save(payload, source)
     initial = {name: tensor.clone() for name, tensor in model.state_dict().items()}
     config['model'] = {**config['model'], 'flow_layers': 2,
                        'flow_normalize_residuals': True}
