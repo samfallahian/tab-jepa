@@ -6,7 +6,6 @@ import math
 
 import torch
 from torch import nn
-from torch.utils.checkpoint import checkpoint
 
 from tabjepa.device import random_normal
 from tabjepa.models.initialization import initialize_transformer_layers
@@ -333,38 +332,11 @@ class ResidualFlow(nn.Module):
         generator: torch.Generator | None = None,
         target_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        return self.integrate(
-            predicted, queries, memory, memory_padding, steps, generator, target_mask,
-            record_dispersion=True,
-        )
-
-    def integrate(
-        self,
-        predicted: torch.Tensor,
-        queries: torch.Tensor,
-        memory: torch.Tensor,
-        memory_padding: torch.Tensor,
-        steps: int,
-        generator: torch.Generator | None = None,
-        target_mask: torch.Tensor | None = None,
-        *,
-        checkpoint_velocity: bool = False,
-        record_dispersion: bool = False,
-    ) -> torch.Tensor:
-        """The sampling ODE, optionally differentiable for sample-level losses.
-
-        Checkpoint velocity evaluations to avoid retaining every transformer's
-        activations. Callers training through this path must use eval mode, just
-        as inference does; eval mode does not disable parameter gradients.
-        """
         if steps <= 0:
             raise ValueError("steps must be positive")
 
         def field(residual, time):
-            args = (residual, time, predicted, queries, memory, memory_padding)
-            if checkpoint_velocity and torch.is_grad_enabled():
-                return checkpoint(self.velocity, *args, use_reentrant=False)
-            return self.velocity(*args)
+            return self.velocity(residual, time, predicted, queries, memory, memory_padding)
 
         active = (
             torch.ones_like(predicted[..., 0], dtype=torch.bool)
@@ -388,7 +360,7 @@ class ResidualFlow(nn.Module):
                 residual = residual + 0.5 * step_size * (velocity + next_velocity)
             else:
                 residual = proposal
-        if record_dispersion and predicted.shape[0] > 1 and bool(active.all()):
+        if predicted.shape[0] > 1 and bool(active.all()):
             self.sample_dispersion_log.append(float(residual.float().std(dim=0).mean()))
         generated = predicted + self.denormalize(residual)
         return torch.where(active, generated, predicted)
