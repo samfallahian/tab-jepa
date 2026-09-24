@@ -344,6 +344,9 @@ tabjepa-train --config configs/bank_marketing.yaml
 
 ### Running the whole set unattended
 
+The September 23 auxiliary-loss experiments are closed; the baseline is retained.
+See [the final review](FINAL_MODEL_REVIEW.md) and [final server commands](configs/README.md).
+
 [`scripts/run_benchmarks.sh`](scripts/run_benchmarks.sh) trains, samples from, and
 evaluates every dataset in sequence, and is built to be started and left alone:
 
@@ -574,8 +577,8 @@ the new invocation is recorded in `last-invocation.env`.
 - **The holdouts have informed the recipe.** They are no longer untouched test data. An
   independent confirmation needs fresh splits and seeds, not a repeat of these runs.
 - **`heart_disease` is a stress test, not a target.** At 212 training rows and a 45-row
-  reference its metrics are mostly measurement noise;
-  `configs/heart_disease-small.yaml` is an untested capacity candidate for it.
+  reference its metrics are mostly measurement noise. Its untested capacity
+  candidate was archived; use the standard or smoke config.
 
 ## Dataset attribution
 
