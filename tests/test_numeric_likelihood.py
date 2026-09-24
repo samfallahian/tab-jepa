@@ -334,7 +334,7 @@ def test_reflecting_the_boundary_removes_the_edge_pile_truncation_creates():
     Truth is uniform on the encoded axis; the decoder's component mean is the truth
     plus the flow's per-cell error (sigma 0.05, between Adult's ~0.04 and creditcard's
     ~0.1) with a sharp scale. Truncating a component pushed past an edge piles it on
-    the edge: the outer 1/256 bins end up with several times their real mass and the
+    the edge: the outer 1/256 bins are overpopulated and the
     shoulders lose the same mass. Folding it back is exact for a uniform marginal --
     the outer-bin ratio returns to one and so does the shoulder.
     """
@@ -357,7 +357,25 @@ def test_reflecting_the_boundary_removes_the_edge_pile_truncation_creates():
         )
     truncate_outer, truncate_shoulder = ratios["truncate"]
     reflect_outer, reflect_shoulder = ratios["reflect"]
-    assert truncate_outer > 2.5 and truncate_shoulder < 0.95
+    # Check the current stable sampler against the truncated logistic's exact
+    # interval mass. The old >2.5 assertion predated log-space sampling and counted
+    # its saturated-CDF roundoff pile as well as genuine truncation bias.
+    head = _shifted_head("truncate")
+    with torch.no_grad():
+        _, mu, log_scale = head.distribution_parameters(means[:, None])
+        mu, scale = mu.double().squeeze(-1), log_scale.double().exp().squeeze(-1)
+
+        def log_mass(low, high):
+            lower, upper = (low - mu) / scale, (high - mu) / scale
+            return (torch.nn.functional.logsigmoid(upper)
+                    + torch.nn.functional.logsigmoid(-lower)
+                    + torch.log(-torch.expm1(lower - upper)))
+
+        support = log_mass(-1., 1.)
+        expected_outer = ((log_mass(-1., -outer) - support).exp()
+                          + (log_mass(outer, 1.) - support).exp()).mean() / real_outer
+    assert truncate_outer == pytest.approx(float(expected_outer), rel=0.06)
+    assert truncate_outer > 1.5 and truncate_shoulder < 0.99
     assert reflect_outer == pytest.approx(1.0, abs=0.08)
     assert reflect_shoulder == pytest.approx(1.0, abs=0.05)
 
