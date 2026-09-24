@@ -265,51 +265,6 @@ class MixtureLogisticHead(nn.Module):
             return logits, means, log_scales, raw[..., -1]
         return logits, means, log_scales
 
-    def bin_probabilities(
-        self, hidden: torch.Tensor, zero_value: float, bins: int = 16,
-    ) -> torch.Tensor:
-        """Differentiable probabilities of equal-width *encoded* sampling bins.
-
-        Integrate the sampling distribution, including reflection and the zero
-        atom. These are independent of the likelihood's quantile/precision bins
-        and describe values before inverse preprocessing, rounding and repair.
-        """
-        if bins < 2:
-            raise ValueError("bins must be at least two")
-        parameters = self.distribution_parameters(hidden)
-        logits, means, log_scales = parameters[:3]
-        means, inverse_scale = means[:, None, :], torch.exp(-log_scales[:, None, :])
-        edges = torch.linspace(-1, 1, bins + 1, device=hidden.device, dtype=hidden.dtype)
-        lower, upper = edges[:-1, None], edges[1:, None]
-
-        def mass(low, high):
-            return self._log_sigmoid_difference(
-                (high - means) * inverse_scale, (low - means) * inverse_scale,
-                gap=(high - low) * inverse_scale,
-            )
-
-        log_mass = mass(lower, upper)
-        span = 1.0
-        if self.boundary == "reflect":
-            span = self.REFLECTION_RANGE
-            log_mass = torch.logsumexp(torch.stack((
-                log_mass, mass(2 - upper, 2 - lower), mass(-2 - upper, -2 - lower),
-            )), dim=0)
-        support = self._log_sigmoid_difference(
-            (span - means) * inverse_scale, (-span - means) * inverse_scale,
-        )
-        probabilities = torch.sum(
-            (log_mass - support).exp() * logits.softmax(-1)[:, None, :], dim=-1,
-        )
-        if self.zero_inflated:
-            atom = max(0, min(bins - 1, int((zero_value + 1) * bins / 2)))
-            atom_mass = F.one_hot(
-                torch.tensor(atom, device=hidden.device), num_classes=bins,
-            ).to(hidden.dtype)
-            zero_probability = parameters[3].sigmoid().unsqueeze(-1)
-            probabilities = (1 - zero_probability) * probabilities + zero_probability * atom_mass
-        return probabilities
-
     def negative_log_likelihood(
         self,
         hidden: torch.Tensor,
