@@ -38,9 +38,9 @@ from tabjepa.device import (
 )
 from tabjepa.evaluation import sample_fidelity_metrics
 from tabjepa.masking import MaskingConfig, MaskSampler
+from tabjepa.models.decoders import HeterogeneousDecoder
 from tabjepa.models.flow import ResidualFlow
 from tabjepa.models.model import TabJEPAFlowModel
-from tabjepa.models.sample_moments import DecoderMomentLoss
 from tabjepa.relationships import learn_relationship_matrix
 from tabjepa.schema import ValueState
 from tabjepa.synthesis import synthesize
@@ -235,8 +235,11 @@ def _build_association_reference(
     encoded = preprocessor.transform(validation_frame)
     numeric_columns: list[int] = []
     encoded_std: list[float] = []
+    reconstructed = HeterogeneousDecoder._reconstructed_columns(preprocessor.schema, preprocessor)
     for index, feature in enumerate(preprocessor.schema.features):
-        if not feature.is_numeric:
+        # These cells are zero placeholders until inverse preprocessing rebuilds
+        # them. Counting them manufactured ~0.096 spread on Adult (education-num).
+        if not feature.is_numeric or index in reconstructed:
             continue
         observed = encoded.states[:, index] == int(ValueState.OBSERVED)
         if observed.sum() < 2:
@@ -764,6 +767,14 @@ def _update_flow_average(averaged: ResidualFlow, current: ResidualFlow, decay: f
         target.copy_(source)
 
 
+def _validate_flow_options(config: dict) -> None:
+    retired = sorted(key for key in config
+                     if key.startswith('flow_sample_') or key == 'flow_save_final_candidates')
+    if retired:
+        raise ValueError('Retired experimental flow options: ' + ', '.join(retired)
+                         + '. Use the final dataset configs; see configs/README.md.')
+
+
 def train_flow(
     model: TabJEPAFlowModel,
     loader: DataLoader,
@@ -771,7 +782,9 @@ def train_flow(
     device: torch.device,
     config: dict,
     validation: ValidationSet,
+    *, preserve_flow: bool = False,
 ) -> None:
+    _validate_flow_options(config)
     epochs = int(config["flow_epochs"])
     if epochs <= 0:
         return
@@ -810,43 +823,8 @@ def train_flow(
     quality_patience = int(config.get("flow_quality_patience", 0))
     if quality_patience < 0:
         raise ValueError("flow_quality_patience must be nonnegative")
-    sample_weights = {
-        name: float(config.get(f"flow_{name}_weight", 0.0))
-        for name in ("sample_joint", "sample_readout")
-    }
-    if any(not math.isfinite(weight) or weight < 0 for weight in sample_weights.values()):
-        raise ValueError("flow sample weights must be finite and nonnegative")
-    sample_objective = None
-    if any(sample_weights.values()):
-        sample_options = {
-            "interval": int(config.get("flow_sample_interval", 32)),
-            "steps": int(config.get("flow_sample_steps", 128)),
-            "rows": int(config.get("flow_sample_rows", 128)),
-            "reference_rows": int(config.get("flow_sample_reference_rows", 2048)),
-            "bins": int(config.get("flow_sample_bins", 16)),
-            "start_epoch": int(config.get("flow_sample_start_epoch", 1)),
-        }
-        for key, value in sample_options.items():
-            minimum = 2 if key in {"rows", "reference_rows", "bins"} else 1
-            if value < minimum:
-                raise ValueError(f"flow_sample_{key} must be >= {minimum}")
-        model.eval()
-        reference_targets = []
-        remaining = sample_options["reference_rows"]
-        with torch.no_grad():
-            for values, states in loader:
-                target = model.jepa.encode_target(values[:remaining].to(device),
-                                                  states[:remaining].to(device))
-                reference_targets.append(target)
-                remaining -= len(target)
-                if remaining <= 0:
-                    break
-        sample_objective = DecoderMomentLoss(
-            model.decoder, torch.cat(reference_targets), bins=sample_options["bins"],
-        )
-        del reference_targets
-        print(f"flow sample_objective weights={sample_weights} options={sample_options}")
-    _calibrate_flow_residuals(model, loader, device)
+    if not preserve_flow:
+        _calibrate_flow_residuals(model, loader, device)
     averaged = deepcopy(model.flow).eval().requires_grad_(False) if decay else None
     best_variant = "raw"
     stale_quality_evaluations = 0
@@ -877,13 +855,25 @@ def train_flow(
     )
     best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
     sample_best = _BestWeights(model, 0) if quality else None
-    sample_step = 0
+    if preserve_flow:
+        # A short continuation must earn its place against the incoming weights.
+        # Preserve calibration too: changing it would change the starting sampler.
+        initial = validate(model, validation, device, sample_associations=quality,
+                           oracle=frozen_oracle)
+        initial_loss = initial["flow"] + initial["flow_uncond"]
+        if not quality:
+            initial_loss += _association_term(initial, config)
+        best.update(initial_loss, 0)
+        initial_score = initial_loss
+        if sample_best is not None:
+            initial_score = _sample_quality_score(initial)
+            sample_best.update(initial_score, 0)
+        print(f"flow initial epoch=0 score={initial_score:.6f} " + _format_metrics(initial))
     for epoch in range(1, epochs + 1):
         # ``validate`` puts the whole model in eval mode; only the flow returns to
         # training mode, so the backbone stays deterministic across every epoch.
         model.flow.train()
         losses: list[float] = []
-        sample_losses: list[dict[str, float]] = []
         started = time.monotonic()
         for values, states in loader:
             values, states = values.to(device), states.to(device)
@@ -891,40 +881,15 @@ def train_flow(
             loss = model.flow_loss(values, states, target_mask, backbone_grad=False)
             optimizer.zero_grad(set_to_none=True)
             loss.backward()
-            if (sample_objective is not None
-                    and epoch >= sample_options["start_epoch"]
-                    and sample_step % sample_options["interval"] == 0
-                    and len(values) >= 2):
-                # Optimize the actual unconditional sampler, not a one-step
-                # denoising estimate (whose conditional mean is under-dispersed).
-                # Keep eval mode through backward: checkpoint recomputation must
-                # see the same dropout-free field as the forward integration.
-                model.flow.eval()
-                try:
-                    rows = min(len(values), sample_options["rows"])
-                    mask = torch.ones_like(states[:rows], dtype=torch.bool)
-                    with torch.no_grad():
-                        memory, padding, predicted, queries, _ = model._encode(
-                            values[:rows], states[:rows], mask,
-                        )
-                    generated = model.flow.integrate(
-                        predicted, queries, memory, padding, sample_options["steps"],
-                        checkpoint_velocity=True,
-                    )
-                    terms = sample_objective(generated)
-                    auxiliary = sum(sample_weights[name] * term for name, term in terms.items())
-                    auxiliary.backward()
-                    sample_losses.append({name: float(term.detach()) for name, term in terms.items()})
-                finally:
-                    model.flow.train()
-            sample_step += 1
             torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
             optimizer.step()
             if averaged is not None:
                 _update_flow_average(averaged, model.flow, decay)
             schedule.step()
             losses.append(float(loss.detach().cpu()))
-        sample_now = not quality or epoch == 1 or epoch % interval == 0 or epoch == epochs
+        sample_now = validation.association is not None and (
+            not quality or epoch == 1 or epoch % interval == 0 or epoch == epochs
+        )
         metrics = validate(
             model, validation, device, sample_associations=sample_now, oracle=frozen_oracle,
         )
@@ -1011,7 +976,7 @@ def train_flow(
         _report_selection("flow", epoch, epochs, score, best, optimizer)
         _report_epoch(
             "flow", epoch, epochs, started,
-            {"flow": float(np.mean(losses)), **(_average(sample_losses) if sample_losses else {})},
+            {"flow": float(np.mean(losses))},
             metrics,
         )
         # Under quality selection ``exhausted`` is the quality patience; under loss
@@ -1305,6 +1270,10 @@ def validate(
 
 
 def run(config: dict) -> Path:
+    _validate_flow_options(config["training"])
+    if config["training"].get("flow_initialization", "fresh") != "fresh":
+        raise ValueError("flow_initialization: checkpoint requires --flow-from-checkpoint "
+                         "or flow_source_checkpoint")
     seed = int(config.get("seed", 17))
     training_seed = int(config["training"].get("seed", seed))
     seed_everything(training_seed)
@@ -1453,6 +1422,11 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     Requires the original, unchanged CSV: older checkpoints store row indices
     and row counts, but no source-content hash. Test rows are only exported.
     """
+    _validate_flow_options(config["training"])
+    initialization = str(config["training"].get("flow_initialization", "fresh"))
+    if initialization not in {"fresh", "checkpoint"}:
+        raise ValueError("flow_initialization must be 'fresh' or 'checkpoint'")
+    preserve_flow = initialization == "checkpoint"
     source = Path(checkpoint).expanduser().resolve()
     output_directory = project_path(config["output"]["directory"], config)
     destination = output_directory / config["output"]["checkpoint_name"]
@@ -1478,6 +1452,8 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     }
     model_config = deepcopy(saved_config["model"])
     for key, value in config["model"].items():
+        if preserve_flow and value != model_config.get(key):
+            raise ValueError(f"checkpoint flow initialization cannot change model.{key}")
         if key in flow_keys:
             model_config[key] = value
         elif value != model_config.get(key):
@@ -1527,15 +1503,18 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     validation = _build_validation_set(validation_loader, mask_sampler, seed, reference)
     # Reset initialization and subsequent draws independently of checkpoint loading.
     seed_everything(training_seed)
-    model.flow = ResidualFlow(model_config).to(device)
+    if not preserve_flow:
+        model.flow = ResidualFlow(model_config).to(device)
     print(f"flow_only source={source} device={device} "
+          f"initialization={initialization} "
           f"train_rows={len(train_frame)} validation_rows={len(validation_frame)} "
           f"flow_epochs={training['flow_epochs']}")
-    train_flow(model, train_loader, mask_sampler, device, training, validation)
     output_directory.mkdir(parents=True, exist_ok=True)
     holdout_path = output_directory / "holdout.csv"
     test_frame.to_csv(holdout_path, index=False)
     updated_split = {**split, "holdout_csv": str(holdout_path), "source_csv": str(csv_path)}
+    train_flow(model, train_loader, mask_sampler, device, training, validation,
+               preserve_flow=preserve_flow)
     save_checkpoint(destination, model, preprocessor, relationship, output_config, updated_split)
     print(f"checkpoint={destination}")
     return destination
