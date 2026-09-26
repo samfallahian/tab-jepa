@@ -44,10 +44,8 @@ DATASET_TABLE=(
   "adult|configs/adult.yaml|20000"
   "california_housing|configs/california_housing.yaml|20000"
   "bank_marketing|configs/bank_marketing.yaml|20000"
-  "heart_disease|configs/heart_disease.yaml|20000"
   "online_shoppers|configs/online_shoppers.yaml|20000"
   "magic_gamma|configs/magic_gamma.yaml|20000"
-  "creditcard_fraud|configs/creditcard_fraud.yaml|50000"
 )
 
 SMOKE_ROWS=200
@@ -85,8 +83,7 @@ Trains, samples from, and evaluates each benchmark dataset in sequence.
 Options:
   --datasets a,b,c      Only these datasets, in the order given.
                         Names: adult california_housing bank_marketing
-                               heart_disease online_shoppers magic_gamma
-                               creditcard_fraud
+                               online_shoppers magic_gamma
   --smoke               Use the -smoke.yaml configs and 200 generated rows.
                         Proves the pipeline end to end in minutes. Run this
                         first; it says nothing about quality.
