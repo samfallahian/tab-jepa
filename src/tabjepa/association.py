@@ -1,19 +1,4 @@
-"""Mixed-type association measures, and the two summaries built on them.
-
-These were private to ``evaluation.py`` and got copied into a script the moment a
-second consumer needed them. There are now three: the evaluation report, the retention
-script, and the per-epoch training diagnostic. This module is the single
-implementation, and it deliberately depends on nothing beyond numpy and pandas so the
-training loop and a standalone script can both use it without pulling in scikit-learn.
-
-Which measure applies depends on the pair of column types, and the choice matters when
-reading the numbers: the *same* dependence scores differently on differently-typed
-columns. On Adult, ``education-num x occupation`` reads 0.590 as a correlation ratio
-while ``education x occupation`` reads 0.196 as Cramér's V, and ``age x education-num``
-reads 0.032 as an absolute Pearson correlation against 0.257 for ``age x education``.
-Retention is a ratio against the real value, so a pair's denominator depends on how its
-columns are typed.
-"""
+""" """
 
 from __future__ import annotations
 
@@ -36,15 +21,23 @@ def compress_categories(series: pd.Series, max_categories: int = MAX_CATEGORIES)
     return values.where(values.isin(retained), "<OTHER>")
 
 
-def absolute_pearson(left: pd.Series, right: pd.Series) -> float:
+def absolute_pearson(left: pd.Series, right: pd.Series, bias_corrected: bool = False) -> float:
     valid = left.notna() & right.notna()
-    if int(valid.sum()) < 2:
+    count = int(valid.sum())
+    if count < 2:
         return 0.0
     first = left[valid].to_numpy(dtype=np.float64)
     second = right[valid].to_numpy(dtype=np.float64)
     if np.std(first) == 0 or np.std(second) == 0:
         return 0.0
-    return float(abs(np.corrcoef(first, second)[0, 1]))
+    value = float(abs(np.corrcoef(first, second)[0, 1]))
+    if not bias_corrected:
+        return value
+    if count < 3:
+        return 0.0
+    # Adjusted r-squared: E[r^2] = 1/(n-1) under independence maps to ~0.
+    adjusted = 1.0 - (1.0 - value**2) * (count - 1) / (count - 2)
+    return float(np.sqrt(max(0.0, adjusted)))
 
 
 def cramers_v(left: pd.Series, right: pd.Series) -> float:
@@ -66,11 +59,19 @@ def cramers_v(left: pd.Series, right: pd.Series) -> float:
     return float(np.sqrt(corrected_phi / denominator)) if denominator > 0 else 0.0
 
 
-def correlation_ratio(categories: pd.Series, values: pd.Series) -> float:
-    """Between-group share of variance for a categorical against a numeric column."""
+def correlation_ratio(
+    categories: pd.Series, values: pd.Series, bias_corrected: bool = False
+) -> float:
+    """Between-group share of variance for a categorical against a numeric column.
+
+    With ``bias_corrected`` the between-group sum of squares is reduced by its
+    expectation under independence, (k-1) times the within-group mean square
+    (epsilon-squared), so the result no longer grows with the number of groups per row.
+    """
 
     valid = categories.notna() & values.notna()
-    if int(valid.sum()) < 2:
+    count = int(valid.sum())
+    if count < 2:
         return 0.0
     groups = compress_categories(categories[valid]).reset_index(drop=True)
     numeric = values[valid].astype(float).reset_index(drop=True)
@@ -84,11 +85,24 @@ def correlation_ratio(categories: pd.Series, values: pd.Series) -> float:
     sizes = grouped.size().to_numpy(dtype=np.float64)
     means = grouped.mean().to_numpy(dtype=np.float64)
     numerator = float(np.sum(sizes * (means - mean) ** 2))
-    return float(np.sqrt(numerator / denominator))
+    if not bias_corrected:
+        return float(np.sqrt(numerator / denominator))
+    groups_count = len(sizes)
+    if count <= groups_count:
+        return 0.0
+    within_mean_square = (denominator - numerator) / (count - groups_count)
+    corrected = (numerator - (groups_count - 1) * within_mean_square) / denominator
+    return float(np.sqrt(max(0.0, corrected)))
 
 
-def association_matrix(frame: pd.DataFrame, schema: DatasetSchema) -> np.ndarray:
-    """Symmetric pairwise association matrix in schema column order."""
+def association_matrix(
+    frame: pd.DataFrame, schema: DatasetSchema, bias_corrected: bool = False
+) -> np.ndarray:
+    """Symmetric pairwise association matrix in schema column order.
+
+    ``bias_corrected`` applies the small-sample corrections described in the module
+    docstring to the correlation ratio and |Pearson|; Cramér's V is always corrected.
+    """
 
     features = schema.features
     count = len(features)
@@ -99,13 +113,13 @@ def association_matrix(frame: pd.DataFrame, schema: DatasetSchema) -> np.ndarray
             left = frame[left_feature.name]
             right = frame[right_feature.name]
             if left_feature.is_numeric and right_feature.is_numeric:
-                value = absolute_pearson(left, right)
+                value = absolute_pearson(left, right, bias_corrected)
             elif not left_feature.is_numeric and not right_feature.is_numeric:
                 value = cramers_v(left, right)
             elif left_feature.is_numeric:
-                value = correlation_ratio(right, left)
+                value = correlation_ratio(right, left, bias_corrected)
             else:
-                value = correlation_ratio(left, right)
+                value = correlation_ratio(left, right, bias_corrected)
             matrix[left_index, right_index] = value
             matrix[right_index, left_index] = value
     return matrix

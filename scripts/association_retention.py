@@ -64,16 +64,28 @@ def main() -> None:
         help="Resamples of the generated rows used for the noise band; 0 disables",
     )
     parser.add_argument(
+        "--bias-corrected",
+        action="store_true",
+        help=(
+            "Use the small-sample corrected correlation ratio and |Pearson| (see "
+            "tabjepa.association). Needed when the real file is small and has a "
+            "high-cardinality column."
+        ),
+    )
+    parser.add_argument(
         "--verify",
         help="Evaluation JSON to check this implementation against",
     )
     arguments = parser.parse_args()
+    corrected = arguments.bias_corrected
+    if arguments.verify and corrected:
+        parser.error("--verify compares against the report, which is uncorrected")
 
     schema = load_metadata(arguments.metadata).schema
     real = pd.read_csv(arguments.real)
     generated = pd.read_csv(arguments.generated)
-    real_matrix = association_matrix(sampled(real, arguments.seed), schema)
-    candidate_matrix = association_matrix(sampled(generated, arguments.seed), schema)
+    real_matrix = association_matrix(sampled(real, arguments.seed), schema, corrected)
+    candidate_matrix = association_matrix(sampled(generated, arguments.seed), schema, corrected)
 
     if arguments.verify:
         report = json.loads(Path(arguments.verify).read_text())
@@ -91,6 +103,7 @@ def main() -> None:
     print(
         f"retention={overall:.1%} assoc_error={error:.4f} over {len(pairs)} pairs with "
         f"real association above {arguments.threshold}"
+        + (" (bias-corrected measures)" if corrected else "")
     )
     print(
         "assoc_error is the quantity training reports per epoch and can select on; it is "
@@ -115,7 +128,7 @@ def main() -> None:
             draws.append(
                 retention(
                     real_matrix,
-                    association_matrix(sampled(resampled, arguments.seed), schema),
+                    association_matrix(sampled(resampled, arguments.seed), schema, corrected),
                     pairs,
                 )
             )

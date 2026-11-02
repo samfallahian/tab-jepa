@@ -233,3 +233,31 @@ def test_prevalence_survives_class_collapse_and_handles_absent_reference_class(
     assert introduced['status'] == 'skipped'
     assert introduced['target_prevalence']['yes']['real_rate'] == 0
     assert introduced['target_prevalence']['yes']['candidate_to_real_ratio'] is None
+
+
+def test_imputation_scoring_compares_int_coded_discrete_values_canonically() -> None:
+    """ """
+
+    from tabjepa.evaluation import _evaluate_imputation, _normalize_frame
+
+    schema = DatasetSchema(
+        name="toy",
+        features=(
+            FeatureSpec(name="ded", kind=FeatureKind.ORDINAL, categories=("500", "1000")),
+            FeatureSpec(name="x", kind=FeatureKind.CONTINUOUS),
+        ),
+        constraints=(),
+    )
+    real = pd.DataFrame({"ded": [1000, 500, 1000], "x": [1.0, 2.0, 3.0]})
+    incomplete = pd.DataFrame({"ded": [1000.0, np.nan, 1000.0], "x": [1.0, 2.0, np.nan]})
+    candidate = pd.DataFrame({"ded": [1000.0, 500.0, 1000.0], "x": [1.0, 2.0, 2.5]})
+
+    def normalized(frame: pd.DataFrame) -> pd.DataFrame:
+        return _normalize_frame(frame, schema, "frame")
+
+    report = _evaluate_imputation(
+        normalized(real), normalized(candidate), normalized(incomplete), schema
+    )
+
+    assert report["mean_categorical_accuracy"] == 1.0
+    assert report["altered_observed_cells"] == 0

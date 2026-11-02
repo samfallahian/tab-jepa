@@ -417,6 +417,74 @@ def _validation_pieces(
     return model, _build_validation_set(loader, sampler, seed=5, association=reference)
 
 
+def test_association_sample_rows_lifts_the_validation_cap(adult_frame, adult_metadata):
+    """ """
+
+    from tabjepa.association import association_matrix
+
+    schema = adult_metadata.schema
+    preprocessor = TabularPreprocessor(schema).fit(adult_frame)
+    base = {"association_rows": 2_000, "flow_selection": "sample_quality"}
+    legacy = _build_association_reference(preprocessor, adult_frame, dict(base))
+    assert legacy.rows == len(adult_frame)
+    assert not legacy.bias_corrected
+    np.testing.assert_array_equal(legacy.real_matrix, association_matrix(adult_frame, schema))
+
+    lifted = _build_association_reference(
+        preprocessor, adult_frame, {**base, "association_sample_rows": 2_000}
+    )
+    assert lifted.rows == 2_000
+    corrected = _build_association_reference(
+        preprocessor, adult_frame, {**base, "association_bias_correction": True}
+    )
+    assert corrected.bias_corrected
+    np.testing.assert_allclose(
+        corrected.real_matrix, association_matrix(adult_frame, schema, bias_corrected=True)
+    )
+    with pytest.raises(ValueError, match="association_sample_rows"):
+        _build_association_reference(
+            preprocessor, adult_frame, {**base, "association_sample_rows": 1}
+        )
+
+
+def test_association_metrics_use_the_reference_row_count_and_correction(
+    adult_frame, adult_metadata, monkeypatch
+):
+    """The per-epoch draw must generate ``association_sample_rows`` rows (not the
+    validation size) and score them with the reference's own correction."""
+
+    import tabjepa.train as train_module
+
+    model, validation = _validation_pieces(
+        adult_frame, adult_metadata, association_rows=8,
+        association_sample_rows=24, association_bias_correction=True,
+    )
+    reference = validation.association
+    assert reference.rows == 24 and reference.bias_corrected
+    encoded = reference.preprocessor.transform(adult_frame)
+    values, states = torch.from_numpy(encoded.values), torch.from_numpy(encoded.states)
+    requested: list[int] = []
+
+    def fake_sample(rows, *args, **kwargs):
+        requested.append(rows)
+        index = torch.arange(rows) % len(values)
+        return values[index], states[index]
+
+    monkeypatch.setattr(model, "sample_unconditional", fake_sample)
+    seen: list[bool] = []
+    original = train_module.association_matrix
+
+    def recording(frame, schema, bias_corrected=False):
+        seen.append(bias_corrected)
+        return original(frame, schema, bias_corrected=bias_corrected)
+
+    monkeypatch.setattr(train_module, "association_matrix", recording)
+    train_module._association_metrics(model, reference, torch.device("cpu"), seed=17)
+
+    assert requested == [24]
+    assert seen == [True]
+
+
 def test_dispersion_ignores_reconstructed_placeholders(adult_frame, adult_metadata, monkeypatch):
     from tabjepa.train import _association_metrics, _oracle_metrics
 

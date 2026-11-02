@@ -296,6 +296,13 @@ def _validate_constraints(
                 raise MetadataError(
                     f"Constraint {constraint.name!r} requires modeled source, target, and mapping"
                 )
+            # ``exclusive: true`` reserves the mapped target values for their source keys
+            # (see ``constraints.derived_mapping_mismatch``). A quoted "false" would be
+            # truthy, so only a real YAML boolean is accepted.
+            if not isinstance(parameters.get("exclusive", False), bool):
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} exclusive must be true or false"
+                )
         elif constraint.kind == "conditional_missing":
             condition = parameters.get("if")
             target = parameters.get("target")

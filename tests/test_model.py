@@ -14,7 +14,7 @@ from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.masking import MaskingConfig, MaskSampler
 from tabjepa.models.decoders import MixtureLogisticHead
 from tabjepa.models.model import TabJEPAFlowModel
-from tabjepa.schema import DatasetSchema, FeatureKind, FeatureSpec, ValueState
+from tabjepa.schema import ConstraintSpec, DatasetSchema, FeatureKind, FeatureSpec, ValueState
 from tabjepa.synthesis import (
     _resample_failing_rows,
     _sampling_device,
@@ -215,6 +215,79 @@ def test_rejection_sampling_reports_the_rows_it_could_not_resolve() -> None:
     assert report.rows == 10
     assert report.unresolved_hard_violations == {"c_support": 5}
     assert report.rejection_attempts == 2
+
+
+def test_rejection_sampling_removes_exclusive_mapping_breaks_without_moving_the_flag() -> None:
+    """ """
+
+    schema = DatasetSchema(
+        name="toy_paid",
+        features=(
+            FeatureSpec(name="flag", kind=FeatureKind.BOOLEAN, categories=("NO", "YES")),
+            FeatureSpec(name="paid", kind=FeatureKind.CONTINUOUS, lower=0, decimal_places=2),
+        ),
+        constraints=(
+            ConstraintSpec(
+                name="unpaid_has_zero",
+                kind="derived_mapping",
+                parameters={
+                    "source": "flag", "target": "paid", "exclusive": True,
+                    "mapping": {"NO": 0},
+                },
+            ),
+        ),
+    )
+    engine = ConstraintEngine(schema)
+    generator = np.random.default_rng(5)
+
+    def draw(pending: np.ndarray) -> pd.DataFrame:
+        flag = generator.choice(["NO", "YES"], size=len(pending), p=[0.1, 0.9])
+        # An independent 30% zero atom, like the zero-inflated head.
+        paid = np.where(
+            generator.random(len(pending)) < 0.3, 0.0, generator.uniform(100, 900, len(pending))
+        ).round(2)
+        return pd.DataFrame({"flag": flag, "paid": paid})
+
+    frame, report = _resample_failing_rows(engine, 2_000, 20, draw, _repair_with(engine))
+
+    zero = frame["paid"] == 0
+    assert (zero == (frame["flag"] == "NO")).all()
+    assert not report.unresolved_hard_violations
+    assert report.rejection_attempts >= 1
+
+
+def test_partial_mapping_accepts_an_observed_unmapped_source_for_imputation() -> None:
+    """ """
+
+    from tabjepa.synthesis import _validate_observed_constraints
+
+    schema = DatasetSchema(
+        name="toy_paid",
+        features=(
+            FeatureSpec(name="flag", kind=FeatureKind.BOOLEAN, categories=("NO", "YES")),
+            FeatureSpec(name="paid", kind=FeatureKind.CONTINUOUS, lower=0, decimal_places=2),
+        ),
+        constraints=(
+            ConstraintSpec(
+                name="unpaid_has_zero",
+                kind="derived_mapping",
+                parameters={
+                    "source": "flag", "target": "paid", "exclusive": True,
+                    "mapping": {"NO": 0},
+                },
+            ),
+        ),
+    )
+    training = pd.DataFrame({"flag": ["NO", "YES", "YES"], "paid": [0.0, 512.3, 90.0]})
+    preprocessor = TabularPreprocessor(schema).fit(training)
+
+    _validate_observed_constraints(
+        preprocessor, pd.DataFrame({"flag": ["YES", "NO", pd.NA], "paid": [512.3, 0.0, 0.0]})
+    )
+    with pytest.raises(ValueError, match="unpaid_has_zero"):
+        _validate_observed_constraints(
+            preprocessor, pd.DataFrame({"flag": ["YES"], "paid": [0.0]})
+        )
 
 
 def test_adult_partial_column_conditional_synthesis_preserves_conditions(

@@ -15,7 +15,46 @@ from tabjepa.schema import DatasetSchema, ValueState
 # Re-exported: these lived here first and ``synthesis`` imports them from this
 # module. They moved to ``tabjepa.canonical`` so the preprocessor's vocabulary
 # lookup can share them without importing this module, which imports it.
-__all__ = ["canonical_key", "values_equal"]
+__all__ = ["canonical_key", "derived_mapping_mismatch", "values_equal"]
+
+
+def derived_mapping_mismatch(
+    parameters: Mapping[str, object], source: pd.Series, target: pd.Series
+) -> pd.Series:
+    """ """
+
+    mapping = parameters["mapping"]
+    assert isinstance(mapping, Mapping)
+    expected = source.map(mapping)
+    mismatch = expected.notna() & ~values_equal(expected, target)
+    if not bool(parameters.get("exclusive", False)):
+        return mismatch
+    inverse: dict[str, set[str]] = {}
+    for key, value in mapping.items():
+        inverse.setdefault(canonical_key(value), set()).add(canonical_key(key))
+    observed = source.notna() & target.notna()
+    if not bool(observed.any()):
+        return mismatch
+    # ``canonical_key`` costs a one-element Series per call, so key the distinct values
+    # only; this runs on every rejection attempt over the whole pending batch.
+    target_keys = _canonical_keys(target)
+    source_keys = _canonical_keys(source)
+    reserved = observed & target_keys.isin(set(inverse))
+    allowed = pd.Series(
+        [
+            bool(is_reserved) and source_key in inverse[target_key]
+            for is_reserved, source_key, target_key in zip(reserved, source_keys, target_keys)
+        ],
+        index=target.index,
+        dtype=bool,
+    )
+    return mismatch | (reserved & ~allowed)
+
+
+def _canonical_keys(series: pd.Series) -> pd.Series:
+    present = series.dropna()
+    lookup = {value: canonical_key(value) for value in pd.unique(present)}
+    return series.map(lambda value: lookup.get(value, "") if pd.notna(value) else "")
 
 
 @dataclass(frozen=True)
@@ -229,9 +268,8 @@ class ConstraintEngine:
             if constraint.kind == "derived_mapping":
                 source = str(constraint.parameters["source"])
                 target = str(constraint.parameters["target"])
-                expected = frame[source].map(constraint.parameters["mapping"])
-                masks[constraint.name] = expected.notna() & ~values_equal(
-                    expected, frame[target]
+                masks[constraint.name] = derived_mapping_mismatch(
+                    constraint.parameters, frame[source], frame[target]
                 )
             elif constraint.kind == "conditional_missing":
                 condition = constraint.parameters["if"]

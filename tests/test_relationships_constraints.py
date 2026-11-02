@@ -300,3 +300,94 @@ def test_violations_before_repair_are_measured_before_the_repair(
     assert report.violations_after_repair["education_matches_education_num"] == 0
     assert report.repairs["education_matches_education_num"] == 4
     assert repaired["education-num"].tolist() == adult_frame["education-num"].tolist()[:4]
+
+
+def _paid_schema(exclusive: bool) -> DatasetSchema:
+    """ """
+
+    parameters: dict[str, object] = {
+        "source": "paid_flag",
+        "target": "paid",
+        "mapping": {"NO": 0},
+    }
+    if exclusive:
+        parameters["exclusive"] = True
+    return DatasetSchema(
+        name="toy_paid",
+        features=(
+            FeatureSpec(
+                name="paid_flag", kind=FeatureKind.BOOLEAN, categories=("NO", "YES")
+            ),
+            FeatureSpec(name="paid", kind=FeatureKind.CONTINUOUS, lower=0, decimal_places=2),
+        ),
+        constraints=(
+            ConstraintSpec(
+                name="unpaid_has_zero",
+                kind="derived_mapping",
+                parameters=parameters,
+            ),
+        ),
+    )
+
+
+def test_exclusive_mapping_flags_a_reserved_target_beside_another_source() -> None:
+    frame = pd.DataFrame(
+        {
+            "paid_flag": ["NO", "YES", "YES", "NO", "YES", pd.NA],
+            "paid": [0.0, 0.0, 512.3, 10.0, np.nan, 0.0],
+        }
+    )
+
+    partial = ConstraintEngine(_paid_schema(False)).violation_masks(frame)
+    exclusive = ConstraintEngine(_paid_schema(True)).violation_masks(frame)
+    name = "unpaid_has_zero"
+
+    # Forward rule only: NO beside 10.0 breaks it; YES beside 0.0 is invisible.
+    assert partial[name].tolist() == [False, False, False, True, False, False]
+    # Exclusive adds YES/0.0. Missing cells carry no claim either way.
+    assert exclusive[name].tolist() == [False, True, False, True, False, False]
+
+
+def test_exclusive_violation_survives_repair_so_the_row_is_redrawn() -> None:
+    """Repair writes the target from the source; it must not invent an amount for YES
+    or flip the flag (which would distort the flag's marginal), so the row stays a
+    hard violation and rejection sampling redraws it."""
+
+    engine = ConstraintEngine(_paid_schema(True))
+    frame = pd.DataFrame({"paid_flag": ["YES", "NO", "YES"], "paid": [0.0, 37.0, 9.5]})
+
+    repaired, report = engine.validate_and_repair(frame)
+
+    assert repaired["paid_flag"].tolist() == ["YES", "NO", "YES"]
+    assert repaired["paid"].tolist() == [0.0, 0.0, 9.5]
+    failing = engine.hard_violation_rows(engine.violation_masks(repaired), len(repaired))
+    assert failing.tolist() == [True, False, False]
+    assert report.unresolved_hard_violations == {"unpaid_has_zero": 1}
+    with pytest.raises(ConstraintViolationError):
+        engine.validate_and_repair(frame, reject_unresolved=True)
+
+
+def test_exclusive_must_be_a_real_boolean(tmp_path) -> None:
+    from tabjepa.data.metadata import MetadataError, load_metadata
+
+    text = """
+metadata_version: 1
+dataset: {name: toy}
+columns:
+  - {name: flag, type: boolean, categories: ["NO", "YES"]}
+  - {name: paid, type: continuous}
+constraints:
+  - name: rule
+    type: derived_mapping
+    source: flag
+    target: paid
+    exclusive: EXCLUSIVE_VALUE
+    mapping: {"NO": 0}
+"""
+    good = tmp_path / "good.yaml"
+    good.write_text(text.replace("EXCLUSIVE_VALUE", "true"))
+    assert load_metadata(good).schema.constraints[0].parameters["exclusive"] is True
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(text.replace("EXCLUSIVE_VALUE", '"false"'))
+    with pytest.raises(MetadataError, match="exclusive"):
+        load_metadata(bad)

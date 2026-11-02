@@ -127,25 +127,7 @@ def _loader(
 
 @dataclass(frozen=True)
 class AssociationReference:
-    """The real joint structure a sampled batch is scored against, plus its cost knobs.
-
-    Every metric the run selects on is a per-cell reconstruction term, so nothing in
-    selection could see joint structure -- and joint structure has been the binding
-    constraint on quality for five runs. Run 7 made the gap concrete: every selected-on
-    metric improved while sampled association retention fell 4.8 points, eight standard
-    deviations of sampling noise.
-
-    ``real_matrix`` and ``pairs`` come from the **validation** split, never the test
-    split: this feeds early stopping, and a number that steers training is no longer a
-    clean test measurement. ``rows`` and ``flow_steps`` are deliberately small, because
-    this runs every epoch; the level therefore differs from a 20,000-row evaluation at
-    128 steps, and only the trend across epochs is meaningful.
-
-    ``refinement_rounds`` should match ``sampling.refinement_rounds``, or the diagnostic
-    measures a sampler nobody ships -- refinement moved the sampled association error
-    from 0.126 to 0.079 on run 8's checkpoint, so the mismatch is not small. Each round
-    costs another flow integration here, which is the reason it is a separate knob.
-    """
+    """ """
 
     preprocessor: TabularPreprocessor
     real_matrix: np.ndarray
@@ -154,6 +136,7 @@ class AssociationReference:
     flow_steps: int
     refinement_rounds: int
     quality_frame: pd.DataFrame | None = None
+    bias_corrected: bool = False
     # Per numeric column: index and the validation split's encoded-axis standard
     # deviation over observed cells. ``sample_std_ratio`` divides the sampled batch's
     # spread by this; it reads 1.0 when the generator neither shrinks nor inflates.
@@ -225,7 +208,21 @@ def _build_association_reference(
     rows = int(config.get("association_rows", 0))
     if rows <= 0:
         return None
-    real_matrix = association_matrix(validation_frame, preprocessor.schema)
+    bias_corrected = config.get("association_bias_correction", False)
+    if not isinstance(bias_corrected, bool):
+        # A quoted "false" would otherwise be truthy.
+        raise ValueError("association_bias_correction must be true or false")
+    sample_rows = config.get("association_sample_rows")
+    if sample_rows is None:
+        # Legacy: never generate more rows than the validation split holds.
+        sample_rows = min(rows, len(validation_frame))
+    else:
+        sample_rows = int(sample_rows)
+        if sample_rows < 2:
+            raise ValueError("association_sample_rows must be at least 2")
+    real_matrix = association_matrix(
+        validation_frame, preprocessor.schema, bias_corrected=bias_corrected
+    )
     pairs = structured_pairs(
         real_matrix, float(config.get("association_threshold", STRUCTURE_THRESHOLD))
     )
@@ -252,12 +249,13 @@ def _build_association_reference(
         preprocessor=preprocessor,
         real_matrix=real_matrix,
         pairs=pairs,
-        rows=min(rows, len(validation_frame)),
+        rows=sample_rows,
         flow_steps=int(config.get("association_flow_steps", 32)),
         refinement_rounds=int(
             config.get("association_refinement_rounds", sampling_rounds)
         ),
         quality_frame=validation_frame.copy(deep=True) if quality else None,
+        bias_corrected=bias_corrected,
         numeric_columns=tuple(numeric_columns),
         encoded_std=tuple(encoded_std),
     )
@@ -1147,7 +1145,7 @@ def _association_metrics(
     )
     frame = reference.preprocessor.inverse_transform(encoded)
     frame, _ = reference.preprocessor.reconstruct_derived(frame)
-    candidate = association_matrix(frame, schema)
+    candidate = association_matrix(frame, schema, bias_corrected=reference.bias_corrected)
     metrics = {
         "assoc_error": mean_absolute_error(reference.real_matrix, candidate, reference.pairs),
         "assoc_retention": retention(reference.real_matrix, candidate, reference.pairs),
@@ -1205,7 +1203,9 @@ def _oracle_metrics(
     )
     frame = reference.preprocessor.inverse_transform(encoded)
     frame, _ = reference.preprocessor.reconstruct_derived(frame)
-    candidate = association_matrix(frame, reference.preprocessor.schema)
+    candidate = association_matrix(
+        frame, reference.preprocessor.schema, bias_corrected=reference.bias_corrected
+    )
     metrics = {
         "oracle_assoc_error": mean_absolute_error(reference.real_matrix, candidate, reference.pairs),
         "oracle_assoc_retention": retention(reference.real_matrix, candidate, reference.pairs),
@@ -1369,6 +1369,7 @@ def run(config: dict) -> Path:
             f"flow_steps={association.flow_steps} "
             f"refinement_rounds={association.refinement_rounds} "
             f"(sampler uses {sampling_rounds}) pairs={len(association.pairs)} "
+            f"bias_corrected={association.bias_corrected} "
             f"selection_weight={float(training_config.get('lambda_association', 0.0))}"
         )
     validation = _build_validation_set(validation_loader, mask_sampler, seed, association)

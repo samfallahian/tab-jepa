@@ -122,3 +122,76 @@ def test_the_shared_matrix_is_what_the_report_publishes(
     )
 
     np.testing.assert_allclose(published, directly, atol=1e-12)
+
+
+def test_bias_correction_removes_the_chance_association_of_many_groups() -> None:
+    """ """
+
+    generator = np.random.default_rng(11)
+    rows = 267
+    groups = pd.Series(generator.choice([f"z{i}" for i in range(90)], size=rows))
+    noise = pd.Series(generator.normal(0, 1, rows))
+
+    assert correlation_ratio(groups, noise) > 0.45
+    assert correlation_ratio(groups, noise, bias_corrected=True) < 0.2
+    # |Pearson| has the same floor, E[r^2] = 1/(n-1), which matters at small n: the
+    # adjusted r^2 is unbiased, so its mean is ~0 where the raw mean is ~1/11.
+    raw, adjusted = [], []
+    for _ in range(400):
+        left = pd.Series(generator.normal(0, 1, 12))
+        right = pd.Series(generator.normal(0, 1, 12))
+        raw.append(absolute_pearson(left, right) ** 2)
+        corrected = absolute_pearson(left, right, bias_corrected=True)
+        # Undo the clip at zero to check unbiasedness of the signed estimate.
+        adjusted.append(1.0 - (1.0 - raw[-1]) * 11 / 10 if corrected == 0.0 else corrected**2)
+    assert np.mean(raw) == pytest.approx(1 / 11, abs=0.02)
+    assert abs(np.mean(adjusted)) < 0.02
+
+
+def test_bias_corrected_estimate_does_not_depend_on_sample_size() -> None:
+    generator = np.random.default_rng(12)
+
+    def frame(rows: int) -> tuple[pd.Series, pd.Series]:
+        groups = pd.Series(generator.choice([f"g{i}" for i in range(60)], size=rows))
+        effect = groups.map({f"g{i}": float(i % 5) for i in range(60)})
+        return groups, effect + pd.Series(generator.normal(0, 3.0, rows))
+
+    small = np.mean([correlation_ratio(*frame(300), bias_corrected=True) for _ in range(20)])
+    large = correlation_ratio(*frame(20_000), bias_corrected=True)
+    raw_small = np.mean([correlation_ratio(*frame(300)) for _ in range(20)])
+    raw_large = correlation_ratio(*frame(20_000))
+    assert abs(small - large) < 0.05
+    assert raw_small - raw_large > 0.1
+
+
+def test_bias_correction_is_off_by_default() -> None:
+    schema = DatasetSchema(
+        name="toy",
+        features=(
+            FeatureSpec(name="amount", kind=FeatureKind.CONTINUOUS),
+            FeatureSpec(name="group", kind=FeatureKind.CATEGORICAL),
+            FeatureSpec(name="count", kind=FeatureKind.COUNT),
+        ),
+        constraints=(),
+    )
+    generator = np.random.default_rng(13)
+    frame = pd.DataFrame(
+        {
+            "amount": generator.normal(0, 1, 50),
+            "group": generator.choice(list("abcdefgh"), size=50),
+            "count": generator.integers(0, 9, 50).astype(float),
+        }
+    )
+    default = association_matrix(frame, schema)
+    # Frozen from the implementation before the flag existed (git HEAD b1566f9), so the
+    # default path -- the one every report and baseline used -- is pinned, not just
+    # self-consistent.
+    np.testing.assert_allclose(
+        default[np.triu_indices(3, 1)], [0.29196589, 0.23539135, 0.39590992], atol=1e-8
+    )
+    np.testing.assert_array_equal(default, association_matrix(frame, schema, False))
+    corrected = association_matrix(frame, schema, bias_corrected=True)
+    np.testing.assert_allclose(
+        corrected[np.triu_indices(3, 1)], [0.0, 0.1890241, 0.12728751], atol=1e-7
+    )
+    np.testing.assert_allclose(np.diag(corrected), 1.0)

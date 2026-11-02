@@ -30,6 +30,7 @@ from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
 from tabjepa.association import association_matrix
+from tabjepa.canonical import canonical_key
 from tabjepa.constraints import ConstraintEngine
 from tabjepa.schema import DatasetSchema, FeatureRole, FeatureSpec
 
@@ -522,6 +523,13 @@ def sample_fidelity_metrics(
     }
 
 
+def _discrete_keys(series: pd.Series) -> pd.Series:
+    """Canonical comparison keys for discrete cells; missing reads as ``<MISSING>``."""
+
+    lookup = {value: canonical_key(value) for value in pd.unique(series.dropna())}
+    return series.map(lambda value: lookup[value] if pd.notna(value) else "<MISSING>")
+
+
 def _default_target(schema: DatasetSchema) -> str | None:
     return next(
         (feature.name for feature in schema.features if feature.role is FeatureRole.TARGET),
@@ -770,10 +778,10 @@ def _evaluate_imputation(
                 )
                 numeric_scores.append(normalized_rmse)
         elif mask.any():
-            truth = real.loc[mask, feature.name].astype(str)
+            truth = _discrete_keys(real.loc[mask, feature.name])
             candidate_values = candidate.loc[mask, feature.name]
             missing_predictions = int(candidate_values.isna().sum())
-            predictions = candidate_values.astype(str)
+            predictions = _discrete_keys(candidate_values)
             accuracy = float((truth.to_numpy() == predictions.to_numpy()).mean())
             result.update(
                 {
@@ -798,8 +806,8 @@ def _evaluate_imputation(
             right = candidate.loc[mask, feature.name].to_numpy(dtype=np.float64)
             altered += int((~np.isclose(left, right, equal_nan=True)).sum())
         else:
-            left = incomplete.loc[mask, feature.name].fillna("<MISSING>").astype(str)
-            right = candidate.loc[mask, feature.name].fillna("<MISSING>").astype(str)
+            left = _discrete_keys(incomplete.loc[mask, feature.name])
+            right = _discrete_keys(candidate.loc[mask, feature.name])
             altered += int((left.to_numpy() != right.to_numpy()).sum())
     return {
         "requested_cells": int(requested.to_numpy().sum()),

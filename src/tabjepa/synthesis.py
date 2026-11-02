@@ -15,7 +15,7 @@ from tabjepa.constraints import (
     ConstraintReport,
     ConstraintViolationError,
     EncodedConstraintSupport,
-    values_equal,
+    derived_mapping_mismatch,
 )
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.models.model import TabJEPAFlowModel
@@ -670,8 +670,9 @@ def _validate_condition_constraints(
             target = str(constraint.parameters["target"])
             if source not in supplied or target not in supplied:
                 continue
-            expected = condition_frame[source].map(constraint.parameters["mapping"])
-            mismatch = expected.notna() & ~values_equal(expected, condition_frame[target])
+            mismatch = derived_mapping_mismatch(
+                constraint.parameters, condition_frame[source], condition_frame[target]
+            )
         elif constraint.kind == "conditional_missing":
             condition = constraint.parameters["if"]
             source = str(condition["column"])
@@ -698,8 +699,9 @@ def _validate_observed_constraints(
             source = str(constraint.parameters["source"])
             target = str(constraint.parameters["target"])
             both_observed = frame[source].notna() & frame[target].notna()
-            expected = frame[source].map(constraint.parameters["mapping"])
-            mismatch = both_observed & ~values_equal(expected, frame[target])
+            mismatch = both_observed & derived_mapping_mismatch(
+                constraint.parameters, frame[source], frame[target]
+            )
         elif constraint.kind == "conditional_missing":
             condition = constraint.parameters["if"]
             source = str(condition["column"])
