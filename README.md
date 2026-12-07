@@ -152,14 +152,8 @@ implementation contains no Adult-specific columns, categories, or rules. Mutuall
 inconsistent supplied conditions are rejected when the schema declares the relevant
 relationship.
 
-## Graphical interface
-
-`webapp/` holds TabJEPA Studio, a React GUI with a FastAPI backend for saved checkpoints:
-pick a model, generate rows freely or under schema-validated conditions, or upload an
-incomplete CSV to impute it, then browse the result in a paginated table with a summary
-card and download it as CSV. It reads everything dataset-specific from the checkpoint, so
-new datasets and columns need no GUI changes. Start it with `webapp/start.sh`; see
-[webapp/README.md](webapp/README.md) for setup and usage.
+For browser-based inference with trained checkpoints, see the sibling checkout's
+[TabJEPA Studio README](../ROI-playground/README.md).
 
 ## Constrained generation
 
