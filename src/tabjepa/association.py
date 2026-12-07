@@ -5,6 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
+from tabjepa.data.dates import numeric_values
 from tabjepa.schema import DatasetSchema
 
 MAX_CATEGORIES = 100
@@ -105,13 +106,18 @@ def association_matrix(
     """
 
     features = schema.features
+    columns = {
+        feature.name: numeric_values(frame[feature.name], feature)
+        if feature.is_date else frame[feature.name]
+        for feature in features
+    }
     count = len(features)
     matrix = np.eye(count, dtype=np.float64)
     for left_index, left_feature in enumerate(features):
         for right_index in range(left_index + 1, count):
             right_feature = features[right_index]
-            left = frame[left_feature.name]
-            right = frame[right_feature.name]
+            left = columns[left_feature.name]
+            right = columns[right_feature.name]
             if left_feature.is_numeric and right_feature.is_numeric:
                 value = absolute_pearson(left, right, bias_corrected)
             elif not left_feature.is_numeric and not right_feature.is_numeric:

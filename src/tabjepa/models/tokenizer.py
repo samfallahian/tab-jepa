@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import torch
 from torch import nn
 
+from tabjepa.data.dates import MAX_DATE_YEAR, MIN_DATE_YEAR
 from tabjepa.data.preprocessing import TabularPreprocessor
-from tabjepa.schema import DatasetSchema, FeatureKind, ValueState
+from tabjepa.models.numeric_bins import NumericOutputBins
+from tabjepa.schema import DatasetSchema, FeatureKind, FeatureSpec, ValueState
 
 
 class RBFNumericalEmbedding(nn.Module):
@@ -25,6 +28,29 @@ class RBFNumericalEmbedding(nn.Module):
         return self.projection(torch.cat((values.unsqueeze(-1), features), dim=-1))
 
 
+class CalendarDateEmbedding(RBFNumericalEmbedding):
+    def __init__(self, dim: int, bins: int, preprocessor: TabularPreprocessor, feature: FeatureSpec):
+        super().__init__(dim, bins)
+        self.date_bins = NumericOutputBins(preprocessor, feature)
+        self.calendar_projection = nn.Linear(4, dim, bias=False)
+        years = np.arange(MIN_DATE_YEAR, MAX_DATE_YEAR + 2) - 1970
+        year_starts = years.astype("datetime64[Y]").astype("datetime64[D]")
+        self.register_buffer(
+            "year_starts", torch.as_tensor(year_starts.astype(np.float32)), persistent=False
+        )
+
+    def forward(self, values: torch.Tensor) -> torch.Tensor:
+        days = self.date_bins.decode(values.float())
+        year = torch.searchsorted(self.year_starts, days.contiguous(), right=True)
+        year = year.clamp(1, self.year_starts.numel() - 1)
+        start, end = self.year_starts[year - 1], self.year_starts[year]
+        phase = torch.stack(
+            (torch.remainder(days + 3, 7) / 7, (days - start) / (end - start)), dim=-1
+        ) * math.tau
+        cycles = torch.cat((phase.sin(), phase.cos()), dim=-1)
+        return super().forward(values) + self.calendar_projection(cycles)
+
+
 class TypeAwareTokenizer(nn.Module):
     def __init__(
         self,
@@ -37,16 +63,23 @@ class TypeAwareTokenizer(nn.Module):
         self.schema = schema
         self.embedding_dim = embedding_dim
         self.column_embedding = nn.Embedding(len(schema.features), embedding_dim)
-        self.type_embedding = nn.Embedding(len(FeatureKind), embedding_dim)
+        # Reuse the reserved datetime slot so older checkpoints keep their shape and IDs.
+        kinds = tuple(kind for kind in FeatureKind if kind is not FeatureKind.DATE)
+        self.type_embedding = nn.Embedding(len(kinds), embedding_dim)
         self.state_embedding = nn.Embedding(len(ValueState), embedding_dim)
-        kind_to_id = {kind: index for index, kind in enumerate(FeatureKind)}
+        kind_to_id = {kind: index for index, kind in enumerate(kinds)}
+        kind_to_id[FeatureKind.DATE] = kind_to_id[FeatureKind.DATETIME]
         self.register_buffer(
             "type_ids",
             torch.as_tensor([kind_to_id[feature.kind] for feature in schema.features]),
         )
         value_modules: list[nn.Module] = []
         for feature in schema.features:
-            if feature.is_numeric:
+            if feature.is_date:
+                value_modules.append(
+                    CalendarDateEmbedding(embedding_dim, numerical_rbf_bins, preprocessor, feature)
+                )
+            elif feature.is_numeric:
                 value_modules.append(RBFNumericalEmbedding(embedding_dim, numerical_rbf_bins))
             elif feature.is_discrete:
                 value_modules.append(

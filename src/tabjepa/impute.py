@@ -9,6 +9,7 @@ import pandas as pd
 import torch
 
 from tabjepa.checkpoint import load_checkpoint
+from tabjepa.data.dates import date_csv_dtypes
 from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.device import configure_matmul_precision, resolve_device, seed_everything
 from tabjepa.synthesis import complete_rows, impute
@@ -64,7 +65,9 @@ def main() -> None:
     # changes the imputed values at a fixed seed.
     generator = torch.Generator().manual_seed(args.seed)
     input_path = Path(args.input).expanduser().resolve()
-    incomplete = pd.read_csv(input_path, na_values=args.na_value)
+    incomplete = pd.read_csv(
+        input_path, na_values=args.na_value, dtype=date_csv_dtypes(preprocessor.schema)
+    )
     omitted_columns = set(preprocessor.schema.column_names) - set(incomplete.columns)
     targets = _target_mask(preprocessor, incomplete, args.observed_null_columns)
     requested = (

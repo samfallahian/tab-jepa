@@ -9,6 +9,7 @@ from pathlib import Path
 import pandas as pd
 
 from tabjepa.checkpoint import load_split
+from tabjepa.data.dates import date_csv_dtypes
 from tabjepa.data.metadata import CsvOptions, load_metadata
 from tabjepa.evaluation import evaluate_data
 
@@ -70,16 +71,18 @@ def main() -> None:
     args = parser.parse_args()
 
     metadata = load_metadata(args.metadata)
-    real = _read_csv(args.real, metadata.csv)
+    date_dtypes = date_csv_dtypes(metadata.schema)
+    real = _read_csv(args.real, metadata.csv, date_dtypes)
     _guard_reference(
         real,
         Path(args.real).expanduser().resolve(),
         args.checkpoint,
         allow_overlap=args.allow_training_overlap,
         options=metadata.csv,
+        date_dtypes=date_dtypes,
     )
-    generated = _read_csv(args.generated, metadata.csv)
-    incomplete = _read_csv(args.incomplete, metadata.csv) if args.incomplete else None
+    generated = _read_csv(args.generated, metadata.csv, date_dtypes)
+    incomplete = _read_csv(args.incomplete, metadata.csv, date_dtypes) if args.incomplete else None
     report = evaluate_data(
         real,
         generated,
@@ -115,6 +118,7 @@ def _guard_reference(
     checkpoint: str | None,
     allow_overlap: bool,
     options: CsvOptions,
+    date_dtypes: dict[str, str] | None = None,
 ) -> None:
     """Refuse a reference file that provably contains rows the model trained on.
 
@@ -172,7 +176,7 @@ def _guard_reference(
 
     source_csv = split.get("source_csv")
     if source_csv and Path(source_csv).is_file() and train_indices:
-        source = _read_csv(str(source_csv), options)
+        source = _read_csv(str(source_csv), options, date_dtypes)
         shared = [column for column in real.columns if column in source.columns]
         if shared and max(train_indices) < len(source):
             trained = set(_row_keys(source.iloc[train_indices][shared]))
@@ -207,7 +211,7 @@ def _row_keys(frame: pd.DataFrame) -> list[tuple[str, ...]]:
     return list(map(tuple, frame.astype("string").fillna("").to_numpy()))
 
 
-def _read_csv(path: str, options: CsvOptions) -> pd.DataFrame:
+def _read_csv(path: str, options: CsvOptions, date_dtypes: dict[str, str] | None = None) -> pd.DataFrame:
     """Use the metadata's physical CSV conventions without rejecting bad candidates."""
 
     csv_path = Path(path).expanduser().resolve()
@@ -218,6 +222,7 @@ def _read_csv(path: str, options: CsvOptions) -> pd.DataFrame:
         sep=options.delimiter,
         encoding=options.encoding,
         header=0 if options.header else None,
+        dtype=date_dtypes,
         quotechar=options.quotechar,
         escapechar=options.escapechar,
         comment=options.comment,

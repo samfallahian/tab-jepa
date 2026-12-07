@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from tabjepa.canonical import canonical_key
+from tabjepa.data.dates import date_strings, numeric_values
 from tabjepa.schema import DatasetSchema, FeatureRole, FeatureSpec, ValueState
 
 
@@ -42,6 +43,7 @@ class _NumericState:
     x_knots: np.ndarray
     q_knots: np.ndarray
     transform: str
+    empty: bool = False
 
 
 @dataclass
@@ -142,6 +144,8 @@ class TabularPreprocessor:
         )
         for index, feature in enumerate(self.schema.features):
             series = frame[feature.name]
+            if feature.is_date:
+                series = self._date_values(series, feature)
             missing = series.isna().to_numpy()
             states[missing, index] = int(ValueState.NATURAL_MISSING)
             fitted = self._states[feature.name]
@@ -166,7 +170,11 @@ class TabularPreprocessor:
                 output = self._inverse_numeric(values, fitted, feature)
                 missing = states != int(ValueState.OBSERVED)
                 output[missing] = np.nan
-                if feature.effective_decimal_places == 0:
+                if feature.is_date:
+                    if fitted.empty:
+                        output.fill(np.nan)
+                    data[feature.name] = date_strings(output, feature.date_format)
+                elif feature.effective_decimal_places == 0:
                     data[feature.name] = pd.array(output, dtype="Float64").astype("Int64")
                 else:
                     data[feature.name] = pd.array(output, dtype="Float64")
@@ -336,6 +344,8 @@ class TabularPreprocessor:
                     "q_knots": state.q_knots.tolist(),
                     "transform": state.transform,
                 }
+                if state.empty:
+                    encoded_states[name]["empty"] = True
             else:
                 encoded_states[name] = {
                     "type": "discrete",
@@ -377,6 +387,7 @@ class TabularPreprocessor:
                     x_knots=np.asarray(state["x_knots"], dtype=np.float64),
                     q_knots=np.asarray(state["q_knots"], dtype=np.float64),
                     transform=state["transform"],
+                    empty=bool(state.get("empty", False)),
                 )
             else:
                 categories = tuple(state["categories"])
@@ -452,8 +463,17 @@ class TabularPreprocessor:
         return np.asarray(levels, dtype=np.float64)
 
     def _fit_numeric(self, series: pd.Series, feature: FeatureSpec) -> _NumericState:
-        observed = pd.to_numeric(series, errors="coerce").dropna().to_numpy(dtype=np.float64)
+        raw = self._date_values(series, feature) if feature.is_date else numeric_values(series, feature)
+        observed = raw.dropna().to_numpy(dtype=np.float64)
         if observed.size == 0:
+            if feature.is_date and feature.nullable:
+                anchor = next((bound for bound in (feature.lower, feature.upper) if bound is not None), 0.0)
+                return _NumericState(
+                    np.asarray([anchor - 1e-6, anchor + 1e-6]),
+                    np.asarray([-1.0, 1.0]),
+                    feature.transform,
+                    empty=True,
+                )
             raise ValueError(f"Numeric feature {feature.name!r} has no observed training values")
         transformed = self._base_forward(observed, feature.transform)
         grid_size = min(self.quantile_knots, observed.size)
@@ -473,6 +493,18 @@ class TabularPreprocessor:
             x_knots = np.asarray([x_knots[0] - 1e-6, x_knots[0] + 1e-6])
             q_knots = np.asarray([-1.0, 1.0])
         return _NumericState(x_knots=x_knots, q_knots=q_knots, transform=feature.transform)
+
+    @staticmethod
+    def _date_values(series: pd.Series, feature: FeatureSpec) -> pd.Series:
+        days = numeric_values(series, feature)
+        invalid = series.notna() & days.isna()
+        if invalid.any():
+            examples = series[invalid].astype(str).unique()[:5].tolist()
+            raise ValueError(
+                f"Column {feature.name!r} contains invalid dates "
+                f"(expected {feature.date_format}): {examples}"
+            )
+        return days
 
     def _fit_derived(self, frame: pd.DataFrame) -> None:
         """Learn a lookup for every ``role: derived`` column with a modeled source.

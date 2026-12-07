@@ -8,6 +8,7 @@ import numpy as np
 import pandas as pd
 
 from tabjepa.canonical import canonical_key
+from tabjepa.data.dates import date_csv_dtypes, date_strings, numeric_values
 from tabjepa.data.metadata import DatasetMetadata, MetadataError
 
 
@@ -23,6 +24,7 @@ def load_csv_dataset(path: str | Path, metadata: DatasetMetadata) -> pd.DataFram
         encoding=options.encoding,
         header=0 if options.header else None,
         names=names,
+        dtype=date_csv_dtypes(metadata.schema),
         quotechar=options.quotechar,
         escapechar=options.escapechar,
         comment=options.comment,
@@ -32,6 +34,7 @@ def load_csv_dataset(path: str | Path, metadata: DatasetMetadata) -> pd.DataFram
         keep_default_na=options.keep_default_na,
         decimal=options.decimal,
         thousands=options.thousands,
+        low_memory=False,
         on_bad_lines="error",
     )
     frame.columns = [str(column).strip() for column in frame.columns]
@@ -55,16 +58,20 @@ def load_csv_dataset(path: str | Path, metadata: DatasetMetadata) -> pd.DataFram
         if feature.missing_values:
             normalized = {str(value).strip() for value in feature.missing_values}
             text = series.astype("string").str.strip()
-            frame.loc[text.isin(normalized), feature.name] = pd.NA
+            matches = text.isin(normalized)
+            if feature.is_numeric and not feature.is_date:
+                # A numeric column with nulls reads an integer sentinel as a float.
+                sentinels = pd.to_numeric(pd.Series(list(normalized)), errors="coerce").dropna()
+                matches |= pd.to_numeric(series, errors="coerce").isin(sentinels)
+            frame.loc[matches, feature.name] = pd.NA
             series = frame[feature.name]
         if feature.is_numeric:
-            converted = pd.to_numeric(series, errors="coerce")
+            converted = numeric_values(series, feature)
             invalid = series.notna() & converted.isna()
             if invalid.any():
                 examples = series[invalid].astype(str).unique()[:5].tolist()
-                raise MetadataError(
-                    f"Column {feature.name!r} contains non-numeric values: {examples}"
-                )
+                domain = f"invalid dates (expected {feature.date_format})" if feature.is_date else "non-numeric values"
+                raise MetadataError(f"Column {feature.name!r} contains {domain}: {examples}")
             observed = converted.dropna()
             decimal_places = feature.effective_decimal_places
             if decimal_places is not None:
@@ -77,19 +84,22 @@ def load_csv_dataset(path: str | Path, metadata: DatasetMetadata) -> pd.DataFram
                         f"Column {feature.name!r} contains value {example} with more than "
                         f"{decimal_places} decimal places"
                     )
-            if feature.lower is not None and (observed < feature.lower).any():
-                minimum = float(observed.min())
-                raise MetadataError(
-                    f"Column {feature.name!r} contains value {minimum} below lower bound "
-                    f"{feature.lower}"
-                )
-            if feature.upper is not None and (observed > feature.upper).any():
-                maximum = float(observed.max())
-                raise MetadataError(
-                    f"Column {feature.name!r} contains value {maximum} above upper bound "
-                    f"{feature.upper}"
-                )
-            frame[feature.name] = converted
+            for bound, extreme, out_of_bounds, direction in (
+                (feature.lower, observed.min, observed.lt, "below lower"),
+                (feature.upper, observed.max, observed.gt, "above upper"),
+            ):
+                if bound is not None:
+                    violations = observed[out_of_bounds(bound)]
+                    if not violations.empty:
+                        label, sample = bound, float(extreme())
+                        if feature.is_date:
+                            label, sample = date_strings([label, sample], feature.date_format)
+                        raise MetadataError(
+                            f"Column {feature.name!r} contains value {sample} {direction} bound {label}"
+                        )
+            frame[feature.name] = (
+                date_strings(converted, feature.date_format) if feature.is_date else converted
+            )
         if not feature.nullable and frame[feature.name].isna().any():
             count = int(frame[feature.name].isna().sum())
             raise MetadataError(

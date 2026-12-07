@@ -15,6 +15,7 @@ class FeatureKind(str, Enum):
     BOOLEAN = "boolean"
     DATETIME = "datetime"
     IDENTIFIER = "identifier"
+    DATE = "date"
 
 
 class FeatureRole(str, Enum):
@@ -49,10 +50,16 @@ class FeatureSpec:
     derived_from: str | None = None
     high_cardinality_threshold: int = 20_000
     missing_values: tuple[str, ...] = ()
+    date_format: str = "%Y-%m-%d"
+
+    @property
+    def is_date(self) -> bool:
+        return self.kind is FeatureKind.DATE
 
     @property
     def is_numeric(self) -> bool:
-        return self.kind in {FeatureKind.CONTINUOUS, FeatureKind.COUNT}
+        """Whether the model uses a numeric value and likelihood for this feature."""
+        return self.kind in {FeatureKind.CONTINUOUS, FeatureKind.COUNT, FeatureKind.DATE}
 
     @property
     def is_discrete(self) -> bool:
@@ -64,9 +71,9 @@ class FeatureSpec:
 
     @property
     def effective_decimal_places(self) -> int | None:
-        """Return output precision; count columns are always integral."""
+        """Return output precision, including whole-day resolution for dates."""
 
-        return 0 if self.kind is FeatureKind.COUNT else self.decimal_places
+        return 0 if self.kind in {FeatureKind.COUNT, FeatureKind.DATE} else self.decimal_places
 
     def to_dict(self) -> dict[str, Any]:
         payload = asdict(self)
@@ -75,6 +82,8 @@ class FeatureSpec:
         payload["categories"] = list(self.categories)
         payload["relationship_groups"] = list(self.relationship_groups)
         payload["missing_values"] = list(self.missing_values)
+        if not self.is_date:
+            payload.pop("date_format")
         return payload
 
     @classmethod

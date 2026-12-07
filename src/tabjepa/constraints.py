@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 
 from tabjepa.canonical import canonical_key, values_equal
+from tabjepa.data.dates import numeric_values
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.schema import DatasetSchema, ValueState
 
@@ -55,6 +56,20 @@ def _canonical_keys(series: pd.Series) -> pd.Series:
     present = series.dropna()
     lookup = {value: canonical_key(value) for value in pd.unique(present)}
     return series.map(lambda value: lookup.get(value, "") if pd.notna(value) else "")
+
+
+def ordering_violation(
+    columns: Collection[str], frame: pd.DataFrame, schema: DatasetSchema
+) -> pd.Series:
+    """Compare successive observed values, including across missing columns or cells."""
+    previous = pd.Series(np.nan, index=frame.index)
+    violation = pd.Series(False, index=frame.index)
+    for name in columns:
+        if name in frame:
+            current = numeric_values(frame[name], schema.feature(name)).astype(float)
+            violation |= current.lt(previous).fillna(False)
+            previous = current.fillna(previous)
+    return violation
 
 
 @dataclass(frozen=True)
@@ -152,7 +167,7 @@ class ConstraintEngine:
         before_masks = self.violation_masks(repaired)
         violations = {name: int(mask.sum()) for name, mask in before_masks.items()}
         for feature in self.schema.features:
-            if not feature.is_numeric:
+            if not feature.is_numeric or feature.is_date:
                 continue
             values = pd.to_numeric(repaired[feature.name], errors="coerce")
             decimal_places = feature.effective_decimal_places
@@ -241,7 +256,7 @@ class ConstraintEngine:
             if not feature.nullable:
                 masks[f"{feature.name}_nonnullable"] = values.isna()
             if feature.is_numeric:
-                numeric = pd.to_numeric(values, errors="coerce")
+                numeric = numeric_values(values, feature)
                 violation = values.notna() & numeric.isna()
                 decimal_places = feature.effective_decimal_places
                 if decimal_places is not None:
@@ -277,6 +292,10 @@ class ConstraintEngine:
                 masks[constraint.name] = frame[str(condition["column"])].eq(
                     condition["equals"]
                 ) & frame[target].notna()
+            elif constraint.kind == "ordering":
+                masks[constraint.name] = ordering_violation(
+                    constraint.parameters["columns"], frame, self.schema
+                )
         return masks
 
     def encoded_support(
@@ -284,6 +303,7 @@ class ConstraintEngine:
         encoded: EncodedTable,
         context_mask: np.ndarray,
         preprocessor: TabularPreprocessor,
+        context_values: pd.DataFrame | None = None,
     ) -> EncodedConstraintSupport:
         """Infer deterministic values and categorical supports from observed cells."""
 
@@ -291,6 +311,10 @@ class ConstraintEngine:
             raise ValueError("context_mask must match encoded table shape")
         row_count = encoded.values.shape[0]
         domain = preprocessor.inverse_transform(encoded)
+        if context_values is not None:
+            for feature in self.schema.features:
+                if feature.is_date and feature.name in context_values:
+                    domain[feature.name] = context_values[feature.name].array
         known = context_mask.copy()
         forced_mask = np.zeros_like(context_mask, dtype=np.bool_)
         forced_domain = pd.DataFrame(

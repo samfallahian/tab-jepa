@@ -40,7 +40,7 @@ class NumericOutputBins(nn.Module):
         fraction = (value - x[index - 1]) / width
         return y[index - 1] + fraction * (y[index] - y[index - 1])
 
-    def _decode(self, target: torch.Tensor) -> torch.Tensor:
+    def decode(self, target: torch.Tensor) -> torch.Tensor:
         base = self._interpolate(target, self.encoded_knots, self.base_knots)
         raw = base.sign() * base.abs().expm1() if self.log_transform else base
         rounded = torch.round(raw * self.factor) / self.factor
@@ -57,12 +57,12 @@ class NumericOutputBins(nn.Module):
     @torch.no_grad()
     def contains_atom(self, target: torch.Tensor, atom: float) -> torch.Tensor:
         """Whether the target and a point mass have the same rounded/clipped output."""
-        return self._decode(target.float()) == self._decode(target.new_tensor(atom).float())
+        return self.decode(target.float()) == self.decode(target.new_tensor(atom).float())
 
     @torch.no_grad()
     def forward(self, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         # Encoded targets are float32 in the data pipeline, including under AMP.
-        output = self._decode(target.float())
+        output = self.decode(target.float())
         lower_raw = output - 0.5 / self.factor
         upper_raw = output + 0.5 / self.factor
         # Clipping happens AFTER rounding. Non-grid bounds pool whole rounded
@@ -76,7 +76,7 @@ class NumericOutputBins(nn.Module):
         lower, upper = self._encode(lower_raw), self._encode(upper_raw)
         # Include the constant tails beyond the fitted grid, including tied
         # maxima whose last encoded knot is below 1 and constant columns.
-        endpoints = self._decode(target.new_tensor([-1.0, 1.0]).float())
+        endpoints = self.decode(target.new_tensor([-1.0, 1.0]).float())
         lower = torch.where(output <= endpoints[0], -torch.ones_like(lower), lower)
         upper = torch.where(output >= endpoints[1], torch.ones_like(upper), upper)
         return lower, upper

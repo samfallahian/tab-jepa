@@ -32,6 +32,7 @@ from sklearn.preprocessing import OneHotEncoder, StandardScaler
 from tabjepa.association import association_matrix
 from tabjepa.canonical import canonical_key
 from tabjepa.constraints import ConstraintEngine
+from tabjepa.data.dates import date_strings, numeric_values
 from tabjepa.schema import DatasetSchema, FeatureRole, FeatureSpec
 
 
@@ -88,13 +89,17 @@ def evaluate_data(
             "Fewer than 100 rows were supplied in at least one dataset; estimates may be noisy."
         )
 
+    associations = _evaluate_associations(real, candidate, schema, seed=seed)
+    constraints = _evaluate_constraints(candidate, candidate_source, schema)
+    privacy = _evaluate_exact_matches(real, candidate)
+    _convert_date_columns(real, schema)
+    _convert_date_columns(candidate, schema)
     column_metrics = [
         _evaluate_column(real[feature.name], candidate[feature.name], feature)
         for feature in schema.features
     ]
     fidelity = float(np.mean([metric["quality_score"] for metric in column_metrics]))
 
-    associations = _evaluate_associations(real, candidate, schema, seed=seed)
     detection = _evaluate_detection(
         real,
         candidate,
@@ -115,8 +120,6 @@ def evaluate_data(
         if utility.get("status") != "ok":
             warnings.append(str(utility["reason"]))
 
-    constraints = _evaluate_constraints(candidate, candidate_source, schema)
-    privacy = _evaluate_exact_matches(real, candidate)
     if privacy["exact_match_rate"] > 0:
         warnings.append(
             "Some candidate rows exactly match real rows. This is a screening signal, not a "
@@ -126,6 +129,7 @@ def evaluate_data(
     imputation = None
     if incomplete is not None:
         incomplete = _normalize_frame(incomplete, schema, "incomplete")
+        _convert_date_columns(incomplete, schema)
         imputation = _evaluate_imputation(real, candidate, incomplete, schema)
 
     valid_constraint_rate = 1.0 - float(constraints["rows_with_any_violation_rate"])
@@ -173,7 +177,11 @@ def _normalize_frame(frame: pd.DataFrame, schema: DatasetSchema, label: str) -> 
         raise ValueError(f"{label} data is missing schema columns: {missing}")
     normalized = frame.loc[:, schema.column_names].copy().reset_index(drop=True)
     for feature in schema.features:
-        if feature.is_numeric:
+        if feature.is_date:
+            normalized[feature.name] = date_strings(
+                numeric_values(normalized[feature.name], feature), feature.date_format
+            )
+        elif feature.is_numeric:
             normalized[feature.name] = pd.to_numeric(normalized[feature.name], errors="coerce")
         else:
             values = normalized[feature.name]
@@ -183,6 +191,12 @@ def _normalize_frame(frame: pd.DataFrame, schema: DatasetSchema, label: str) -> 
                 dtype=object,
             )
     return normalized
+
+
+def _convert_date_columns(frame: pd.DataFrame, schema: DatasetSchema) -> None:
+    for feature in schema.features:
+        if feature.is_date:
+            frame[feature.name] = numeric_values(frame[feature.name], feature)
 
 
 def _evaluate_column(real: pd.Series, candidate: pd.Series, feature: FeatureSpec) -> dict[str, Any]:
@@ -198,6 +212,8 @@ def _evaluate_column(real: pd.Series, candidate: pd.Series, feature: FeatureSpec
         "missing_similarity": missing_similarity,
     }
     if feature.is_numeric:
+        if feature.is_date:
+            common["value_unit"] = "days_since_1970-01-01"
         real_values = real.dropna().to_numpy(dtype=np.float64)
         candidate_values = candidate.dropna().to_numpy(dtype=np.float64)
         ks = _ks_statistic(real_values, candidate_values)
@@ -510,6 +526,8 @@ def sample_fidelity_metrics(
     """
     real = _normalize_frame(real, schema, "validation")
     candidate = _normalize_frame(candidate, schema, "sample")
+    _convert_date_columns(real, schema)
+    _convert_date_columns(candidate, schema)
     columns = [_evaluate_column(real[f.name], candidate[f.name], f) for f in schema.features]
     detection = _evaluate_detection(
         real, candidate, schema, seed=seed, max_rows=2 * min(len(real), len(candidate)),
@@ -694,8 +712,9 @@ def _evaluate_constraints(
     source = candidate_source.loc[:, schema.column_names].reset_index(drop=True)
     for feature in schema.features:
         if feature.is_numeric:
-            parsed = pd.to_numeric(source[feature.name], errors="coerce")
-            masks[f"{feature.name}_numeric_parse"] = source[feature.name].notna() & parsed.isna()
+            parsed = numeric_values(source[feature.name], feature)
+            kind = "date" if feature.is_date else "numeric"
+            masks[f"{feature.name}_{kind}_parse"] = source[feature.name].notna() & parsed.isna()
     row_violation = pd.Series(False, index=candidate.index)
     counts: dict[str, int] = {}
     rates: dict[str, float] = {}
@@ -804,7 +823,8 @@ def _evaluate_imputation(
         if feature.is_numeric:
             left = incomplete.loc[mask, feature.name].to_numpy(dtype=np.float64)
             right = candidate.loc[mask, feature.name].to_numpy(dtype=np.float64)
-            altered += int((~np.isclose(left, right, equal_nan=True)).sum())
+            rtol = 0.0 if feature.is_date else 1e-5
+            altered += int((~np.isclose(left, right, rtol=rtol, equal_nan=True)).sum())
         else:
             left = _discrete_keys(incomplete.loc[mask, feature.name])
             right = _discrete_keys(candidate.loc[mask, feature.name])

@@ -8,6 +8,7 @@ from typing import Any
 
 import yaml
 
+from tabjepa.data.dates import date_bound, validate_date_format
 from tabjepa.schema import (
     ConstraintSpec,
     DatasetSchema,
@@ -23,11 +24,12 @@ TYPE_ALIASES = {"discrete": "count", "integer": "count", "category": "categorica
 SUPPORTED_TRANSFORMS = {
     "continuous": {"quantile", "log1p_quantile"},
     "count": {"quantile", "log1p_quantile"},
+    "date": {"quantile"},
     "ordinal": {"ordered_vocabulary"},
     "categorical": {"vocabulary"},
     "boolean": {"vocabulary"},
 }
-SUPPORTED_CONSTRAINTS = {"derived_mapping", "conditional_missing"}
+SUPPORTED_CONSTRAINTS = {"derived_mapping", "conditional_missing", "ordering"}
 
 
 @dataclass(frozen=True)
@@ -46,6 +48,7 @@ class CsvOptions:
     allow_extra_columns: bool = False
     decimal: str = "."
     thousands: str | None = None
+    date_format: str = "%Y-%m-%d"
 
 
 @dataclass(frozen=True)
@@ -95,7 +98,7 @@ def load_metadata(path: str | Path) -> DatasetMetadata:
         input_columns.append(name)
         roles[name] = role
         if role in MODELED_ROLES:
-            modeled_features.append(_parse_feature(column, role))
+            modeled_features.append(_parse_feature(column, role, csv_options.date_format))
 
     constraints = tuple(
         _parse_constraint(item, index)
@@ -145,6 +148,7 @@ def _parse_csv(payload: dict[str, Any]) -> CsvOptions:
     skiprows = int(payload.get("skiprows", 0))
     if skiprows < 0:
         raise MetadataError("csv.skiprows must be nonnegative")
+    date_format = _parse_date_format(payload.get("date_format", "%Y-%m-%d"), "csv.date_format")
     return CsvOptions(
         delimiter=delimiter,
         encoding=str(payload.get("encoding", "utf-8")),
@@ -160,10 +164,11 @@ def _parse_csv(payload: dict[str, Any]) -> CsvOptions:
         allow_extra_columns=bool(payload.get("allow_extra_columns", False)),
         decimal=str(payload.get("decimal", ".")),
         thousands=_optional_text(payload.get("thousands")),
+        date_format=date_format,
     )
 
 
-def _parse_feature(payload: dict[str, Any], role: str) -> FeatureSpec:
+def _parse_feature(payload: dict[str, Any], role: str, csv_date_format: str) -> FeatureSpec:
     name = str(payload["name"])
     raw_type = _required_text(payload, "type", f"columns[{name}].type").lower()
     normalized_type = TYPE_ALIASES.get(raw_type, raw_type)
@@ -179,6 +184,7 @@ def _parse_feature(payload: dict[str, Any], role: str) -> FeatureSpec:
     defaults = {
         "continuous": ("quantile", "mixture_logistic"),
         "count": ("quantile", "mixture_logistic"),
+        "date": ("quantile", "mixture_logistic"),
         "ordinal": ("ordered_vocabulary", "categorical"),
         "categorical": ("vocabulary", "categorical"),
         "boolean": ("vocabulary", "categorical"),
@@ -193,7 +199,7 @@ def _parse_feature(payload: dict[str, Any], role: str) -> FeatureSpec:
     allowed_decoders = (
         {"mixture_logistic", "zero_inflated_mixture_logistic"}
         if kind in {FeatureKind.CONTINUOUS, FeatureKind.COUNT}
-        else {"categorical"}
+        else {default_decoder}
     )
     if decoder not in allowed_decoders:
         raise MetadataError(
@@ -217,8 +223,19 @@ def _parse_feature(payload: dict[str, Any], role: str) -> FeatureSpec:
         raise MetadataError(
             f"Column {name!r} relationship_groups and missing_values must be YAML lists"
         )
-    lower = _optional_number(bounds.get("lower"), f"columns[{name}].bounds.lower")
-    upper = _optional_number(bounds.get("upper"), f"columns[{name}].bounds.upper")
+    date_format = csv_date_format
+    if kind is FeatureKind.DATE:
+        date_format = _parse_date_format(payload.get("format", csv_date_format), f"columns[{name}].format")
+        if categories:
+            raise MetadataError(f"Date column {name!r} cannot declare categories")
+        try:
+            lower = date_bound(bounds.get("lower"), date_format)
+            upper = date_bound(bounds.get("upper"), date_format)
+        except ValueError as error:
+            raise MetadataError(f"Column {name!r} has invalid date bounds: {error}") from error
+    else:
+        lower = _optional_number(bounds.get("lower"), f"columns[{name}].bounds.lower")
+        upper = _optional_number(bounds.get("upper"), f"columns[{name}].bounds.upper")
     if lower is not None and upper is not None and lower > upper:
         raise MetadataError(f"Column {name!r} lower bound exceeds upper bound")
     decimal_places_value = payload.get("decimal_places")
@@ -253,7 +270,18 @@ def _parse_feature(payload: dict[str, Any], role: str) -> FeatureSpec:
         derived_from=_optional_text(payload.get("derived_from")),
         high_cardinality_threshold=high_cardinality_threshold,
         missing_values=tuple(str(value) for value in missing_values),
+        date_format=date_format,
     )
+
+
+def _parse_date_format(value: Any, path: str) -> str:
+    if not isinstance(value, str):
+        raise MetadataError(f"{path} must be a date format string")
+    try:
+        validate_date_format(value)
+    except ValueError as error:
+        raise MetadataError(f"{path}: {error}") from error
+    return value
 
 
 def _parse_constraint(payload: Any, index: int) -> ConstraintSpec:
@@ -276,6 +304,8 @@ def _parse_constraint(payload: Any, index: int) -> ConstraintSpec:
         raise MetadataError(f"Constraint {name!r} severity must be hard or soft")
     if enforcement not in {"repair", "validate"}:
         raise MetadataError(f"Constraint {name!r} enforcement must be repair or validate")
+    if kind == "ordering" and enforcement != "validate":
+        raise MetadataError(f"Constraint {name!r} ordering requires enforcement: validate")
     weight = parameters.get("weight", 1.0)
     if isinstance(weight, bool) or not isinstance(weight, (int, float)) or weight < 0:
         raise MetadataError(f"Constraint {name!r} weight must be a nonnegative number")
@@ -324,6 +354,20 @@ def _validate_constraints(
             ):
                 raise MetadataError(
                     f"Constraint {constraint.name!r} if.equals is outside the source categories"
+                )
+        elif constraint.kind == "ordering":
+            ordered = parameters.get("columns")
+            if not isinstance(ordered, list) or len(ordered) < 2 or any(
+                not isinstance(name, str) or name not in columns for name in ordered
+            ) or len(set(ordered)) != len(ordered):
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} ordering requires at least two distinct modeled columns"
+                )
+            if not all(features[name].is_numeric for name in ordered) or len(
+                {features[name].is_date for name in ordered}
+            ) != 1:
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} ordering columns must all be dates or all numeric"
                 )
 
 

@@ -16,7 +16,9 @@ from tabjepa.constraints import (
     ConstraintViolationError,
     EncodedConstraintSupport,
     derived_mapping_mismatch,
+    ordering_violation,
 )
+from tabjepa.data.dates import date_csv_dtypes, date_strings, numeric_values
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.models.model import TabJEPAFlowModel
 from tabjepa.schema import ValueState
@@ -73,14 +75,14 @@ def encode_conditions(
     if unknown_columns:
         raise ValueError(f"Unknown condition columns: {unknown_columns}")
 
+    _validate_domain_conditions(preprocessor, condition_frame)
+    _validate_condition_constraints(preprocessor, condition_frame)
     full_frame = pd.DataFrame(
         {name: pd.Series([pd.NA] * row_count) for name in schema.column_names}
     )
     for name in condition_frame.columns:
         full_frame[name] = condition_frame[name].reset_index(drop=True)
 
-    _validate_domain_conditions(preprocessor, condition_frame)
-    _validate_condition_constraints(preprocessor, condition_frame)
     encoded = preprocessor.transform(full_frame)
     mask = np.zeros_like(encoded.states, dtype=np.bool_)
     for name in condition_frame.columns:
@@ -94,6 +96,8 @@ def encode_conditions(
     encoded.values[~mask] = 0.0
     encoded.states[~mask] = int(ValueState.ARTIFICIAL_MASK)
     normalized = preprocessor.inverse_transform(encoded)[list(condition_frame.columns)]
+    for name in set(date_csv_dtypes(schema)) & set(condition_frame.columns):
+        normalized[name] = condition_frame[name]
     return ConditionBatch(encoded=encoded, mask=mask, frame=normalized)
 
 
@@ -126,7 +130,7 @@ def synthesize(
     states = torch.from_numpy(batch.encoded.states).to(device)
     condition_mask = torch.from_numpy(batch.mask).to(device)
     engine = ConstraintEngine(preprocessor.schema, preprocessor)
-    support = engine.encoded_support(batch.encoded, batch.mask, preprocessor)
+    support = engine.encoded_support(batch.encoded, batch.mask, preprocessor, batch.frame)
     support_tensors = _support_tensors(support, device)
     condition_columns = pd.DataFrame(batch.mask, columns=preprocessor.schema.column_names)
 
@@ -146,6 +150,8 @@ def synthesize(
         # missing. The relationship therefore holds by construction, and the constraint
         # report counts only violations the model is actually responsible for.
         drawn = _decode_samples(preprocessor, sampled_values, sampled_states)
+        for name in set(date_csv_dtypes(preprocessor.schema)) & set(batch.frame.columns):
+            drawn[name] = batch.frame[name].iloc[pending].array
         rebuilt, _ = preprocessor.reconstruct_derived(
             drawn, protected=condition_columns.iloc[pending].reset_index(drop=True)
         )
@@ -236,6 +242,8 @@ def encode_imputation(
             raise ValueError(f"Unknown values for observed column {name!r}: {bad_values}")
 
     normalized = preprocessor.inverse_transform(encoded)
+    for name in date_csv_dtypes(schema):
+        normalized[name] = full_frame[name]
     encoded.values[~mask] = 0.0
     encoded.states[~mask] = int(ValueState.ARTIFICIAL_MASK)
     return ImputationBatch(
@@ -275,7 +283,7 @@ def impute(
     states = torch.from_numpy(batch.encoded.states).to(device)
     condition_mask = torch.from_numpy(batch.mask).to(device)
     engine = ConstraintEngine(preprocessor.schema, preprocessor)
-    support = engine.encoded_support(batch.encoded, batch.mask, preprocessor)
+    support = engine.encoded_support(batch.encoded, batch.mask, preprocessor, batch.frame)
     support_tensors = _support_tensors(support, device)
     forced_missing = torch.from_numpy(
         support.mask & (support.states != int(ValueState.OBSERVED))
@@ -312,6 +320,10 @@ def impute(
         # education-num that disagrees with the education they also supplied, that is a
         # conflict for the constraint pass to resolve, not for reconstruction.
         drawn = _decode_samples(preprocessor, sampled_values, sampled_states)
+        for name in date_csv_dtypes(preprocessor.schema):
+            drawn[name] = drawn[name].where(
+                ~immutable_cells[name].to_numpy()[pending], batch.frame[name].iloc[pending].array
+            )
         rebuilt, _ = preprocessor.reconstruct_derived(
             drawn, protected=immutable_cells.iloc[pending].reset_index(drop=True)
         )
@@ -642,15 +654,21 @@ def _validate_domain_conditions(
             raise ValueError(f"Condition column {name!r} is not nullable")
         if not feature.is_numeric:
             continue
-        numeric = pd.to_numeric(series, errors="coerce")
+        numeric = numeric_values(series, feature)
         invalid = ~missing & numeric.isna()
         if bool(invalid.any()):
+            if feature.is_date:
+                raise ValueError(f"Condition column {name!r} requires dates in {feature.date_format}")
             raise ValueError(f"Condition column {name!r} contains non-numeric values")
         observed = numeric[~missing].astype(float)
         if feature.lower is not None and bool((observed < feature.lower).any()):
-            raise ValueError(f"Condition column {name!r} contains values below {feature.lower}")
+            lower = date_strings([feature.lower], feature.date_format).iloc[0] if feature.is_date else feature.lower
+            raise ValueError(f"Condition column {name!r} contains values below {lower}")
         if feature.upper is not None and bool((observed > feature.upper).any()):
-            raise ValueError(f"Condition column {name!r} contains values above {feature.upper}")
+            upper = date_strings([feature.upper], feature.date_format).iloc[0] if feature.is_date else feature.upper
+            raise ValueError(f"Condition column {name!r} contains values above {upper}")
+        if feature.is_date:
+            condition_frame[name] = date_strings(numeric, feature.date_format)
         decimal_places = feature.effective_decimal_places
         if decimal_places is not None:
             rounded = observed.round(decimal_places)
@@ -682,6 +700,8 @@ def _validate_condition_constraints(
             mismatch = condition_frame[source].eq(condition["equals"]) & condition_frame[
                 target
             ].notna()
+        elif constraint.kind == "ordering" and constraint.severity == "hard":
+            mismatch = ordering_violation(constraint.parameters["columns"], condition_frame, preprocessor.schema)
         else:
             continue
         if bool(mismatch.any()):
@@ -707,6 +727,8 @@ def _validate_observed_constraints(
             source = str(condition["column"])
             target = str(constraint.parameters["target"])
             mismatch = frame[source].eq(condition["equals"]) & frame[target].notna()
+        elif constraint.kind == "ordering" and constraint.severity == "hard":
+            mismatch = ordering_violation(constraint.parameters["columns"], frame, preprocessor.schema)
         else:
             continue
         if bool(mismatch.any()):
@@ -749,7 +771,9 @@ def _summarize_completion_uncertainty(
                 "mode_probability": np.nan,
             }
             if feature.is_numeric and not observed.empty:
-                numeric = pd.to_numeric(observed).astype(float)
+                numeric = numeric_values(observed, feature).astype(float)
+                if feature.is_date:
+                    record["value_unit"] = "days_since_1970-01-01"
                 record.update(
                     {
                         "mean": float(numeric.mean()),

@@ -7,10 +7,10 @@ import json
 from pathlib import Path
 
 import pandas as pd
-
 import torch
 
 from tabjepa.checkpoint import load_checkpoint
+from tabjepa.data.dates import date_csv_dtypes
 from tabjepa.device import configure_matmul_precision, resolve_device, seed_everything
 from tabjepa.synthesis import synthesize
 
@@ -76,7 +76,9 @@ def main() -> None:
         if not isinstance(conditions, dict):
             raise ValueError("--conditions must decode to a JSON object")
     elif args.conditions_csv is not None:
-        conditions = pd.read_csv(Path(args.conditions_csv).expanduser().resolve())
+        conditions = pd.read_csv(
+            Path(args.conditions_csv).expanduser().resolve(), dtype=date_csv_dtypes(preprocessor.schema)
+        )
     frame, report = synthesize(
         model,
         preprocessor,
