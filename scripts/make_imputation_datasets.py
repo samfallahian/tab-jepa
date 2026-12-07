@@ -165,7 +165,7 @@ def discover_datasets(repo_root: Path, only: list[str] | None) -> list[dict]:
 
     found = []
     for config_path in sorted((repo_root / "configs").glob("*.yaml")):
-        if config_path.name.endswith("-smoke.yaml"):
+        if config_path.name == "default.yaml" or config_path.name.endswith("-smoke.yaml"):
             continue
         payload = yaml.safe_load(config_path.read_text()) or {}
         data = payload.get("data") or {}

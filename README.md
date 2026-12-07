@@ -70,7 +70,6 @@ source .venv/bin/activate
 uv pip install -e '.[dev]'
 
 tabjepa-train \
-  --config configs/adult.yaml \
   --csv-path /path/to/adults.csv \
   --metadata-path metadata/adult.yaml
 tabjepa-sample \
@@ -79,9 +78,26 @@ tabjepa-sample \
   --output outputs/adult-synthetic.csv
 ```
 
-`tabjepa-train --config configs/adult.yaml` writes to the config's `output.directory`
-(`artifacts/adult/`), which is where the examples below read from. The benchmark runner
-with `--isolate-checkpoints` instead writes to
+Without `--config`, training uses [`configs/default.yaml`](configs/default.yaml) and
+writes to `artifacts/<dataset>/` under your working directory. The dataset name comes from
+`dataset.name` in the metadata YAML, so the command above writes to `artifacts/adult/`.
+Use `--output-directory` to choose a different location.
+
+If your dataset already has a config, pass just its path. To create a reusable config for
+a new dataset, give the generator its CSV and metadata YAML. The generated config includes
+the paths and all default hyperparameters, which you can edit before training.
+
+```bash
+tabjepa-train --config configs/adult.yaml
+
+tabjepa-generate-config \
+  --csv-path data/my_dataset.csv \
+  --metadata-path metadata/my_dataset.yaml \
+  --output configs/my_dataset.yaml
+tabjepa-train --config configs/my_dataset.yaml
+```
+
+The benchmark runner with `--isolate-checkpoints` writes to
 `artifacts/runs/<timestamp>/checkpoints/<dataset>/`, leaving earlier weights untouched;
 after a benchmark run, substitute that path (or
 `artifacts/runs/latest/checkpoints/adult/`) in any command below. Both directories hold

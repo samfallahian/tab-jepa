@@ -28,9 +28,13 @@ tabjepa-train = "tabjepa.train:main"
 tabjepa-sample = "tabjepa.sample:main"
 tabjepa-impute = "tabjepa.impute:main"
 tabjepa-evaluate = "tabjepa.evaluate:main"
+tabjepa-generate-config = "tabjepa.config:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/tabjepa"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"configs/default.yaml" = "tabjepa/default.yaml"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

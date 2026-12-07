@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+import argparse
+import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
 import yaml
+
+from tabjepa.data.metadata import load_metadata
 
 
 def load_config(path: str | Path) -> dict[str, Any]:
@@ -46,3 +50,53 @@ def project_path(value: str | Path, config: dict[str, Any] | None = None) -> Pat
         return candidate
     invocation = path.resolve()
     return invocation if invocation.exists() else candidate
+
+
+def dataset_config(
+    csv_path: str | Path,
+    metadata_path: str | Path,
+    output_directory: str | Path | None = None,
+) -> tuple[dict[str, Any], str]:
+    """Bind the default recipe to a dataset using paths from the working directory."""
+
+    template = Path(__file__).with_name("default.yaml")
+    if not template.is_file():  # Source checkout or editable install.
+        template = Path(__file__).resolve().parents[2] / "configs" / "default.yaml"
+    config = load_config(template)
+    del config["_config_path"]
+
+    metadata = load_metadata(metadata_path)
+    name = re.sub(r"[^\w.-]+", "-", metadata.schema.name).strip(".-") or "dataset"
+    config["data"]["csv_path"] = str(project_path(csv_path))
+    config["data"]["metadata_path"] = str(metadata.source_path)
+    if output_directory is None:
+        output_directory = Path("artifacts") / name
+    config["output"]["directory"] = str(project_path(output_directory))
+    return config, name
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Generate a dataset YAML from the default config.")
+    parser.add_argument("--csv-path", required=True, help="Path to the dataset CSV")
+    parser.add_argument("--metadata-path", required=True, help="Path to the dataset metadata YAML")
+    parser.add_argument("--output", help="Config file to create (default: configs/<dataset>.yaml)")
+    parser.add_argument(
+        "--output-directory", help="Training artifact directory (default: artifacts/<dataset>)"
+    )
+    args = parser.parse_args()
+    try:
+        config, name = dataset_config(args.csv_path, args.metadata_path, args.output_directory)
+        destination = project_path(args.output or Path("configs") / f"{name}.yaml")
+        contents = yaml.safe_dump(config, sort_keys=False)
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        with destination.open("x", encoding="utf-8") as handle:
+            handle.write(contents)
+    except FileExistsError as error:
+        parser.error(f"{error.filename} already exists. Choose a different --output path.")
+    except (OSError, ValueError, yaml.YAMLError) as error:
+        parser.error(str(error))
+    print(destination)
+
+
+if __name__ == "__main__":
+    main()

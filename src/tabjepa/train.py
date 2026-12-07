@@ -14,6 +14,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import torch
+import yaml
 from torch.utils.data import DataLoader
 
 from tabjepa.association import (
@@ -24,7 +25,7 @@ from tabjepa.association import (
     structured_pairs,
 )
 from tabjepa.checkpoint import load_checkpoint, save_checkpoint
-from tabjepa.config import load_config, project_path
+from tabjepa.config import dataset_config, load_config, project_path
 from tabjepa.data.csv_loader import load_csv_dataset
 from tabjepa.data.dataset import TabularTensorDataset
 from tabjepa.data.metadata import load_metadata
@@ -773,6 +774,18 @@ def _validate_flow_options(config: dict) -> None:
                          + '. Use the final dataset configs; see configs/README.md.')
 
 
+def _resolve_training_config(config: dict, validation_rows: int) -> dict:
+    if config.get("flow_selection") != "auto":
+        return config
+    # Heart Disease's 45-row validation split gave noisy sample-quality metrics.
+    if validation_rows >= 100 and int(config.get("association_rows", 0)) >= 2:
+        resolved = {**config, "flow_selection": "sample_quality"}
+    else:
+        resolved = {**config, "flow_selection": "loss", "association_rows": 0}
+    print(f"flow_selection={resolved['flow_selection']} (auto; validation rows={validation_rows})")
+    return resolved
+
+
 def train_flow(
     model: TabJEPAFlowModel,
     loader: DataLoader,
@@ -1358,7 +1371,7 @@ def run(config: dict) -> Path:
     test_frame.to_csv(holdout_path, index=False)
     print(f"holdout={holdout_path} rows={len(test_frame):,} source=test-split")
 
-    training_config = config["training"]
+    training_config = _resolve_training_config(config["training"], len(validation_frame))
     sampling_rounds = int(config["sampling"].get("refinement_rounds", 0))
     association = _build_association_reference(
         preprocessor, validation_frame, training_config, sampling_rounds
@@ -1494,7 +1507,7 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     output_config["training"]["representation_epochs"] = 0
     output_config["training"]["joint_epochs"] = 0
     output_config["flow_source_checkpoint"] = str(source)
-    training = output_config["training"]
+    training = _resolve_training_config(output_config["training"], len(validation_frame))
     if int(training["flow_epochs"]) <= 0:
         raise ValueError("flow-only training requires positive flow_epochs")
     reference = _build_association_reference(
@@ -1523,24 +1536,49 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--config", default="configs/adult.yaml")
-    parser.add_argument("--training-seed", type=int, help="Override training randomness; preserve the config split/validation seed")
-    parser.add_argument("--csv-path", help="Override data.csv_path from the configuration")
-    parser.add_argument("--flow-from-checkpoint", help="Reuse a checkpoint's representation and splits; retrain only the flow")
-    parser.add_argument("--output-directory", help="Override output.directory")
     parser.add_argument(
-        "--metadata-path", help="Override data.metadata_path from the configuration"
+        "--config", help="Dataset config YAML (uses defaults when omitted)"
+    )
+    parser.add_argument(
+        "--csv-path", help="Path to the dataset CSV (required without --config)"
+    )
+    parser.add_argument(
+        "--metadata-path", help="Path to the dataset metadata YAML (required without --config)"
+    )
+    parser.add_argument(
+        "--output-directory", help="Override the training artifact directory"
+    )
+    parser.add_argument(
+        "--training-seed", type=int,
+        help="Override training randomness while preserving the config split/validation seed",
+    )
+    parser.add_argument(
+        "--flow-from-checkpoint",
+        help="Reuse a checkpoint's representation and splits to retrain only the flow",
     )
     args = parser.parse_args()
-    config = load_config(args.config)
+    try:
+        if args.config is None:
+            if not args.csv_path or not args.metadata_path:
+                parser.error("--csv-path and --metadata-path are required without --config")
+            config, _ = dataset_config(args.csv_path, args.metadata_path, args.output_directory)
+        else:
+            config = load_config(args.config)
+            data = config.setdefault("data", {})
+            if not isinstance(data, dict):
+                parser.error("data in the configuration must be a mapping")
+            for key, override in (("csv_path", args.csv_path), ("metadata_path", args.metadata_path)):
+                if override:
+                    data[key] = override
+                if not data.get(key):
+                    flag = key.replace("_", "-")
+                    parser.error(f"Set data.{key} in the configuration or pass --{flag}")
+            if args.output_directory:
+                config["output"]["directory"] = args.output_directory
+    except (OSError, ValueError, TypeError, yaml.YAMLError) as error:
+        parser.error(str(error))
     if args.training_seed is not None:
         config["training"]["seed"] = args.training_seed
-    if args.csv_path:
-        config["data"]["csv_path"] = args.csv_path
-    if args.metadata_path:
-        config["data"]["metadata_path"] = args.metadata_path
-    if args.output_directory:
-        config["output"]["directory"] = args.output_directory
     source_checkpoint = args.flow_from_checkpoint or config.get("flow_source_checkpoint")
     if source_checkpoint:
         run_flow_from_checkpoint(config, project_path(source_checkpoint, config))
