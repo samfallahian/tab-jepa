@@ -18,28 +18,6 @@
 
 set -Eeuo pipefail
 
-# ---------------------------------------------------------------------------
-# Dataset table: name | config (full) | rows to generate
-#
-# Nothing else is declared here. The metadata path, CSV path and artifact
-# directory are read out of the config itself at run time, so this table cannot
-# drift away from configs/ the way a second copy of those paths would.
-#
-# Row counts: 20,000 is this project's established figure -- it is what the
-# Adult run chain used and what puts association-retention sampling noise at
-# sd 0.5-0.6% (95% band +/-1.1%), which is the resolution needed to call a
-# difference between two runs real. Credit Card Fraud gets 50,000 because at a
-# 0.172% positive rate a 20,000-row sample is expected to contain only ~34
-# frauds, too few to say anything about the minority class.
-#
-# Caveat worth knowing rather than hiding: downstream utility trains a model on
-# *all* candidate rows and compares it with one trained on the real training
-# split. Generating far more rows than the real training set therefore gives the
-# synthetic model a data-quantity advantage, which matters most for Heart
-# Disease (212 real training rows). Read `utility_relative` on that dataset with
-# that in mind, or re-sample it with `--rows 212`.
-# ---------------------------------------------------------------------------
-# Standard configs contain the current recipe; no --config-suffix is needed.
 DATASET_TABLE=(
   "adult|configs/adult.yaml|20000"
   "california_housing|configs/california_housing.yaml|20000"
