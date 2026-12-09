@@ -80,6 +80,7 @@ class MixtureLogisticHead(nn.Module):
         output_bins: NumericOutputBins | None = None,
         atom_interval: tuple[float, float] | None = None,
         boundary: str = "truncate",
+        atom_runs: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         """``boundary`` decides what happens to logistic mass outside ``[-1, 1]``.
 
@@ -129,6 +130,16 @@ class MixtureLogisticHead(nn.Module):
         # already stored in the checkpoint, so keeping them out of the state dict
         # leaves checkpoints written before this change loadable.
         self.register_buffer("quantile_knots", knots, persistent=False)
+        # Atom runs (``TabularPreprocessor.encoded_atom_runs``): encoded intervals
+        # that decode to a single tied value. Non-persistent for the same reason as
+        # the knots; empty for preprocessors fitted without atom runs, which leaves
+        # ``bin_edges`` exactly as it was.
+        run_lower, run_upper = (
+            (torch.as_tensor(atom_runs[0]), torch.as_tensor(atom_runs[1]))
+            if atom_runs is not None else (torch.zeros(0), torch.zeros(0))
+        )
+        self.register_buffer("atom_run_lower", run_lower.float().flatten(), persistent=False)
+        self.register_buffer("atom_run_upper", run_upper.float().flatten(), persistent=False)
 
     def bin_edges(self, target: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Output-precision bins when enabled, otherwise legacy quantile smoothing.
@@ -168,6 +179,29 @@ class MixtureLogisticHead(nn.Module):
         # same raw value, so the top bin runs to the end of the range -- otherwise
         # that mass belongs to no bin at all.
         upper = torch.where(target >= knots[-1], torch.ones_like(upper), upper)
+        if self.atom_run_lower.numel():
+            # A tied value encodes at the centre of its atom run and the whole run
+            # decodes to it, so the run is its bin: exactly the encoded preimage of
+            # the output, with no midpoint smoothing to leak into or out of it.
+            runs_lower, runs_upper = self.atom_run_lower, self.atom_run_upper
+            point = target.detach().contiguous()
+            count = runs_lower.numel()
+            run = (torch.searchsorted(runs_lower, point, right=True) - 1).clamp_min(0)
+            inside = (target > runs_lower[run]) & (target < runs_upper[run])
+            # Any other target keeps its smoothing bin, but clipped to the gap between
+            # the neighbouring runs: a light value just past a tie can round onto the
+            # run's edge in float32, and its midpoint bin must not claim the tie.
+            below = torch.searchsorted(runs_upper, point, right=True) - 1
+            above = torch.searchsorted(runs_lower, point, right=False)
+            has_below, has_above = below >= 0, above < count
+            lower = torch.where(
+                has_below, torch.maximum(lower, runs_upper[below.clamp(0, count - 1)]), lower
+            )
+            upper = torch.where(
+                has_above, torch.minimum(upper, runs_lower[above.clamp(0, count - 1)]), upper
+            )
+            lower = torch.where(inside, runs_lower[run], lower)
+            upper = torch.where(inside, runs_upper[run], upper)
         half = 0.5 * (upper - lower).clamp_min(self.MINIMUM_BIN_WIDTH)
         center = 0.5 * (lower + upper)
         return (center - half).clamp(min=-1.0), (center + half).clamp(max=1.0)
@@ -438,6 +472,10 @@ class HeterogeneousDecoder(nn.Module):
                         torch.from_numpy(preprocessor.encoded_quantile_knots(feature.name)),
                         zero_inflated_likelihood=zero_likelihood,
                         boundary=boundary,
+                        atom_runs=tuple(
+                            torch.from_numpy(edges)
+                            for edges in preprocessor.encoded_atom_runs(feature.name)
+                        ),
                         atom_interval=(
                             preprocessor.numeric_atom_interval(feature.name)
                             if zero_inflated and zero_likelihood == "output_mixture" else None

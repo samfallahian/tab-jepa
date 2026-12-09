@@ -393,3 +393,131 @@ def test_numeric_boundary_is_read_from_the_model_config_and_defaults_to_truncate
         HeterogeneousDecoder(schema, prep, {**config, "numeric_boundary": "clamp"})
     with pytest.raises(ValueError, match="boundary"):
         MixtureLogisticHead(4, 2, False, torch.tensor([-1.0, 1.0]), boundary="fold")
+
+
+def _atom_prep(atom_runs=True):
+    values = np.concatenate([np.full(460, 40), np.full(90, 50), [51], np.full(3, 52),
+                             np.full(40, 60), np.arange(1, 100), np.arange(1, 100, 3)])
+    feature = FeatureSpec("hours", FeatureKind.COUNT)
+    return TabularPreprocessor(DatasetSchema("toy", (feature,)), atom_runs=atom_runs).fit(
+        pd.DataFrame({"hours": values})
+    )
+
+
+def _atom_head(prep, boundary, mean, log_scale, precision=False):
+    head = MixtureLogisticHead(
+        1, 1, False, torch.from_numpy(prep.encoded_quantile_knots("hours")),
+        boundary=boundary,
+        output_bins=NumericOutputBins(prep, prep.schema.features[0]) if precision else None,
+        atom_runs=tuple(torch.from_numpy(edge) for edge in prep.encoded_atom_runs("hours")),
+    )
+    with torch.no_grad():
+        head.projection.weight.zero_()
+        head.projection.bias.copy_(torch.tensor([0.0, mean, log_scale]))
+    return head
+
+
+@pytest.mark.parametrize("precision", [False, True])
+@pytest.mark.parametrize("boundary", ["truncate", "reflect"])
+@pytest.mark.parametrize("tie", [40, 50, 60])
+def test_atom_run_is_the_likelihood_bin_and_matches_decoded_samples(boundary, tie, precision):
+    """With atom runs the probability the head assigns to a tied value matches the
+    share of its draws that *decode* to that value; legacy knots credit the tie
+    with mass that decodes to its right-hand neighbours.
+
+    Quantile bins credit exactly the run. Rounding can add a sliver on either side
+    where a non-atom neighbour is interpolated (50's neighbour 51 here), so the
+    decoded share may exceed the bin by that sliver; output-precision bins include
+    it and agree exactly.
+    """
+
+    prep = _atom_prep()
+    target = torch.tensor([prep.encoded_numeric_value("hours", tie)])
+    lower, upper = prep.encoded_atom_runs("hours")
+    run = int(np.flatnonzero((lower < target.item()) & (target.item() < upper))[0])
+    for mean, log_scale in [(target.item(), -3.0), (target.item() + 0.05, -2.5)]:
+        head = _atom_head(prep, boundary, mean, log_scale, precision)
+        edges = head.bin_edges(target)
+        if precision:
+            assert edges[0].item() <= lower[run] + 1e-6 and edges[1].item() >= upper[run] - 1e-6
+        else:
+            assert edges[0].item() == pytest.approx(lower[run], abs=1e-6)
+            assert edges[1].item() == pytest.approx(upper[run], abs=1e-6)
+        with torch.no_grad():
+            probability = head.negative_log_likelihood(torch.zeros(1, 1), target, -1.).neg().exp()
+            draws = head.sample(torch.zeros(40000, 1), -1., torch.Generator().manual_seed(17))
+        frequency = (_decode(prep, draws) == tie).mean()
+        if precision:
+            assert probability.item() == pytest.approx(frequency, abs=.008)
+        else:
+            assert -.008 < frequency - probability.item() < .02
+
+    if tie != 40 or precision:
+        return
+    # The 40 tie's legacy run interpolates 40 -> 41 -> 42 (see the preprocessing test).
+    legacy = _atom_prep(atom_runs=False)
+    head = MixtureLogisticHead(
+        1, 1, False, torch.from_numpy(legacy.encoded_quantile_knots("hours")), boundary=boundary,
+    )
+    legacy_target = torch.tensor([legacy.encoded_numeric_value("hours", tie)])
+    with torch.no_grad():
+        head.projection.weight.zero_()
+        head.projection.bias.copy_(torch.tensor([0.0, legacy_target.item() + 0.05, -2.5]))
+        probability = head.negative_log_likelihood(torch.zeros(1, 1), legacy_target, -1.).neg().exp()
+        draws = head.sample(torch.zeros(40000, 1), -1., torch.Generator().manual_seed(17))
+    assert (_decode(legacy, draws) == tie).mean() < probability.item() - .05
+
+
+def test_decoder_heads_receive_atom_runs_and_legacy_heads_have_none():
+    prep = _atom_prep()
+    model_config = {"embedding_dim": 4, "continuous_mixture_components": 2}
+    head = HeterogeneousDecoder(prep.schema, prep, model_config).value_heads[0]
+    lower, upper = prep.encoded_atom_runs("hours")
+    assert lower.size >= 4
+    torch.testing.assert_close(head.atom_run_lower, torch.from_numpy(lower).float())
+    torch.testing.assert_close(head.atom_run_upper, torch.from_numpy(upper).float())
+    assert "atom_run_lower" not in head.state_dict()
+    legacy = HeterogeneousDecoder(prep.schema, _atom_prep(False), model_config).value_heads[0]
+    assert legacy.atom_run_lower.numel() == 0
+
+
+def test_output_mixture_atom_interval_covers_an_unrounded_atom_run():
+    """A continuous zero atom without declared precision used to have a zero-width
+    preimage; with atom runs its preimage is the whole run."""
+
+    values = np.concatenate([np.zeros(300), np.linspace(0.01, 5.0, 700)])
+    feature = FeatureSpec("x", FeatureKind.CONTINUOUS, lower=0.0)
+    prep = TabularPreprocessor(DatasetSchema("toy", (feature,)), atom_runs=True).fit(
+        pd.DataFrame({"x": values})
+    )
+    lower, upper = prep.numeric_atom_interval("x")
+    assert lower == -1.0
+    assert upper == pytest.approx(2 * 0.3 - 1, abs=1e-9)
+    zero = prep.encoded_numeric_value("x", 0.0)
+    assert lower < zero < upper
+
+
+def test_light_value_on_a_run_edge_does_not_claim_the_tie():
+    """0.1 + 0.2 encodes just past the 0.3 run and rounds onto its edge in float32.
+    Its smoothing bin must stay on its own side of the run."""
+
+    generator = np.random.default_rng(0)
+    values = np.concatenate([np.full(2000, .3), [.1 + .2] * 3, generator.uniform(0, 1, 8000)])
+    feature = FeatureSpec("x", FeatureKind.CONTINUOUS)
+    prep = TabularPreprocessor(DatasetSchema("toy", (feature,)), atom_runs=True).fit(
+        pd.DataFrame({"x": values})
+    )
+    head = MixtureLogisticHead(
+        1, 1, False, torch.from_numpy(prep.encoded_quantile_knots("x")),
+        atom_runs=tuple(torch.from_numpy(edge) for edge in prep.encoded_atom_runs("x")),
+    )
+    lower_runs, upper_runs = (torch.from_numpy(edge).float() for edge in prep.encoded_atom_runs("x"))
+    tie = torch.tensor([prep.encoded_numeric_value("x", .3)], dtype=torch.float32)
+    light = torch.tensor([prep.encoded_numeric_value("x", .1 + .2)], dtype=torch.float32)
+    assert light.item() >= upper_runs[0].item()
+    tie_lower, tie_upper = head.bin_edges(tie)
+    light_lower, light_upper = head.bin_edges(light)
+    assert tie_lower.item() == pytest.approx(lower_runs[0].item())
+    assert tie_upper.item() == pytest.approx(upper_runs[0].item())
+    assert light_lower.item() >= tie_upper.item() - 1e-7
+    assert light_upper.item() > light_lower.item()

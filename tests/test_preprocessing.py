@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from tabjepa.data.metadata import DatasetMetadata
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
@@ -266,3 +267,135 @@ def test_tail_probabilities_respect_the_grid_and_the_resolution_floor() -> None:
     huge = TabularPreprocessor.tail_probabilities(3_000_000, 1 / 256)
     assert huge.min() >= TabularPreprocessor.MINIMUM_TAIL_STEP
     assert round(huge.min() * 3_000_000) == 8
+
+
+def _hours_like_frame() -> pd.DataFrame:
+    """Adult ``hours-per-week`` geometry: heavy isolated ties with rare neighbours."""
+
+    generator = np.random.default_rng(11)
+    values = np.concatenate([
+        np.full(4_600, 40), np.full(900, 50), np.full(550, 45), np.full(420, 60),
+        np.full(10, 51), np.full(25, 52), np.full(20, 46), np.full(8, 61),
+        generator.integers(1, 100, size=3_000),
+    ])
+    return pd.DataFrame({"hours": values})
+
+
+def _count_schema() -> DatasetSchema:
+    return DatasetSchema(name="hours", features=(FeatureSpec(name="hours", kind=FeatureKind.COUNT),),
+                         constraints=())
+
+
+def test_atom_runs_decode_the_whole_tie_run_to_the_tie() -> None:
+    """Legacy knots keep only the first knot of a tie, so the tie's encoded run
+    interpolates toward the next distinct value: on run 20260923-171525 Adult's 50
+    hours came out at 3.2% (real 9.1%) while 51 hours (real 0.09%) reached 5.0%.
+    Atom runs make the run decode to the tie and encode the tie at its centre."""
+
+    frame = _hours_like_frame()
+    schema = _count_schema()
+    legacy = TabularPreprocessor(schema).fit(frame)
+    atoms = TabularPreprocessor(schema, atom_runs=True).fit(frame)
+    hours = frame["hours"].to_numpy()
+    for tie in (40, 45, 50, 60):
+        share = float(np.mean(hours == tie))
+        below, above = float(np.mean(hours < tie)), float(np.mean(hours <= tie))
+        lower, upper = atoms.encoded_atom_runs("hours")
+        run = np.flatnonzero(np.isclose(lower, 2 * below - 1))
+        assert run.size == 1 and upper[run[0]] == pytest.approx(2 * above - 1)
+        # Uniform codes across the tie's own probability run -- what a perfect model
+        # of the marginal produces -- decode to the tie only with atom runs.
+        codes = np.linspace(2 * below - 1, 2 * above - 1, 1_001)[1:-1].astype(np.float32)
+        table = EncodedTable(codes[:, None], np.full((codes.size, 1), int(ValueState.OBSERVED), dtype=np.int64), ("hours",))
+        assert np.all(atoms.inverse_transform(table)["hours"].to_numpy() == tie)
+        legacy_hits = float(np.mean(legacy.inverse_transform(table)["hours"].to_numpy() == tie))
+        assert legacy_hits < 0.6, (tie, legacy_hits, share)
+        encoded = float(atoms.transform(pd.DataFrame({"hours": [tie]})).values[0, 0])
+        assert encoded == pytest.approx((2 * below - 1 + 2 * above - 1) / 2, abs=1e-6)
+    restored = atoms.inverse_transform(atoms.transform(frame))["hours"].to_numpy()
+    np.testing.assert_array_equal(restored, hours)
+
+
+def test_atom_runs_leave_columns_without_heavy_ties_bit_identical() -> None:
+    generator = np.random.default_rng(5)
+    frame = pd.DataFrame({"amount": np.round(generator.lognormal(3.0, 1.0, 20_000), 2)})
+    schema = _heavy_tailed_schema()
+    legacy = TabularPreprocessor(schema).fit(frame)
+    atoms = TabularPreprocessor(schema, atom_runs=True).fit(frame)
+    np.testing.assert_array_equal(
+        legacy.numeric_transform_knots("amount")[0], atoms.numeric_transform_knots("amount")[0]
+    )
+    np.testing.assert_array_equal(
+        legacy.encoded_quantile_knots("amount"), atoms.encoded_quantile_knots("amount")
+    )
+    assert atoms.encoded_atom_runs("amount")[0].size == 0
+    np.testing.assert_array_equal(atoms.transform(frame).values, legacy.transform(frame).values)
+
+
+def test_adjacent_atom_runs_form_a_monotone_step() -> None:
+    """A small count column is all ties: consecutive runs meet, the inverse is a step
+    and the forward map stays monotone, including for unseen values in between."""
+
+    frame = pd.DataFrame({"n": np.repeat([1, 2, 3, 5, 8], [400, 250, 150, 120, 80])})
+    schema = DatasetSchema("n", (FeatureSpec("n", FeatureKind.COUNT),), ())
+    prep = TabularPreprocessor(schema, atom_runs=True).fit(frame)
+    lower, upper = prep.encoded_atom_runs("n")
+    np.testing.assert_allclose(lower, [-1.0, -0.2, 0.3, 0.6, 0.84], atol=2e-6)
+    np.testing.assert_allclose(upper, [-0.2, 0.3, 0.6, 0.84, 1.0], atol=1e-12)
+    assert np.all(lower[1:] > upper[:-1])
+    assert np.all(lower[1:] - upper[:-1] <= TabularPreprocessor.ATOM_STEP_GAP + 1e-12)
+    grid = np.linspace(0.0, 9.0, 1_801)
+    encoded = prep.transform(pd.DataFrame({"n": grid})).values[:, 0]
+    assert np.all(np.diff(encoded) >= 0)
+    codes = np.linspace(-1.0, 1.0, 2_001).astype(np.float32)
+    decoded = prep.inverse_transform(
+        EncodedTable(codes[:, None], np.full((codes.size, 1), int(ValueState.OBSERVED), dtype=np.int64), ("n",))
+    )["n"].to_numpy()
+    assert np.all(np.diff(decoded) >= 0)
+    for value, low, high in zip([1, 2, 3, 5, 8], lower, upper):
+        inside = (codes > low + 1e-4) & (codes < high - 1e-4)
+        assert np.all(decoded[inside] == value)
+        assert np.mean(decoded == value) == pytest.approx((high - low) / 2, abs=2e-3)
+
+
+def test_atom_runs_flag_serializes_and_old_payloads_load_unchanged() -> None:
+    frame = _hours_like_frame()
+    schema = _count_schema()
+    atoms = TabularPreprocessor(schema, atom_runs=True).fit(frame)
+    payload = atoms.to_state_dict()
+    assert payload["atom_runs"] is True
+    reloaded = TabularPreprocessor.from_state_dict(payload)
+    assert reloaded.atom_runs is True
+    np.testing.assert_array_equal(reloaded.transform(frame).values, atoms.transform(frame).values)
+    for left, right in zip(reloaded.encoded_atom_runs("hours"), atoms.encoded_atom_runs("hours")):
+        np.testing.assert_array_equal(left, right)
+    # A payload written before atom runs existed has strictly increasing knots, no
+    # runs, and transforms exactly as it always did.
+    legacy = TabularPreprocessor(schema).fit(frame)
+    old_payload = legacy.to_state_dict()
+    old_payload.pop("atom_runs")
+    old = TabularPreprocessor.from_state_dict(old_payload)
+    assert old.atom_runs is False
+    assert old.encoded_atom_runs("hours")[0].size == 0
+    np.testing.assert_array_equal(old.transform(frame).values, legacy.transform(frame).values)
+
+
+def test_atom_runs_tolerate_degenerate_columns() -> None:
+    """A single observed value must not reach the atom path (grid step 1/0), and a
+    constant column whose legacy +-1e-6 knots collapse in float64 stays atom-free,
+    encoding exactly as before."""
+
+    schema = DatasetSchema("x", (FeatureSpec("x", FeatureKind.CONTINUOUS, nullable=True),), ())
+    single = pd.DataFrame({"x": [np.nan] * 9 + [3.0]})
+    fitted = TabularPreprocessor(schema, atom_runs=True).fit(single)
+    legacy = TabularPreprocessor(schema).fit(single)
+    np.testing.assert_array_equal(fitted.transform(single).values, legacy.transform(single).values)
+
+    large = pd.DataFrame({"x": np.full(50, 1.7e12)})
+    probe = pd.DataFrame({"x": [1.7e12 - 1.0, 1.7e12, 1.7e12 + 1.0]})
+    for atom_runs in (False, True):
+        prep = TabularPreprocessor(schema, atom_runs=atom_runs).fit(large)
+        assert prep.encoded_atom_runs("x")[0].size == 0
+        encoded = prep.transform(probe).values[:, 0]
+        expected = np.interp(probe["x"].to_numpy(), *prep.numeric_transform_knots("x"))
+        np.testing.assert_array_equal(encoded, expected.astype(np.float32))

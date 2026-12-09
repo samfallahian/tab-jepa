@@ -40,10 +40,34 @@ def _coerce_like(values: pd.Series, reference: pd.Series) -> pd.Series:
 
 @dataclass
 class _NumericState:
+    """Piecewise-linear quantile map between base values and the encoded axis.
+
+    ``q_knots`` is strictly increasing. ``x_knots`` is non-decreasing: a pair of
+    equal consecutive base values is an *atom run* -- a tied raw value that owns the
+    whole encoded interval between its two knots (see
+    ``TabularPreprocessor._atom_run_knots``). The atom arrays are derived from the
+    knots, never serialized, so a payload written before atom runs existed (strictly
+    increasing ``x_knots``) has none and transforms exactly as before.
+    """
+
     x_knots: np.ndarray
     q_knots: np.ndarray
     transform: str
     empty: bool = False
+    atom_values: np.ndarray = field(init=False, repr=False)
+    atom_lower: np.ndarray = field(init=False, repr=False)
+    atom_upper: np.ndarray = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        tied = np.flatnonzero(self.x_knots[1:] == self.x_knots[:-1])
+        if self.x_knots.size and np.all(self.x_knots == self.x_knots[0]):
+            # A constant column's legacy knots ``[v - 1e-6, v + 1e-6]`` collapse to one
+            # float when |v| is large (~1e10). That is the historical degenerate case,
+            # not an atom run; keeping it atom-free keeps its encoding bit-identical.
+            tied = tied[:0]
+        self.atom_values = self.x_knots[tied]
+        self.atom_lower = self.q_knots[tied]
+        self.atom_upper = self.q_knots[tied + 1]
 
 
 @dataclass
@@ -103,13 +127,22 @@ class TabularPreprocessor:
     # than the numeric head can represent in float32 (``MixtureLogisticHead.
     # MINIMUM_BIN_WIDTH`` is 1e-6 on the encoded axis, i.e. 5e-7 in probability).
     MINIMUM_TAIL_STEP = 2e-6
+    # Width of the interpolation sliver between two *adjacent* atom runs on the
+    # encoded axis: wide enough to survive float32 (spacing ~6e-8 near 1), far
+    # narrower than any run (at least two grid steps, ~8e-3).
+    ATOM_STEP_GAP = 1e-6
 
     def __init__(
-        self, schema: DatasetSchema, quantile_knots: int = 257, tail_knots: bool = True
+        self,
+        schema: DatasetSchema,
+        quantile_knots: int = 257,
+        tail_knots: bool = True,
+        atom_runs: bool = False,
     ):
         self.schema = schema
         self.quantile_knots = quantile_knots
         self.tail_knots = tail_knots
+        self.atom_runs = atom_runs
         self._states: dict[str, _NumericState | _DiscreteState] = {}
         self._derived: dict[str, _DerivedState] = {}
         self._rejected_derived: dict[str, float] = {}
@@ -288,12 +321,25 @@ class TabularPreprocessor:
             raise TypeError(f"{feature_name} is not numeric")
         return fitted.q_knots.copy()
 
+    def encoded_atom_runs(self, feature_name: str) -> tuple[np.ndarray, np.ndarray]:
+        """Encoded ``(lower, upper)`` edges of each atom run; empty without atoms.
+
+        Every encoded value strictly inside a run decodes to the same raw value, so
+        the run -- not a midpoint bin around its centre -- is that value's likelihood
+        bin.
+        """
+
+        fitted = self._states[feature_name]
+        if not isinstance(fitted, _NumericState):
+            raise TypeError(f"{feature_name} is not numeric")
+        return fitted.atom_lower.copy(), fitted.atom_upper.copy()
+
     def encoded_numeric_value(self, feature_name: str, value: float) -> float:
         fitted = self._states[feature_name]
         if not isinstance(fitted, _NumericState):
             raise TypeError(f"{feature_name} is not numeric")
         base = self._base_forward(np.asarray([value], dtype=np.float64), fitted.transform)
-        return float(np.interp(base, fitted.x_knots, fitted.q_knots)[0])
+        return float(self._encode_base(base, fitted)[0])
 
     def numeric_transform_knots(self, feature_name: str) -> tuple[np.ndarray, np.ndarray]:
         """Return independent copies of the fitted base-value and encoded grids."""
@@ -326,6 +372,12 @@ class TabularPreprocessor:
                 lower_raw = (np.ceil(output * factor) - .5) / factor
         lower = self.encoded_numeric_value(feature_name, lower_raw)
         upper = self.encoded_numeric_value(feature_name, upper_raw)
+        # An atom run is an output plateau too: every point of it decodes to the atom.
+        base = self._base_forward(np.asarray([output], dtype=np.float64), fitted.transform)[0]
+        run = np.flatnonzero(fitted.atom_values == base)
+        if run.size:
+            lower = min(lower, float(fitted.atom_lower[run[0]]))
+            upper = max(upper, float(fitted.atom_upper[run[0]]))
         endpoints = self._inverse_numeric(np.asarray([-1., 1.]), fitted, feature)
         if output == endpoints[0]:
             lower = -1.0
@@ -357,6 +409,7 @@ class TabularPreprocessor:
             "schema": self.schema.to_dict(),
             "quantile_knots": self.quantile_knots,
             "tail_knots": self.tail_knots,
+            "atom_runs": self.atom_runs,
             "states": encoded_states,
             "derived": {
                 name: {
@@ -379,6 +432,9 @@ class TabularPreprocessor:
             schema,
             quantile_knots=int(payload["quantile_knots"]),
             tail_knots=bool(payload.get("tail_knots", False)),
+            # Same convention: the stored knots already carry any atom runs, so the
+            # flag only records how ``fit`` behaved.
+            atom_runs=bool(payload.get("atom_runs", False)),
         )
         states: dict[str, _NumericState | _DiscreteState] = {}
         for name, state in payload["states"].items():
@@ -487,12 +543,105 @@ class TabularPreprocessor:
                 )
             )
         x_knots = np.quantile(transformed, probability_knots)
+        atom_knots = (
+            self._atom_run_knots(transformed, probability_knots, x_knots, 1.0 / (grid_size - 1))
+            if self.atom_runs and grid_size > 1 else None
+        )
+        if atom_knots is not None:
+            return _NumericState(
+                x_knots=atom_knots[0], q_knots=atom_knots[1], transform=feature.transform
+            )
         x_knots, unique_indices = np.unique(x_knots, return_index=True)
         q_knots = probability_knots[unique_indices] * 2.0 - 1.0
         if x_knots.size == 1:
             x_knots = np.asarray([x_knots[0] - 1e-6, x_knots[0] + 1e-6])
             q_knots = np.asarray([-1.0, 1.0])
         return _NumericState(x_knots=x_knots, q_knots=q_knots, transform=feature.transform)
+
+    @staticmethod
+    def _atom_run_knots(
+        transformed: np.ndarray,
+        probability_knots: np.ndarray,
+        grid_values: np.ndarray,
+        grid_step: float,
+    ) -> tuple[np.ndarray, np.ndarray] | None:
+        """Knots that give every heavy tied value its own encoded run.
+
+        Without this, ``np.unique`` keeps only the *first* knot of a tie: the value
+        encodes at the left edge of its quantile run, and the inverse interpolates
+        linearly across the whole run toward the next distinct value. On Adult's
+        ``hours-per-week`` the 50-hour tie (9.1% of rows) owns the encoded interval
+        [0.609, 0.781], which decodes to 50 -> 52, so anything the decoder draws in
+        the upper three quarters of the tie's own bin comes out as 51 or 52. Measured
+        on run 20260923-171525: 50 h at 3.2% against a real 9.1%, while 51 h -- 0.09%
+        of real rows -- was the column's third most common value at 5.0%; 60 h 0.5%
+        vs 4.3%; capital-gain's 15024 (1.1% real) never generated at all. The 40-hour
+        spike survived only because the model happens to draw it very sharply.
+
+        Here a value whose empirical mass is at least one grid step (so the uniform
+        grid would collapse knots on it) and that occurs at least twice becomes an
+        atom with two knots, ``(v, 2F(v-)-1)`` and ``(v, 2F(v)-1)``: the generalized
+        inverse of the empirical CDF. It encodes at the run's centre and every
+        encoded value inside the run decodes to exactly ``v``; the decoder's
+        likelihood bin for it is the run itself (``MixtureLogisticHead.bin_edges``).
+        Grid knots between atoms are kept, so continuous stretches still interpolate.
+
+        Returns ``None`` when the column has no such atom, so purely continuous
+        columns keep the legacy knots bit for bit.
+        """
+
+        values, counts = np.unique(transformed, return_counts=True)
+        if values.size < 2:
+            return None
+        total = transformed.size
+        heavy = (counts >= 2) & (counts / total >= grid_step)
+        if not heavy.any():
+            return None
+        # Both edges from integer counts, so adjacent atoms share their boundary
+        # bit for bit (a float subtraction can put the next lower edge below it).
+        cumulative = np.cumsum(counts)
+        upper_probability = cumulative / total
+        lower_probability = (cumulative - counts) / total
+        atoms = values[heavy]
+        atom_lower = lower_probability[heavy] * 2.0 - 1.0
+        atom_upper = upper_probability[heavy] * 2.0 - 1.0
+        # Consecutive atoms (most count columns) meet at one level; the inverse is a
+        # step there, which a strictly increasing grid represents as a sliver.
+        shared = np.concatenate(([False], atom_lower[1:] <= atom_upper[:-1]))
+        atom_lower = np.where(
+            shared, np.concatenate(([0.0], atom_upper[:-1])) + TabularPreprocessor.ATOM_STEP_GAP,
+            atom_lower,
+        )
+        grid_q = probability_knots * 2.0 - 1.0
+        # A grid knot survives only strictly between two atoms in *both* coordinates.
+        # ``np.quantile`` interpolates order statistics, so a knot within ~1/n of a
+        # run edge can carry a value just past the atom while its level is still
+        # inside the run; keeping it would make the map non-monotone.
+        position = np.searchsorted(atoms, grid_values, side="left")
+        on_atom = (position < atoms.size) & (
+            atoms[np.minimum(position, atoms.size - 1)] == grid_values
+        )
+        previous = position - 1
+        above_previous = (previous < 0) | (
+            grid_q > atom_upper[np.maximum(previous, 0)]
+        )
+        below_next = (position >= atoms.size) | (
+            grid_q < atom_lower[np.minimum(position, atoms.size - 1)]
+        )
+        keep = ~on_atom & above_previous & below_next
+        x = np.concatenate((grid_values[keep], atoms, atoms))
+        q = np.concatenate((grid_q[keep], atom_lower, atom_upper))
+        order = np.lexsort((x, q))
+        x, q = x[order], q[order]
+        # Light ties that still land on two grid knots keep their first knot, as
+        # ``np.unique`` did; atoms contribute exactly two knots with distinct levels.
+        first = np.concatenate(([True], np.diff(q) > 0))
+        x, q = x[first], q[first]
+        single = np.concatenate(([True], (np.diff(x) > 0) | np.isin(x[1:], atoms)))
+        x, q = x[single], q[single]
+        if np.any(np.diff(x) < 0) or np.any(np.diff(q) <= 0):  # pragma: no cover - invariant
+            raise AssertionError("atom-run knots are not monotone")
+        return x, q
 
     @staticmethod
     def _date_values(series: pd.Series, feature: FeatureSpec) -> pd.Series:
@@ -627,9 +776,43 @@ class TabularPreprocessor:
         missing = np.isnan(raw)
         raw[missing] = 0.0
         base = self._base_forward(raw, state.transform)
-        transformed = np.interp(base, state.x_knots, state.q_knots)
+        transformed = self._encode_base(base, state)
         transformed[missing] = 0.0
         return transformed.astype(np.float32)
+
+    @staticmethod
+    def _encode_base(base: np.ndarray, state: _NumericState) -> np.ndarray:
+        """Forward quantile map; an atom encodes at the centre of its run.
+
+        Without atoms this is exactly the historical ``np.interp``. With atoms the
+        base grid has zero-width segments, so interpolation is done explicitly: a
+        value strictly between two distinct knots interpolates from the *upper*
+        level of the left knot to the *lower* level of the right one, which keeps
+        the map continuous up to each run and monotone across it.
+        """
+
+        base = np.asarray(base, dtype=np.float64)
+        if state.atom_values.size == 0:
+            return np.interp(base, state.x_knots, state.q_knots)
+        distinct = np.concatenate(([True], np.diff(state.x_knots) > 0))
+        x = state.x_knots[distinct]
+        # Level used when a distinct knot is the right / left end of a segment.
+        as_right_end = state.q_knots[distinct]
+        last = np.concatenate((distinct[1:], [True]))
+        as_left_end = state.q_knots[last]
+        # ``_NumericState`` never derives atoms from a single distinct value, so there
+        # are at least two distinct knots and one segment here.
+        segment = np.clip(np.searchsorted(x, base, side="right") - 1, 0, x.size - 2)
+        width = x[segment + 1] - x[segment]
+        fraction = np.clip((base - x[segment]) / width, 0.0, 1.0)
+        start = as_left_end[segment]
+        encoded = start + fraction * (as_right_end[segment + 1] - start)
+        encoded = np.where(base <= x[0], as_right_end[0], encoded)
+        encoded = np.where(base >= x[-1], as_left_end[-1], encoded)
+        index = np.clip(np.searchsorted(state.atom_values, base), 0, state.atom_values.size - 1)
+        hit = state.atom_values[index] == base
+        centre = 0.5 * (state.atom_lower[index] + state.atom_upper[index])
+        return np.where(hit, centre, encoded)
 
     def _inverse_numeric(
         self,

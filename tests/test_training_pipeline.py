@@ -1005,7 +1005,9 @@ def test_flow_only_reuses_representation_and_split(
     config['output']['directory'] = str(tmp_path / 'candidate')
     indices = {'train_indices': [0, 1, 2, 3, 4], 'validation_indices': [5, 6],
                'test_indices': [7], 'source_rows': len(adult_frame), 'seed': 17}
-    prep = TabularPreprocessor(adult_metadata.schema).fit(adult_frame.iloc[:5])
+    prep = TabularPreprocessor(
+        adult_metadata.schema, atom_runs=bool(config['data'].get('numeric_atom_runs', False))
+    ).fit(adult_frame.iloc[:5])
     rel = np.eye(len(prep.schema.features), dtype=np.float32)
     model = TabJEPAFlowModel(prep.schema, prep, torch.from_numpy(rel), config['model'])
     source = save_checkpoint(tmp_path / 'original.pt', model, prep, rel, config, split=indices)
@@ -1026,6 +1028,11 @@ def test_flow_only_reuses_representation_and_split(
     for key in ['train_indices', 'validation_indices', 'test_indices']:
         assert payload['split'][key] == indices[key]
     assert payload['config']['training']['joint_epochs'] == 0
+    # The preprocessor is the checkpoint's, so the encoding cannot be switched here.
+    config['data']['numeric_atom_runs'] = not prep.atom_runs
+    with pytest.raises(ValueError, match='cannot change data.numeric_atom_runs'):
+        run_flow_from_checkpoint(config, source)
+    config['data']['numeric_atom_runs'] = prep.atom_runs
     if warm_start:
         for name, value in initial.items():
             torch.testing.assert_close(payload['model_state'][name], value, rtol=0, atol=0)

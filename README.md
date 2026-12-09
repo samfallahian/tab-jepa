@@ -10,7 +10,8 @@ The current vertical slice accepts a user-provided CSV plus a dataset metadata Y
 - metadata-controlled decimal precision independent of continuous/count modeling;
 - natural missingness distinct from artificial JEPA masking;
 - reversible, training-split-only preprocessing;
-- learned column-relationship attention bias;
+- column-relationship attention bias, estimated once from the training split (a fixed
+  prior shared by all heads, not a trained parameter);
 - deterministic column repair and domain constraints;
 - automatic device selection in this order: CUDA, Apple MPS, CPU;
 - representation training, residual-flow training, unconditional and partial-column
@@ -44,8 +45,8 @@ attributing any difference between two runs to a change.
 **How it works, in one paragraph.** Each cell becomes a token: a per-column type-aware
 tokenizer embeds the value (radial basis features for numerics, a lookup for categories)
 together with its column identity and its state — observed, naturally missing, or masked.
-A pre-LN transformer set encoder reads the observed tokens, with an attention bias learned
-from column relationships; a predictor cross-attends to that context to produce one
+A pre-LN transformer set encoder reads the observed tokens, with a fixed attention bias
+estimated from column relationships on the training split; a predictor cross-attends to that context to produce one
 embedding per masked column. Those predictions are deterministic, so a rectified flow
 models the *residual* between them and the EMA target encoder's embeddings — jointly,
 over all masked columns in one integration, which is what lets it carry cross-column
@@ -548,7 +549,11 @@ defined in [CONFIG_INSTRUCTION.md](CONFIG_INSTRUCTION.md); the short version:
   encoded range back inside instead of piling it on the boundary. Online Shoppers also
   uses `zero_inflated_likelihood: output_mixture` and
   `numeric_likelihood_bins: output_precision`; Bank keeps `legacy`/`quantile`, where the
-  correction lowered utility at both seeds tested.
+  correction lowered utility at both seeds tested. Since December 8 every config also
+  sets `data.numeric_atom_runs: true`, so a heavy tied value (40 or 50 hours, a zero,
+  a top code) owns its whole encoded run instead of interpolating into its neighbours;
+  see [CONFIG_INSTRUCTION.md](CONFIG_INSTRUCTION.md#datanumeric_atom_runs-december-8).
+  The results under *Where it stands* predate it.
 - **Sampling.** Heun integration, 128 steps, `refinement_rounds: 2` — two pseudo-Gibbs
   re-decoding passes, which is what lifted association retention out of a long plateau.
 

@@ -1541,7 +1541,9 @@ def _run(config: dict, started: float) -> Path:
     validation_frame = frame.iloc[validation_indices].reset_index(drop=True)
     test_frame = frame.iloc[test_indices].reset_index(drop=True)
     schema = dataset_metadata.schema
-    preprocessor = TabularPreprocessor(schema).fit(train_frame)
+    preprocessor = TabularPreprocessor(
+        schema, atom_runs=bool(data_config.get("numeric_atom_runs", False))
+    ).fit(train_frame)
     train_encoded = preprocessor.transform(train_frame)
     validation_encoded = preprocessor.transform(validation_frame)
     relationship_matrix = learn_relationship_matrix(
@@ -1774,6 +1776,13 @@ def _run_flow_from_checkpoint(config: dict, checkpoint: str | Path, started: flo
         schema["metadata"].pop("metadata_path", None)
     if current_schema != saved_schema:
         raise ValueError("metadata must match the checkpoint schema")
+    # The fitted preprocessor comes from the checkpoint, so this key cannot take
+    # effect here; refusing beats silently training on the other encoding.
+    if bool(data.get("numeric_atom_runs", False)) != preprocessor.atom_runs:
+        raise ValueError(
+            "flow-only training cannot change data.numeric_atom_runs "
+            f"(checkpoint was fitted with {preprocessor.atom_runs})"
+        )
     csv_path = project_path(data["csv_path"], config)
     frame = load_csv_dataset(csv_path, metadata)
     if len(frame) != split.get("source_rows"):
