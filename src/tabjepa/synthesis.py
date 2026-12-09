@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Mapping
+import contextlib
+import time
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -10,6 +12,7 @@ import numpy as np
 import pandas as pd
 import torch
 
+from tabjepa import console
 from tabjepa.constraints import (
     ConstraintEngine,
     ConstraintReport,
@@ -50,6 +53,97 @@ class CompletionResult:
     samples: pd.DataFrame
     uncertainty: pd.DataFrame
     report: ConstraintReport
+
+
+class GenerationProgress:
+    """Live progress for one ``synthesize`` / ``impute`` call.
+
+    A draw is ``(1 + refinement_rounds)`` flow integrations of ``flow_steps`` steps
+    each, all rows at once, followed by decoding and the constraint pass; rows that
+    still violate a hard constraint are redrawn. The bar therefore counts flow
+    *steps* (the only part long enough to need a bar), the status shows the pass and
+    the post-processing phase, and each draw ends with one line saying how many rows
+    were accepted. ``enabled=False`` makes every method a no-op, which is the default
+    for library callers so that tests and the training preview stay silent.
+    """
+
+    def __init__(
+        self,
+        enabled: bool,
+        *,
+        flow_steps: int = 1,
+        refinement_rounds: int = 0,
+        verb: str = "generating",
+    ):
+        self.enabled = enabled
+        self.flow_steps = max(1, int(flow_steps))
+        self.passes = 1 + max(0, int(refinement_rounds))
+        self.verb = verb
+        self._bar: console.Progress | None = None
+        self._started = 0.0
+
+    @classmethod
+    def disabled(cls) -> GenerationProgress:
+        return cls(False)
+
+    @contextlib.contextmanager
+    def attempt(self, attempt: int, rows: int) -> Iterator[None]:
+        if not self.enabled:
+            yield
+            return
+        label = (f"{self.verb} {rows:,} rows" if attempt == 0
+                 else f"redraw {attempt} {console.glyph('dot')} {rows:,} rows")
+        total = self.flow_steps * self.passes
+        self._started = time.monotonic()
+        with console.Progress(total, label, unit="step", plain_every=10.0) as bar:
+            self._bar = bar
+            if self.passes > 1:
+                bar.update(**{"pass": f"1/{self.passes}"})
+
+            def tick(residual: torch.Tensor) -> None:
+                # Without a sync the host races ahead of an asynchronous GPU queue and
+                # the bar reaches 100% long before the work does.
+                _synchronize(residual.device)
+                done = bar.completed + 1
+                if self.passes > 1:
+                    current = min(self.passes, (done - 1) // self.flow_steps + 1)
+                    bar.advance(**{"pass": f"{current}/{self.passes}"})
+                else:
+                    bar.advance()
+
+            try:
+                with console.steps_reporting_to(tick):
+                    yield
+            finally:
+                self._bar = None
+
+    def status(self, text: str) -> None:
+        if self._bar is not None:
+            self._bar.update(status=text)
+
+    def finished(self, attempt: int, rows: int, accepted: int, remaining: int,
+                 last_attempt: bool) -> None:
+        if not self.enabled:
+            return
+        dot = console.glyph("dot")
+        elapsed = console.duration(time.monotonic() - self._started)
+        what = "drawn" if attempt == 0 else "redrawn"
+        message = f"{rows:,} rows {what} in {elapsed} {dot} {accepted:,} accepted"
+        if remaining == 0:
+            console.success(message)
+        elif last_attempt:
+            console.warning(f"{message} {dot} {remaining:,} still violate a hard constraint "
+                            "and no redraws are left")
+        else:
+            console.success(f"{message} {dot} {remaining:,} violate a hard constraint, "
+                            "redrawing those")
+
+
+def _synchronize(device: torch.device) -> None:
+    if device.type == "cuda":
+        torch.cuda.synchronize(device)
+    elif device.type == "mps":
+        torch.mps.synchronize()
 
 
 def encode_conditions(
@@ -113,8 +207,12 @@ def synthesize(
     max_rejection_attempts: int = 10,
     generator: torch.Generator | None = None,
     refinement_rounds: int = 0,
+    progress: bool = False,
 ) -> tuple[pd.DataFrame, ConstraintReport]:
     """Generate complete domain-scale rows, optionally conditioned on some columns.
+
+    ``progress=True`` draws a live progress bar and per-draw summary lines on stdout
+    (see :class:`GenerationProgress`); library callers get silence by default.
 
     ``generator`` makes the output reproducible without ``seed_everything`` mutating
     the process-global RNG, which a library caller cannot be asked to accept.
@@ -124,6 +222,8 @@ def synthesize(
         raise ValueError("model and preprocessor schemas do not match")
     if max_rejection_attempts < 0:
         raise ValueError("max_rejection_attempts must be nonnegative")
+    tracker = GenerationProgress(progress, flow_steps=flow_steps,
+                                 refinement_rounds=refinement_rounds, verb="generating")
     batch = encode_conditions(preprocessor, conditions, rows)
     device = _sampling_device(model, device)
     values = torch.from_numpy(batch.encoded.values).to(device)
@@ -145,6 +245,7 @@ def synthesize(
             refinement_rounds=refinement_rounds,
             **_slice_support(support_tensors, row_index),
         )
+        tracker.status("decoding")
         # Derived columns are rebuilt from their source as part of decoding, not as a
         # repair: the decoder does not model them at all when their source cannot be
         # missing. The relationship therefore holds by construction, and the constraint
@@ -171,6 +272,7 @@ def synthesize(
         max_rejection_attempts,
         draw,
         repair,
+        progress=tracker,
     )
     # Assignment is deliberately last as a defense against future repair rules that
     # do not yet understand immutable columns.
@@ -266,6 +368,7 @@ def impute(
     max_rejection_attempts: int = 10,
     generator: torch.Generator | None = None,
     refinement_rounds: int = 0,
+    progress: bool = False,
 ) -> tuple[pd.DataFrame, ConstraintReport]:
     """Impute every target cell while preserving observed cells.
 
@@ -277,6 +380,8 @@ def impute(
         raise ValueError("model and preprocessor schemas do not match")
     if max_rejection_attempts < 0:
         raise ValueError("max_rejection_attempts must be nonnegative")
+    tracker = GenerationProgress(progress, flow_steps=flow_steps,
+                                 refinement_rounds=refinement_rounds, verb="imputing")
     batch = encode_imputation(preprocessor, incomplete, targets)
     device = _sampling_device(model, device)
     values = torch.from_numpy(batch.encoded.values).to(device)
@@ -307,6 +412,7 @@ def impute(
             refinement_rounds=refinement_rounds,
             **_slice_support(support_tensors, row_index),
         )
+        tracker.status("decoding")
         # The decoder always samples a value, even when its missingness head fired
         # ``NATURAL_MISSING``. For a non-nullable column that state is meaningless and
         # the value is what was asked for. For a *nullable* column it is the model's
@@ -343,6 +449,7 @@ def impute(
         max_rejection_attempts,
         draw,
         repair,
+        progress=tracker,
     )
     frame = frame.where(~immutable_cells, batch.frame)
     frame.index = batch.index
@@ -362,6 +469,7 @@ def complete_rows(
     max_rejection_attempts: int = 10,
     generator: torch.Generator | None = None,
     refinement_rounds: int = 0,
+    progress: bool = False,
 ) -> CompletionResult:
     """Draw one or more joint completions for every partially observed row.
 
@@ -396,6 +504,7 @@ def complete_rows(
         max_rejection_attempts=max_rejection_attempts,
         generator=generator,
         refinement_rounds=refinement_rounds,
+        progress=progress,
     )
     source_labels = np.repeat(partial.index.to_numpy(), completions_per_row)
     completion_numbers = np.tile(np.arange(completions_per_row), row_count)
@@ -430,6 +539,7 @@ def _resample_failing_rows(
     max_rejection_attempts: int,
     draw: Callable[[np.ndarray], pd.DataFrame],
     repair: Callable[[pd.DataFrame, np.ndarray], pd.DataFrame],
+    progress: GenerationProgress | None = None,
 ) -> tuple[pd.DataFrame, ConstraintReport]:
     """Draw rows, keep the ones that satisfy every hard constraint, redraw the rest.
 
@@ -473,14 +583,20 @@ def _resample_failing_rows(
             rejection_attempts=attempts,
         )
 
+    tracker = progress if progress is not None else GenerationProgress.disabled()
     for attempt in range(max_rejection_attempts + 1):
         attempts = attempt
-        drawn = draw(pending)
-        before_masks = engine.violation_masks(drawn)
-        repaired = repair(drawn, pending)
-        after_masks = engine.violation_masks(repaired)
-        failing = engine.hard_violation_rows(after_masks, len(pending))
+        with tracker.attempt(attempt, len(pending)):
+            drawn = draw(pending)
+            tracker.status("checking constraints")
+            before_masks = engine.violation_masks(drawn)
+            tracker.status("repairing constraints")
+            repaired = repair(drawn, pending)
+            after_masks = engine.violation_masks(repaired)
+            failing = engine.hard_violation_rows(after_masks, len(pending))
         keep = ~failing
+        tracker.finished(attempt, len(pending), int(keep.sum()), int(failing.sum()),
+                         last_attempt=attempt == max_rejection_attempts)
         if keep.any():
             _accumulate_violations(before_totals, before_masks, keep)
             _accumulate_violations(after_totals, after_masks, keep)

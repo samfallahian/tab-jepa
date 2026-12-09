@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import time
 from pathlib import Path
 
 import pandas as pd
 
+from tabjepa import console
 from tabjepa.checkpoint import load_split
 from tabjepa.data.dates import date_csv_dtypes
 from tabjepa.data.metadata import CsvOptions, load_metadata
@@ -70,6 +72,8 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    started = time.monotonic()
+    console.header("TabJEPA-Flow evaluation", Path(args.generated).name)
     metadata = load_metadata(args.metadata)
     date_dtypes = date_csv_dtypes(metadata.schema)
     real = _read_csv(args.real, metadata.csv, date_dtypes)
@@ -83,6 +87,12 @@ def main() -> None:
     )
     generated = _read_csv(args.generated, metadata.csv, date_dtypes)
     incomplete = _read_csv(args.incomplete, metadata.csv, date_dtypes) if args.incomplete else None
+    console.fields([
+        ("real", f"{Path(args.real).expanduser().resolve()}  ({len(real):,} rows)"),
+        ("candidate", f"{Path(args.generated).expanduser().resolve()}  ({len(generated):,} rows)"),
+        ("incomplete", Path(args.incomplete).expanduser().resolve() if args.incomplete else None),
+    ])
+    console.note("computing fidelity, association, detection and utility metrics...")
     report = evaluate_data(
         real,
         generated,
@@ -100,16 +110,17 @@ def main() -> None:
     )
     aggregate = report.aggregate
     utility = report.utility or {}
-    print(
-        f"real_rows={len(real):,} candidate_rows={len(generated):,} "
-        f"overall_quality={_format(aggregate.get('overall_quality'))} "
-        f"univariate={_format(aggregate.get('univariate_fidelity'))} "
-        f"associations={_format(aggregate.get('association_fidelity'))} "
-        f"detection={_format(aggregate.get('detection_quality'))} "
-        f"utility_relative={_format(utility.get('relative_score'))} "
-        f"constraint_validity={_format(aggregate.get('constraint_validity'))} "
-        f"output={output_path}"
-    )
+    console.header("Evaluation complete", console.duration(time.monotonic() - started))
+    console.fields([
+        ("overall quality", console.paint(_format(aggregate.get("overall_quality")), "bold")),
+        ("univariate", _format(aggregate.get("univariate_fidelity"))),
+        ("associations", _format(aggregate.get("association_fidelity"))),
+        ("detection", _format(aggregate.get("detection_quality"))),
+        ("utility (relative)", _format(utility.get("relative_score"))),
+        ("constraint validity", _format(aggregate.get("constraint_validity"))),
+        ("report", console.paint(str(output_path), "bold")),
+    ])
+    console.note("scores are in [0, 1], higher is better; details are in the JSON report")
 
 
 def _guard_reference(
@@ -144,8 +155,8 @@ def _guard_reference(
         candidate = real_path.parent / "checkpoint.pt"
         checkpoint_path = candidate if candidate.is_file() else None
     if checkpoint_path is None:
-        print(
-            "note: --real was not verified against a training split. Pass --checkpoint "
+        console.note(
+            "--real was not verified against a training split. Pass --checkpoint "
             "to confirm the reference file is unseen data."
         )
         return
@@ -153,7 +164,7 @@ def _guard_reference(
         raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
     split = load_split(checkpoint_path)
     if split is None:
-        print(f"note: {checkpoint_path} records no split; --real could not be verified.")
+        console.note(f"{checkpoint_path} records no split; --real could not be verified.")
         return
 
     holdout_csv = split.get("holdout_csv")
@@ -188,8 +199,8 @@ def _guard_reference(
                     f"the training split of {Path(source_csv).name}"
                 )
     elif not problems:
-        print(
-            f"note: {Path(source_csv).name if source_csv else 'the source CSV'} is no longer "
+        console.note(
+            f"{Path(source_csv).name if source_csv else 'the source CSV'} is no longer "
             "on disk, so --real was checked by row count only."
         )
     if not problems:
@@ -202,7 +213,7 @@ def _guard_reference(
     )
     if not allow_overlap:
         raise SystemExit(f"error: {message}")
-    print(f"warning: {message}")
+    console.warning(message)
 
 
 def _row_keys(frame: pd.DataFrame) -> list[tuple[str, ...]]:

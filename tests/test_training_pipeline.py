@@ -562,7 +562,7 @@ def test_plateau_anneal_holds_the_peak_until_a_stall_then_decays_and_stops(capsy
     assert factors[:7] == pytest.approx([1.0] * 7)          # peak held (warmup is 4 steps)
     assert factors[7] > factors[8] > factors[9]              # one cosine over three epochs
     assert factors[9] == pytest.approx(0.05, abs=1e-6)       # ends on the floor
-    assert "anneal begins epoch=8 epochs=3 reason=plateau" in capsys.readouterr().out
+    assert "anneal begins at epoch 8 (3 epochs, reason: plateau)" in capsys.readouterr().out
 
 
 def test_plateau_anneal_is_forced_when_the_budget_leaves_exactly_one_anneal() -> None:

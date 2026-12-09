@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import time
 from pathlib import Path
 
 import pandas as pd
 import torch
 
+from tabjepa import console
 from tabjepa.checkpoint import load_checkpoint
 from tabjepa.data.dates import date_csv_dtypes
 from tabjepa.data.preprocessing import TabularPreprocessor
@@ -49,14 +51,23 @@ def main() -> None:
             "not_collected)"
         ),
     )
+    parser.add_argument(
+        "-q", "--quiet", action="store_true",
+        help="Print only the final summary, no progress bar",
+    )
     args = parser.parse_args()
     if args.completions_per_row <= 0:
         raise ValueError("--completions-per-row must be positive")
     if args.max_rejection_attempts < 0:
         raise ValueError("--max-rejection-attempts must be nonnegative")
+    started = time.monotonic()
     seed_everything(args.seed)
     device = resolve_device(args.device)
-    model, preprocessor, config = load_checkpoint(args.checkpoint, device)
+    checkpoint_path = Path(args.checkpoint).expanduser().resolve()
+    console.header("TabJEPA-Flow imputation", checkpoint_path.name)
+    if not args.quiet:
+        console.note(f"loading {checkpoint_path} ...")
+    model, preprocessor, config = load_checkpoint(checkpoint_path, device)
     # Inherit the precision the checkpoint was trained under, so generation matches
     # training unless the caller overrides it in the config.
     configure_matmul_precision(config.get("float32_matmul_precision"))
@@ -74,6 +85,25 @@ def main() -> None:
         int(incomplete.isna().sum().sum()) if targets is None else int(targets.to_numpy().sum())
     )
     missing_cells = requested + len(incomplete) * len(omitted_columns)
+    output_path = Path(args.output).expanduser().resolve()
+    dot = console.glyph("dot")
+    if not args.quiet:
+        cells = len(incomplete) * len(preprocessor.schema.column_names)
+        share = missing_cells / cells if cells else 0.0
+        console.fields([
+            ("input", f"{input_path}  ({len(incomplete):,} rows)"),
+            ("to impute", f"{missing_cells:,} cells ({share:.1%} of the table)"
+                          + (f" {dot} {len(omitted_columns)} omitted column"
+                             f"{'s' if len(omitted_columns) != 1 else ''}"
+                             if omitted_columns else "")),
+            ("completions", f"{args.completions_per_row} per row"),
+            ("sampler", f"{steps} {getattr(model.flow, 'solver', 'euler')} flow steps"),
+            ("device", device),
+            ("seed", args.seed),
+            ("output", output_path),
+        ])
+        console.blank()
+    imputation_started = time.monotonic()
     if args.completions_per_row == 1 and args.uncertainty_output is None:
         frame, report = impute(
             model,
@@ -84,6 +114,7 @@ def main() -> None:
             device=device,
             max_rejection_attempts=args.max_rejection_attempts,
             generator=generator,
+            progress=not args.quiet,
         )
         uncertainty = None
     else:
@@ -97,10 +128,11 @@ def main() -> None:
             device=device,
             max_rejection_attempts=args.max_rejection_attempts,
             generator=generator,
+            progress=not args.quiet,
         )
         frame, report = result.samples, result.report
         uncertainty = result.uncertainty
-    output_path = Path(args.output).expanduser().resolve()
+    imputation_seconds = time.monotonic() - imputation_started
     output_path.parent.mkdir(parents=True, exist_ok=True)
     # The uncertainty CSV joins on ``source_row``, so the index has to be written
     # whenever it exists -- not only when there is more than one completion per row.
@@ -114,15 +146,18 @@ def main() -> None:
         uncertainty.to_csv(uncertainty_path, index=False)
     remaining_missing = int(frame.isna().sum().sum())
     repairs = {name: count for name, count in report.repairs.items() if count}
-    print(
-        f"input_rows={len(incomplete):,} output_rows={len(frame):,} "
-        f"completions_per_row={args.completions_per_row} "
-        f"requested_imputations={missing_cells:,} "
-        f"remaining_missing={remaining_missing:,} device={device} flow_steps={steps} "
-        f"output={output_path} uncertainty_output={uncertainty_path} "
-        f"constraint_repairs={repairs} "
-        f"rejection_attempts={report.rejection_attempts}"
-    )
+    console.header("Imputation complete", console.duration(time.monotonic() - started))
+    console.fields([
+        ("imputed", (f"{missing_cells:,} cells in {len(incomplete):,} rows "
+                    f"in {console.duration(imputation_seconds)}")),
+        ("output rows", f"{len(frame):,} ({args.completions_per_row} per input row)"),
+        ("null cells", f"{remaining_missing:,} in the output"),
+        ("redraws", (f"{report.rejection_attempts} "
+                    "(extra draws for rows violating a hard constraint)")),
+        ("repairs", console.mapping(repairs)),
+        ("output", console.paint(str(output_path), "bold")),
+        ("uncertainty", uncertainty_path),
+    ])
 
 
 def _target_mask(

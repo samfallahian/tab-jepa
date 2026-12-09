@@ -7,6 +7,7 @@ import math
 import torch
 from torch import nn
 
+from tabjepa.console import step_hook
 from tabjepa.device import random_normal
 from tabjepa.models.initialization import initialize_transformer_layers
 
@@ -346,6 +347,9 @@ class ResidualFlow(nn.Module):
             tuple(predicted.shape), predicted.device, generator, predicted.dtype
         ).masked_fill(~active, 0.0)
         step_size = 1.0 / steps
+        # Progress reporting for ``tabjepa-sample`` / ``tabjepa-impute``; ``None`` (and
+        # free) everywhere else, including the sampling done during validation.
+        report_step = step_hook()
         for step in range(steps):
             time = torch.full(
                 (predicted.shape[0],),
@@ -360,6 +364,8 @@ class ResidualFlow(nn.Module):
                 residual = residual + 0.5 * step_size * (velocity + next_velocity)
             else:
                 residual = proposal
+            if report_step is not None:
+                report_step(residual)
         if predicted.shape[0] > 1 and bool(active.all()):
             self.sample_dispersion_log.append(float(residual.float().std(dim=0).mean()))
         generated = predicted + self.denormalize(residual)

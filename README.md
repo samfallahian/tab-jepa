@@ -97,6 +97,19 @@ tabjepa-generate-config \
 tabjepa-train --config configs/my_dataset.yaml
 ```
 
+Training prints one table per stage, with one row per epoch: a few headline training and
+validation columns, the selection score, and a ★ on each new best epoch. Each stage ends
+with a summary line, and the run ends with a block listing the artifacts. On a terminal a
+live progress bar shows the current epoch's batches. Pass `--verbose` (`-v`) to also print
+every metric under each row. Every metric is always written to
+`<output directory>/metrics.jsonl`, one JSON object per epoch or event, with the same
+metric names the old `key=value` lines used. When output is redirected to a file there is
+no colour and no in-place redrawing. A plain progress line is written only when an epoch
+runs longer than a minute. Set `NO_COLOR=1` to disable colour, or `TABJEPA_PLAIN=1` to get
+the log-file rendering on a terminal. `tabjepa-sample` and `tabjepa-impute` show progress
+through the flow-integration steps and refinement passes, then the constraint pass.
+Pass `--quiet` to print only the final summary.
+
 The benchmark runner with `--isolate-checkpoints` writes to
 `artifacts/runs/<timestamp>/checkpoints/<dataset>/`, leaving earlier weights untouched;
 after a benchmark run, substitute that path (or

@@ -17,6 +17,7 @@ import torch
 import yaml
 from torch.utils.data import DataLoader
 
+from tabjepa import console
 from tabjepa.association import (
     STRUCTURE_THRESHOLD,
     association_matrix,
@@ -423,10 +424,12 @@ class _Schedule:
             if reason:
                 self.anneal_start = self.step_count
                 self.anneal_reason = reason
-                print(
-                    f"{stage} anneal begins epoch={epoch + 1} epochs={self.anneal_epochs} "
-                    f"reason={reason}"
+                console.event(
+                    f"{stage}: learning-rate anneal begins at epoch {epoch + 1} "
+                    f"({self.anneal_epochs} epochs, reason: {reason})"
                 )
+                console.record(event="anneal_begins", stage=stage, epoch=epoch + 1,
+                               anneal_epochs=self.anneal_epochs, reason=reason)
             return False
         return self.finished
 
@@ -464,18 +467,6 @@ class _BestWeights:
     def restore(self) -> None:
         if self._state is not None:
             self.model.load_state_dict(self._state)
-
-
-def _report_selection(
-    stage: str, epoch: int, epochs: int, score: float,
-    best: _BestWeights, optimizer: torch.optim.Optimizer,
-) -> None:
-    print(
-        f"{stage} selection epoch={epoch} score={score:.6f} "
-        f"best_epoch={best.best_epoch} best_score={best.best_score:.6f} "
-        f"next_lr={optimizer.param_groups[0]['lr']:.8f} "
-        f"budget_reached={epoch == epochs}"
-    )
 
 
 def _decode_weights(config: dict) -> tuple[float, float]:
@@ -575,10 +566,6 @@ def _association_term(metrics: dict[str, float], config: dict) -> float:
     return weight * float(metrics["assoc_error"])
 
 
-def _format_metrics(metrics: dict[str, float]) -> str:
-    return " ".join(f"{name}={value:.4f}" for name, value in metrics.items())
-
-
 def _sample_quality_score(metrics: dict[str, float]) -> float:
     """Equal-weight errors: marginals, detection and strong-pair associations.
 
@@ -598,20 +585,103 @@ def _average(metrics: list[dict[str, float]]) -> dict[str, float]:
     return {key: float(np.mean([item[key] for item in metrics])) for key in metrics[0]}
 
 
-def _report_epoch(
-    stage: str,
-    epoch: int,
-    epochs: int,
-    started: float,
-    training: dict[str, float],
-    validation: dict[str, float],
-) -> None:
-    print(
-        f"{stage} epoch={epoch}/{epochs} seconds={time.monotonic() - started:.1f} "
-        + _format_metrics(training)
-        + " | validation "
-        + _format_metrics(validation)
-    )
+class _StageReport:
+    """Console and ``metrics.jsonl`` output for one training stage.
+
+    The console gets a header, a live per-batch progress bar on a terminal, one table
+    row per epoch (selected columns only, best epoch starred) and a closing summary.
+    The complete train/validation metric dictionaries -- everything the old
+    ``key=value`` lines carried -- go to ``metrics.jsonl``, and also to the console
+    under each row with ``--verbose``.
+    """
+
+    def __init__(
+        self,
+        stage: str,
+        title: str,
+        epochs: int,
+        batches: int,
+        columns: tuple[console.Column, ...],
+        legend: str,
+    ):
+        self.stage = stage
+        self.title = title
+        self.epochs = epochs
+        self.batches = batches
+        self.started = time.monotonic()
+        dot = console.glyph("dot")
+        console.header(
+            title, f"up to {epochs} epoch{'' if epochs == 1 else 's'} {dot} "
+                   f"{batches:,} batch{'' if batches == 1 else 'es'}/epoch",
+        )
+        console.note(legend)
+        self.table = console.EpochTable(columns, epochs)
+
+    def progress(self, epoch: int) -> console.Progress:
+        # Off a terminal, a line only for epochs slow enough that a log reader would
+        # otherwise wonder whether the run is alive.
+        return console.Progress(
+            self.batches, f"{self.stage} {epoch}/{self.epochs}", unit="batch", plain_every=60.0,
+        )
+
+    def epoch(
+        self,
+        epoch: int,
+        seconds: float | None,
+        optimizer: torch.optim.Optimizer | None,
+        cells: dict[str, object],
+        score: float | None,
+        best: _BestWeights,
+        training: dict[str, float],
+        validation: dict[str, float],
+        *,
+        marker: str = "",
+        extra: dict[str, dict[str, float]] | None = None,
+        improved: bool | None = None,
+    ) -> None:
+        lr = optimizer.param_groups[0]["lr"] if optimizer is not None else None
+        if improved is None:
+            improved = best.best_epoch == epoch
+        self.table.row(epoch, seconds, lr, cells, score, best.best_epoch, improved, marker)
+        groups = [("train", training), ("validation", validation), *(extra or {}).items()]
+        if console.verbose():
+            console.metric_block(groups)
+        console.record(
+            stage=self.stage, epoch=epoch, epochs=self.epochs, seconds=seconds, lr=lr,
+            score=score, best_epoch=best.best_epoch, best_score=best.best_score,
+            improved=improved, train=training, validation=validation, **(extra or {}),
+        )
+
+    def stopped(self, epoch: int, best_epoch: int, schedule: _Schedule, patience: str) -> None:
+        if schedule.mode == "plateau_anneal":
+            reason = f"anneal finished (started on {schedule.anneal_reason or 'n/a'})"
+        else:
+            reason = f"no improvement for {patience}"
+        console.event(f"stopping early at epoch {epoch}: {reason}")
+        console.record(event="early_stop", stage=self.stage, epoch=epoch,
+                       best_epoch=best_epoch, schedule=schedule.mode, reason=reason)
+
+    def finish(self, best: _BestWeights, **summary: object) -> None:
+        elapsed = time.monotonic() - self.started
+        dot = console.glyph("dot")
+        score = console.number(best.best_score) if math.isfinite(best.best_score) else "n/a"
+        details = "".join(f" {dot} {key} {value}" for key, value in summary.items())
+        console.success(
+            f"{self.title} finished in {console.duration(elapsed)} {dot} best epoch "
+            f"{best.best_epoch}/{self.epochs} {dot} score {score}{details}"
+        )
+        _STAGE_RESULTS.append((self.title, best.best_epoch, self.epochs, best.best_score, elapsed))
+        console.record(event="stage_finished", stage=self.stage, seconds=elapsed,
+                       best_epoch=best.best_epoch, best_score=best.best_score, **summary)
+
+
+# (title, best_epoch, epochs, best_score, seconds) for the end-of-run summary.
+_STAGE_RESULTS: list[tuple[str, int, int, float, float]] = []
+
+def _legend(score: str = "selection score", *extra: str) -> str:
+    parts = ["train = mean training loss, every other column is on validation",
+             f"score = {score} (lower is better)", *extra]
+    return "; ".join(parts)
 
 
 def train_representation(
@@ -644,50 +714,79 @@ def train_representation(
         optimizer, len(loader), epochs, config,
         anneal_epochs=int(config.get("representation_anneal_epochs", 0)),
     )
-    best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
+    patience = int(config.get("early_stopping_patience", 0))
+    best = _BestWeights(model, patience)
+    report = _StageReport(
+        "representation", "Representation", epochs, len(loader),
+        (
+            console.Column("train"),
+            console.Column("jepa", priority=3),
+            console.Column("tgt_num"),
+            console.Column("tgt_cat"),
+            console.Column("unc_num", priority=2),
+            console.Column("unc_cat", priority=2),
+            console.Column("rank", "f1", width=6, priority=1),
+        ),
+        _legend("selection score",
+                "tgt_*/unc_* = decode NLL from target / unconditional embeddings",
+                "rank = target effective rank (collapse check)"),
+    )
     completed_steps = 0
     for epoch in range(1, epochs + 1):
         model.train()
         epoch_metrics: list[dict[str, float]] = []
+        running = 0.0
         started = time.monotonic()
-        for values, states in loader:
-            values, states = values.to(device), states.to(device)
-            target_mask = mask_sampler.sample(values)
-            losses = model.representation_losses(values, states, target_mask)
-            total = _weighted_representation_loss(losses, config)
-            optimizer.zero_grad(set_to_none=True)
-            total.backward()
-            torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
-            optimizer.step()
-            schedule.step()
-            progress = completed_steps / total_steps
-            cosine = 0.5 - 0.5 * math.cos(math.pi * progress)
-            momentum = (
-                float(config["ema_start"])
-                + (float(config["ema_end"]) - float(config["ema_start"])) * cosine
-            )
-            model.jepa.update_target(momentum)
-            completed_steps += 1
-            epoch_metrics.append(
-                {name: float(value.detach().cpu()) for name, value in losses.items()}
-            )
-        # No sampled association diagnostic here: the flow is untrained until its own
-        # stage, so generated rows would be noise and must not enter selection.
-        metrics = validate(model, validation, device)
+        with report.progress(epoch) as bar:
+            for values, states in loader:
+                values, states = values.to(device), states.to(device)
+                target_mask = mask_sampler.sample(values)
+                losses = model.representation_losses(values, states, target_mask)
+                total = _weighted_representation_loss(losses, config)
+                optimizer.zero_grad(set_to_none=True)
+                total.backward()
+                torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
+                optimizer.step()
+                schedule.step()
+                progress = completed_steps / total_steps
+                cosine = 0.5 - 0.5 * math.cos(math.pi * progress)
+                momentum = (
+                    float(config["ema_start"])
+                    + (float(config["ema_end"]) - float(config["ema_start"])) * cosine
+                )
+                model.jepa.update_target(momentum)
+                completed_steps += 1
+                epoch_metrics.append(
+                    {name: float(value.detach().cpu()) for name, value in losses.items()}
+                )
+                running += float(total.detach().cpu())
+                bar.advance(loss=running / len(epoch_metrics))
+            # No sampled association diagnostic here: the flow is untrained until its own
+            # stage, so generated rows would be noise and must not enter selection.
+            bar.update(status="validating")
+            metrics = validate(model, validation, device)
         score = _generation_score(metrics, config)
         exhausted = best.update(score, epoch)
-        _report_selection("representation", epoch, epochs, score, best, optimizer)
-        _report_epoch(
-            "representation", epoch, epochs, started, _average(epoch_metrics), metrics
+        training = _average(epoch_metrics)
+        training_total = running / max(1, len(epoch_metrics))
+        report.epoch(
+            epoch, time.monotonic() - started, optimizer,
+            {
+                "train": training_total,
+                "jepa": training.get("jepa"),
+                "tgt_num": metrics.get("target_decode_numeric"),
+                "tgt_cat": metrics.get("target_decode_categorical"),
+                "unc_num": metrics.get("decode_numeric_uncond"),
+                "unc_cat": metrics.get("decode_categorical_uncond"),
+                "rank": metrics.get("target_rank"),
+            },
+            score, best, {"total": training_total, **training}, metrics,
         )
         if schedule.control("representation", epoch, exhausted):
-            print(
-                f"representation stop epoch={epoch} best_epoch={best.best_epoch} "
-                f"schedule={schedule.mode} anneal_reason={schedule.anneal_reason or 'n/a'}"
-            )
+            report.stopped(epoch, best.best_epoch, schedule, f"{patience} epochs")
             break
     best.restore()
-    print(f"representation best_epoch={best.best_epoch} score={best.best_score:.4f}")
+    report.finish(best)
 
 
 @torch.no_grad()
@@ -741,20 +840,27 @@ def _calibrate_flow_residuals(
         spectrum = scale.double().square()
         share = spectrum / spectrum.sum(dim=-1, keepdim=True)
         rank = torch.exp(-(share * share.clamp_min(1e-12).log()).sum(dim=-1))
-        print(
-            f"flow calibration rows={count} whitening=principal "
-            f"eigen_sd_min={scale.min():.4f} eigen_sd_median={scale.median():.4f} "
-            f"eigen_sd_max={scale.max():.4f} floor={model.flow.scale_floor:.4f} "
-            f"effective_rank_median={rank.median():.1f}"
+        console.note(
+            f"flow residual calibration on {count:,} rows: principal whitening, eigen-sd "
+            f"min {float(scale.min()):.4f} / median {float(scale.median()):.4f} / "
+            f"max {float(scale.max()):.4f} (floor {model.flow.scale_floor:.4f}), "
+            f"median effective rank {float(rank.median()):.1f}"
         )
+        console.record(event="flow_calibration", rows=count, whitening="principal",
+                       eigen_sd_min=float(scale.min()), eigen_sd_median=float(scale.median()),
+                       eigen_sd_max=float(scale.max()), floor=model.flow.scale_floor,
+                       effective_rank_median=float(rank.median()))
         return
     scale = (second / count).clamp_min(0).sqrt()
     model.flow.set_residual_statistics(mean.float(), scale.float())
-    print(
-        f"flow calibration rows={count} scale_min={scale.min():.4f} "
-        f"scale_median={scale.median():.4f} scale_max={scale.max():.4f} "
-        f"floor={model.flow.scale_floor:.4f}"
+    console.note(
+        f"flow residual calibration on {count:,} rows: scale "
+        f"min {float(scale.min()):.4f} / median {float(scale.median()):.4f} / "
+        f"max {float(scale.max()):.4f} (floor {model.flow.scale_floor:.4f})"
     )
+    console.record(event="flow_calibration", rows=count, scale_min=float(scale.min()),
+                   scale_median=float(scale.median()), scale_max=float(scale.max()),
+                   floor=model.flow.scale_floor)
 
 
 @torch.no_grad()
@@ -782,7 +888,10 @@ def _resolve_training_config(config: dict, validation_rows: int) -> dict:
         resolved = {**config, "flow_selection": "sample_quality"}
     else:
         resolved = {**config, "flow_selection": "loss", "association_rows": 0}
-    print(f"flow_selection={resolved['flow_selection']} (auto; validation rows={validation_rows})")
+    console.note(
+        f"flow selection: {resolved['flow_selection']} "
+        f"(auto, from {validation_rows:,} validation rows)"
+    )
     return resolved
 
 
@@ -834,6 +943,25 @@ def train_flow(
     quality_patience = int(config.get("flow_quality_patience", 0))
     if quality_patience < 0:
         raise ValueError("flow_quality_patience must be nonnegative")
+    loss_patience = int(config.get("early_stopping_patience", 0))
+    columns = [
+        console.Column("train"),
+        console.Column("flow"),
+        console.Column("flow_unc"),
+        console.Column("assoc", "pct", width=7),
+    ]
+    if quality:
+        columns.append(console.Column("loss", priority=2))
+    if decay:
+        columns.append(console.Column("ema", priority=1))
+    every = "every epoch" if interval == 1 else f"every {interval} epochs"
+    criterion = f"sampled-batch quality, {every}" if quality else "flow + flow_unc"
+    report = _StageReport(
+        "flow", "Flow", epochs, len(loader), tuple(columns),
+        _legend(criterion, "assoc = association retention of a sampled batch",
+                *(["loss = flow + flow_unc"] if quality else []),
+                *(["ema = score of the weight-averaged flow"] if decay else [])),
+    )
     if not preserve_flow:
         _calibrate_flow_residuals(model, loader, device)
     averaged = deepcopy(model.flow).eval().requires_grad_(False) if decay else None
@@ -854,6 +982,13 @@ def train_flow(
     # representation stage, where these modules do train). Computed once here, the
     # reported numbers are identical and the work is gone.
     frozen_oracle = _oracle_metrics(model, validation, device)
+    if frozen_oracle:
+        console.note(
+            "oracle (decoder on real target latents): association retention "
+            f"{console.number(frozen_oracle.get('oracle_assoc_retention'), 'pct')}, "
+            f"std ratio {console.number(frozen_oracle.get('oracle_std_ratio'))} "
+            "-- the ceiling the flow is chasing"
+        )
     parameters = list(model.flow.parameters())
     optimizer = _optimizer(
         model.flow.named_parameters(),
@@ -864,7 +999,7 @@ def train_flow(
         optimizer, len(loader), epochs, config,
         anneal_epochs=int(config.get("flow_anneal_epochs", 0)),
     )
-    best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
+    best = _BestWeights(model, loss_patience)
     sample_best = _BestWeights(model, 0) if quality else None
     if preserve_flow:
         # A short continuation must earn its place against the incoming weights.
@@ -879,131 +1014,152 @@ def train_flow(
         if sample_best is not None:
             initial_score = _sample_quality_score(initial)
             sample_best.update(initial_score, 0)
-        print(f"flow initial epoch=0 score={initial_score:.6f} " + _format_metrics(initial))
+        report.epoch(
+            0, None, None,
+            {"flow": initial.get("flow"), "flow_unc": initial.get("flow_uncond"),
+             "assoc": initial.get("assoc_retention"), "loss": initial_loss},
+            initial_score, sample_best if sample_best is not None else best, {}, initial,
+            marker="start",
+        )
     for epoch in range(1, epochs + 1):
         # ``validate`` puts the whole model in eval mode; only the flow returns to
         # training mode, so the backbone stays deterministic across every epoch.
         model.flow.train()
         losses: list[float] = []
         started = time.monotonic()
-        for values, states in loader:
-            values, states = values.to(device), states.to(device)
-            target_mask = mask_sampler.sample(values)
-            loss = model.flow_loss(values, states, target_mask, backbone_grad=False)
-            optimizer.zero_grad(set_to_none=True)
-            loss.backward()
-            torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
-            optimizer.step()
-            if averaged is not None:
-                _update_flow_average(averaged, model.flow, decay)
-            schedule.step()
-            losses.append(float(loss.detach().cpu()))
         sample_now = validation.association is not None and (
             not quality or epoch == 1 or epoch % interval == 0 or epoch == epochs
         )
-        metrics = validate(
-            model, validation, device, sample_associations=sample_now, oracle=frozen_oracle,
-        )
-        # Weight both regimes equally: the flow serves conditional imputation and
-        # unconditional synthesis, and the curriculum metric alone is dominated by
-        # easy partially-observed rows. The association term is the flow's own product
-        # and is weighted zero until it has been validated -- see ``_association_term``.
-        score = metrics["flow"] + metrics["flow_uncond"]
-        if not quality:
-            score += _association_term(metrics, config)
-        if averaged is not None and not quality:
-            # Score the averaged weights on the same objective, then record whichever
-            # variant won -- with that variant installed, so the snapshot holds it.
-            # ``best.update`` is still called exactly once per epoch, leaving the
-            # patience count (and therefore the anneal trigger) unchanged.
-            raw_flow = model.flow
-            try:
-                model.flow = averaged
-                averaged_metrics = validate(
-                    model, validation, device, sample_associations=False,
-                    oracle=frozen_oracle,
-                )
-                averaged_score = (
-                    averaged_metrics["flow"] + averaged_metrics["flow_uncond"]
-                    + _association_term(averaged_metrics, config)
-                )
-                print(f"flow_ema epoch={epoch} score={averaged_score:.6f} "
-                      + _format_metrics(averaged_metrics))
-                if averaged_score < score:
-                    exhausted = best.update(averaged_score, epoch)
-                    if best.best_epoch == epoch:
-                        best_variant = "ema"
-                    score = averaged_score
-                else:
-                    model.flow = raw_flow
-                    exhausted = best.update(score, epoch)
-                    if best.best_epoch == epoch:
-                        best_variant = "raw"
-            finally:
-                model.flow = raw_flow
-        else:
-            exhausted = best.update(score, epoch)
-        if sample_best is not None:
-            if exhausted and not loss_plateau_reported:
-                # Informational only: the stage is selected and, if at all, stopped
-                # on sample quality. See ``flow_quality_patience`` above.
-                print(
-                    f"flow loss plateau epoch={epoch} best_epoch={best.best_epoch} "
-                    f"(not stopping: selection={selection})"
-                )
-                loss_plateau_reported = True
-            exhausted = False
-            if sample_now:
-                previous_best = sample_best.best_score
-                sample_score = _sample_quality_score(metrics)
-                if sample_score < sample_best.best_score:
-                    best_variant = "raw"
-                sample_best.update(sample_score, epoch)
-                _report_selection("flow_quality", epoch, epochs, sample_score, sample_best, optimizer)
+        averaged_metrics: dict[str, float] = {}
+        averaged_score: float | None = None
+        sample_score: float | None = None
+        with report.progress(epoch) as bar:
+            for values, states in loader:
+                values, states = values.to(device), states.to(device)
+                target_mask = mask_sampler.sample(values)
+                loss = model.flow_loss(values, states, target_mask, backbone_grad=False)
+                optimizer.zero_grad(set_to_none=True)
+                loss.backward()
+                torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
+                optimizer.step()
                 if averaged is not None:
-                    raw = model.flow
-                    try:
-                        model.flow = averaged
-                        averaged_metrics = _association_metrics(
-                            model, validation.association, device, validation.noise_seed,
-                        )
-                        averaged_score = _sample_quality_score(averaged_metrics)
-                        if averaged_score < sample_best.best_score:
+                    _update_flow_average(averaged, model.flow, decay)
+                schedule.step()
+                losses.append(float(loss.detach().cpu()))
+                bar.advance(loss=float(np.mean(losses)))
+            bar.update(status="validating + sampling" if sample_now else "validating")
+            metrics = validate(
+                model, validation, device, sample_associations=sample_now, oracle=frozen_oracle,
+            )
+            # Weight both regimes equally: the flow serves conditional imputation and
+            # unconditional synthesis, and the curriculum metric alone is dominated by
+            # easy partially-observed rows. The association term is the flow's own product
+            # and is weighted zero until it has been validated -- see ``_association_term``.
+            score = metrics["flow"] + metrics["flow_uncond"]
+            loss_score = score
+            if not quality:
+                score += _association_term(metrics, config)
+            if averaged is not None and not quality:
+                # Score the averaged weights on the same objective, then record whichever
+                # variant won -- with that variant installed, so the snapshot holds it.
+                # ``best.update`` is still called exactly once per epoch, leaving the
+                # patience count (and therefore the anneal trigger) unchanged.
+                raw_flow = model.flow
+                try:
+                    model.flow = averaged
+                    averaged_metrics = validate(
+                        model, validation, device, sample_associations=False,
+                        oracle=frozen_oracle,
+                    )
+                    averaged_score = (
+                        averaged_metrics["flow"] + averaged_metrics["flow_uncond"]
+                        + _association_term(averaged_metrics, config)
+                    )
+                    if averaged_score < score:
+                        exhausted = best.update(averaged_score, epoch)
+                        if best.best_epoch == epoch:
                             best_variant = "ema"
-                        sample_best.update(averaged_score, epoch)
-                        print(f"flow_ema epoch={epoch} score={averaged_score:.6f} "
-                              + _format_metrics(averaged_metrics))
-                    finally:
-                        model.flow = raw
-                # One evaluation compares both variants; it is stale only if neither
-                # improved on the best score seen so far.
-                if sample_best.best_score < previous_best:
-                    stale_quality_evaluations = 0
-                else:
-                    stale_quality_evaluations += 1
-                if quality_patience and stale_quality_evaluations >= quality_patience:
-                    exhausted = True
+                        score = averaged_score
+                    else:
+                        model.flow = raw_flow
+                        exhausted = best.update(score, epoch)
+                        if best.best_epoch == epoch:
+                            best_variant = "raw"
+                finally:
+                    model.flow = raw_flow
+            else:
+                exhausted = best.update(score, epoch)
+            if sample_best is not None:
+                if exhausted and not loss_plateau_reported:
+                    # Informational only: the stage is selected and, if at all, stopped
+                    # on sample quality. See ``flow_quality_patience`` above.
+                    console.event(
+                        f"flow: validation loss plateaued at epoch {epoch} (best "
+                        f"{best.best_epoch}); not stopping, selection is {selection}"
+                    )
+                    loss_plateau_reported = True
+                exhausted = False
+                if sample_now:
+                    previous_best = sample_best.best_score
+                    sample_score = _sample_quality_score(metrics)
+                    if sample_score < sample_best.best_score:
+                        best_variant = "raw"
+                    sample_best.update(sample_score, epoch)
+                    if averaged is not None:
+                        raw = model.flow
+                        try:
+                            model.flow = averaged
+                            averaged_metrics = _association_metrics(
+                                model, validation.association, device, validation.noise_seed,
+                            )
+                            averaged_score = _sample_quality_score(averaged_metrics)
+                            if averaged_score < sample_best.best_score:
+                                best_variant = "ema"
+                            sample_best.update(averaged_score, epoch)
+                        finally:
+                            model.flow = raw
+                    # One evaluation compares both variants; it is stale only if neither
+                    # improved on the best score seen so far.
+                    if sample_best.best_score < previous_best:
+                        stale_quality_evaluations = 0
+                    else:
+                        stale_quality_evaluations += 1
+                    if quality_patience and stale_quality_evaluations >= quality_patience:
+                        exhausted = True
 
-        _report_selection("flow", epoch, epochs, score, best, optimizer)
-        _report_epoch(
-            "flow", epoch, epochs, started,
-            {"flow": float(np.mean(losses))},
-            metrics,
+        selected = sample_best if sample_best is not None else best
+        improved = selected.best_epoch == epoch
+        report.epoch(
+            epoch, time.monotonic() - started, optimizer,
+            {
+                "train": float(np.mean(losses)) if losses else None,
+                "flow": metrics.get("flow"),
+                "flow_unc": metrics.get("flow_uncond"),
+                "assoc": metrics.get("assoc_retention"),
+                "loss": loss_score,
+                "ema": averaged_score,
+            },
+            sample_score if quality else score, selected,
+            {"flow": float(np.mean(losses)) if losses else float("nan")}, metrics,
+            marker="ema" if improved and best_variant == "ema" else "",
+            extra={"ema": averaged_metrics} if averaged_metrics else None,
+            improved=improved,
         )
         # Under quality selection ``exhausted`` is the quality patience; under loss
         # selection it is the loss patience. Either stops the stage outright on the
         # cosine schedule and starts the anneal on the plateau schedule.
         if schedule.control("flow", epoch, exhausted):
-            stopper = sample_best if sample_best is not None else best
-            print(
-                f"flow stop epoch={epoch} best_epoch={stopper.best_epoch} "
-                f"schedule={schedule.mode} anneal_reason={schedule.anneal_reason or 'n/a'}"
+            report.stopped(
+                epoch, selected.best_epoch, schedule,
+                f"{quality_patience} quality evaluations" if quality else f"{loss_patience} epochs",
             )
             break
     selected = sample_best if sample_best is not None else best
     selected.restore()
-    print(f"flow loss_best_epoch={best.best_epoch} loss_best_score={best.best_score:.4f}")
-    print(f"flow best_epoch={selected.best_epoch} score={selected.best_score:.4f} selection={selection} variant={best_variant}")
+    summary: dict[str, object] = {"selection": selection, "variant": best_variant}
+    if sample_best is not None:
+        summary["loss-best epoch"] = best.best_epoch
+    report.finish(selected, **summary)
 
 
 def train_joint(
@@ -1027,11 +1183,27 @@ def train_joint(
         optimizer, len(loader), epochs, config,
         anneal_epochs=int(config.get("joint_anneal_epochs", 0)),
     )
-    best = _BestWeights(model, int(config.get("early_stopping_patience", 0)))
+    patience = int(config.get("early_stopping_patience", 0))
+    best = _BestWeights(model, patience)
+    report = _StageReport(
+        "joint", "Joint fine-tuning", epochs, len(loader),
+        (
+            console.Column("train"),
+            console.Column("flow"),
+            console.Column("flow_unc"),
+            console.Column("tgt_num", priority=2),
+            console.Column("tgt_cat", priority=2),
+            console.Column("assoc", "pct", width=7, priority=1),
+        ),
+        _legend("selection score", "epoch 0 is the incoming checkpoint, kept if no epoch beats it"),
+    )
     # Joint tuning is optional: retain the incoming flow checkpoint when every
     # fine-tuning epoch makes the same validation objective worse.
     initial_metrics = validate(model, validation, device, sample_associations=True)
-    best.update(_joint_score(initial_metrics, config), 0)
+    initial_score = _joint_score(initial_metrics, config)
+    best.update(initial_score, 0)
+    report.epoch(0, None, None, _joint_cells(None, initial_metrics), initial_score, best,
+                 {}, initial_metrics, marker="start")
     for epoch in range(1, epochs + 1):
         model.train()
         # The flow was fitted against a *deterministic* backbone: ``train_flow``
@@ -1046,40 +1218,58 @@ def train_joint(
         model.jepa.eval()
         model.decoder.eval()
         metrics: list[dict[str, float]] = []
+        running = 0.0
         started = time.monotonic()
-        for values, states in loader:
-            values, states = values.to(device), states.to(device)
-            target_mask = mask_sampler.sample(values)
-            representation, flow = model.joint_losses(values, states, target_mask)
-            total = (
-                _weighted_representation_loss(representation, config)
-                + float(config["lambda_flow"]) * flow
-            )
-            optimizer.zero_grad(set_to_none=True)
-            total.backward()
-            torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
-            optimizer.step()
-            schedule.step()
-            model.jepa.update_target(float(config["ema_end"]))
-            metrics.append(
-                {
-                    **{name: float(value.detach().cpu()) for name, value in representation.items()},
-                    "flow": float(flow.detach().cpu()),
-                }
-            )
-        validation_metrics = validate(model, validation, device, sample_associations=True)
+        with report.progress(epoch) as bar:
+            for values, states in loader:
+                values, states = values.to(device), states.to(device)
+                target_mask = mask_sampler.sample(values)
+                representation, flow = model.joint_losses(values, states, target_mask)
+                total = (
+                    _weighted_representation_loss(representation, config)
+                    + float(config["lambda_flow"]) * flow
+                )
+                optimizer.zero_grad(set_to_none=True)
+                total.backward()
+                torch.nn.utils.clip_grad_norm_(parameters, float(config["gradient_clip_norm"]))
+                optimizer.step()
+                schedule.step()
+                model.jepa.update_target(float(config["ema_end"]))
+                metrics.append(
+                    {
+                        **{name: float(value.detach().cpu())
+                           for name, value in representation.items()},
+                        "flow": float(flow.detach().cpu()),
+                    }
+                )
+                running += float(total.detach().cpu())
+                bar.advance(loss=running / len(metrics))
+            bar.update(status="validating + sampling")
+            validation_metrics = validate(model, validation, device, sample_associations=True)
         score = _joint_score(validation_metrics, config)
         exhausted = best.update(score, epoch)
-        _report_selection("joint", epoch, epochs, score, best, optimizer)
-        _report_epoch("joint", epoch, epochs, started, _average(metrics), validation_metrics)
+        training_total = running / max(1, len(metrics))
+        report.epoch(
+            epoch, time.monotonic() - started, optimizer,
+            _joint_cells(training_total, validation_metrics), score, best,
+            {"total": training_total, **_average(metrics)}, validation_metrics,
+        )
         if schedule.control("joint", epoch, exhausted):
-            print(
-                f"joint stop epoch={epoch} best_epoch={best.best_epoch} "
-                f"schedule={schedule.mode} anneal_reason={schedule.anneal_reason or 'n/a'}"
-            )
+            report.stopped(epoch, best.best_epoch, schedule, f"{patience} epochs")
             break
     best.restore()
-    print(f"joint best_epoch={best.best_epoch} score={best.best_score:.4f}")
+    report.finish(best, **({"kept": "incoming checkpoint"} if best.best_epoch == 0 else {}))
+
+
+def _joint_cells(training_total: float | None, metrics: dict[str, float]) -> dict[str, object]:
+    return {
+        "train": training_total,
+        "flow": metrics.get("flow"),
+        "flow_unc": metrics.get("flow_uncond"),
+        "tgt_num": metrics.get("target_decode_numeric"),
+        "tgt_cat": metrics.get("target_decode_categorical"),
+        "assoc": metrics.get("assoc_retention"),
+    }
 
 
 def _joint_score(metrics: dict[str, float], config: dict) -> float:
@@ -1282,25 +1472,57 @@ def validate(
     return metrics
 
 
+def _device_summary(device: torch.device, precision: object, deterministic: object) -> str:
+    dot = console.glyph("dot")
+    available = ", ".join(
+        f"{name} {'yes' if ok else 'no'}" for name, ok in available_devices().items()
+    )
+    return (
+        f"{console.paint(str(device), 'bold')}  ({available}) {dot} matmul {precision} "
+        f"{dot} deterministic {'on' if deterministic else 'off'}"
+    )
+
+
+def _run_summary(rows: list[tuple[str, object]]) -> None:
+    """The closing block: what each stage selected, then where the artifacts are."""
+
+    dot = console.glyph("dot")
+    stages = [
+        (title.lower(),
+         (f"best epoch {best_epoch}/{epochs} {dot} score "
+         f"{console.number(score) if math.isfinite(score) else 'n/a'} {dot} "
+         f"{console.duration(seconds)}"))
+        for title, best_epoch, epochs, score, seconds in _STAGE_RESULTS
+    ]
+    console.fields(stages + rows)
+
+
 def run(config: dict) -> Path:
+    _STAGE_RESULTS.clear()
+    started = time.monotonic()
+    try:
+        return _run(config, started)
+    finally:
+        console.close_metrics_log()
+
+
+def _run(config: dict, started: float) -> Path:
     _validate_flow_options(config["training"])
     if config["training"].get("flow_initialization", "fresh") != "fresh":
         raise ValueError("flow_initialization: checkpoint requires --flow-from-checkpoint "
                          "or flow_source_checkpoint")
+    dot = console.glyph("dot")
     seed = int(config.get("seed", 17))
     training_seed = int(config["training"].get("seed", seed))
     seed_everything(training_seed)
-    print(f"seeds split_validation={seed} training={training_seed}")
     device = resolve_device(config.get("device", "auto"))
     precision = configure_matmul_precision(config.get("float32_matmul_precision"))
     deterministic = configure_determinism(bool(config.get("deterministic", False)))
-    print(
-        f"device={device} availability={available_devices()} "
-        f"float32_matmul_precision={precision} deterministic={deterministic}"
-    )
 
     data_config = config["data"]
     csv_path = project_path(data_config["csv_path"], config)
+    console.header("TabJEPA-Flow training", csv_path.name)
+    console.note("loading data and fitting the preprocessor...")
     metadata_path = project_path(data_config["metadata_path"], config)
     dataset_metadata = load_metadata(metadata_path)
     frame = load_csv_dataset(csv_path, dataset_metadata)
@@ -1325,21 +1547,8 @@ def run(config: dict) -> Path:
     relationship_matrix = learn_relationship_matrix(
         train_encoded, schema, top_k=int(data_config["relationship_top_k"])
     )
-    print(
-        f"dataset={schema.name} rows train={len(train_frame):,} "
-        f"validation={len(validation_frame):,} test={len(test_frame):,} "
-        f"columns={len(schema.features)}"
-    )
     derived = preprocessor.derived_columns()
-    if derived:
-        print(f"derived_columns_rebuilt_after_sampling={derived}")
     rejected = preprocessor.rejected_derived_columns()
-    if rejected:
-        # The metadata claims a functional dependency the training data does not
-        # support. Rebuilding the column would destroy information, so it is left to
-        # the model -- but the disagreement is worth knowing about.
-        formatted = {name: round(rate, 4) for name, rate in rejected.items()}
-        print(f"warning derived_from_not_deterministic={formatted}")
 
     train_loader = _loader(
         train_encoded,
@@ -1357,7 +1566,6 @@ def run(config: dict) -> Path:
     relationship_tensor = torch.from_numpy(relationship_matrix)
     model = TabJEPAFlowModel(schema, preprocessor, relationship_tensor, config["model"]).to(device)
     parameter_count = sum(parameter.numel() for parameter in model.parameters())
-    print(f"parameters={parameter_count:,}")
 
     output_config = config["output"]
     output_directory = project_path(output_config["directory"], config)
@@ -1369,28 +1577,66 @@ def run(config: dict) -> Path:
     # is deliberately not written here.
     holdout_path = output_directory / "holdout.csv"
     test_frame.to_csv(holdout_path, index=False)
-    print(f"holdout={holdout_path} rows={len(test_frame):,} source=test-split")
+    metrics_path = console.open_metrics_log(output_directory / "metrics.jsonl")
 
     training_config = _resolve_training_config(config["training"], len(validation_frame))
     sampling_rounds = int(config["sampling"].get("refinement_rounds", 0))
     association = _build_association_reference(
         preprocessor, validation_frame, training_config, sampling_rounds
     )
+    association_text = None
     if association is not None:
-        print(
-            f"association_diagnostic rows={association.rows:,} "
-            f"flow_steps={association.flow_steps} "
-            f"refinement_rounds={association.refinement_rounds} "
-            f"(sampler uses {sampling_rounds}) pairs={len(association.pairs)} "
-            f"bias_corrected={association.bias_corrected} "
-            f"selection_weight={float(training_config.get('lambda_association', 0.0))}"
+        association_text = (
+            f"{association.rows:,} sampled rows {dot} {association.flow_steps} flow steps "
+            f"{dot} {association.refinement_rounds} refinement round"
+            f"{'' if association.refinement_rounds == 1 else 's'} (sampler uses "
+            f"{sampling_rounds}) {dot} {len(association.pairs)} structured pairs {dot} "
+            f"selection weight {float(training_config.get('lambda_association', 0.0))}"
         )
+    stage_epochs = {
+        name: int(training_config.get(key, 0))
+        for name, key in (("representation", "representation_epochs"),
+                          ("flow", "flow_epochs"), ("joint", "joint_epochs"))
+    }
+    console.fields([
+        ("dataset", f"{schema.name} {dot} {len(schema.features)} columns"),
+        ("rows", (f"{len(train_frame):,} train {dot} {len(validation_frame):,} validation "
+                 f"{dot} {len(test_frame):,} test (holdout)")),
+        ("device", _device_summary(device, precision, deterministic)),
+        ("model", f"{parameter_count:,} parameters"),
+        ("stages", f" {dot} ".join(f"{name} {count}" for name, count in stage_epochs.items())
+                   + " epochs (max)"),
+        ("flow selection", training_config.get("flow_selection", "loss")),
+        ("seeds", f"split {seed} {dot} training {training_seed}"),
+        ("derived", ", ".join(f"{column} {console.glyph('arrow')} {source}"
+                              for column, source in derived.items()) if derived else None),
+        ("assoc. check", association_text),
+        ("output", output_directory),
+        ("metrics log", metrics_path),
+    ])
+    if rejected:
+        # The metadata claims a functional dependency the training data does not
+        # support. Rebuilding the column would destroy information, so it is left to
+        # the model -- but the disagreement is worth knowing about.
+        formatted = ", ".join(f"{name} ({rate:.1%} agreement)" for name, rate in rejected.items())
+        console.warning(f"derived_from is not deterministic in the training data, so these "
+                        f"columns are modelled instead of rebuilt: {formatted}")
+    console.record(
+        event="run_started", dataset=schema.name, columns=len(schema.features),
+        train_rows=len(train_frame), validation_rows=len(validation_frame),
+        test_rows=len(test_frame), device=str(device), parameters=parameter_count,
+        seed=seed, training_seed=training_seed, output=str(output_directory),
+        derived=derived or {}, rejected_derived=rejected or {},
+    )
     validation = _build_validation_set(validation_loader, mask_sampler, seed, association)
     train_representation(model, train_loader, mask_sampler, device, training_config, validation)
     train_flow(model, train_loader, mask_sampler, device, training_config, validation)
     train_joint(model, train_loader, mask_sampler, device, training_config, validation)
-    final_metrics = validate(model, validation, device, sample_associations=True)
-    print("validation " + _format_metrics(final_metrics))
+    console.header("Final validation", "restored best weights")
+    with console.Progress(1, "final validation", unit="pass", plain_every=None) as bar:
+        bar.update(status="validating + sampling")
+        final_metrics = validate(model, validation, device, sample_associations=True)
+    _report_final_validation(final_metrics)
 
     checkpoint_path = output_directory / output_config["checkpoint_name"]
     save_checkpoint(
@@ -1421,13 +1667,50 @@ def run(config: dict) -> Path:
     )
     preview_path = output_directory / "preview.csv"
     sample_frame.to_csv(preview_path, index=False)
-    print(f"checkpoint={checkpoint_path}")
     repairs = {name: count for name, count in report.repairs.items() if count}
-    print(
-        f"preview={preview_path} constraint_repairs={repairs} "
-        f"rejection_attempts={report.rejection_attempts}"
-    )
+    elapsed = time.monotonic() - started
+    console.header("Training complete", console.duration(elapsed))
+    _run_summary([
+        ("checkpoint", console.paint(str(checkpoint_path), "bold")),
+        ("holdout", f"{holdout_path}  ({len(test_frame):,} test rows; evaluate against this)"),
+        ("preview", (f"{preview_path}  (8 rows {dot} repairs {console.mapping(repairs)} "
+                    f"{dot} rejection attempts {report.rejection_attempts})")),
+        ("metrics log", metrics_path),
+    ])
+    console.record(event="run_finished", seconds=elapsed, checkpoint=str(checkpoint_path),
+                   preview=str(preview_path), repairs=repairs,
+                   rejection_attempts=report.rejection_attempts)
     return checkpoint_path
+
+
+# The headline numbers of the final validation pass, in display order, with format.
+_FINAL_HEADLINES = (
+    ("flow", "flow (curriculum)", "num"),
+    ("flow_uncond", "flow (unconditional)", "num"),
+    ("target_decode_numeric", "target decode, numeric", "num"),
+    ("target_decode_categorical", "target decode, categorical", "num"),
+    ("decode_numeric_uncond", "uncond. decode, numeric", "num"),
+    ("decode_categorical_uncond", "uncond. decode, categorical", "num"),
+    ("assoc_retention", "association retention", "pct"),
+    ("oracle_assoc_retention", "  oracle ceiling", "pct"),
+    ("assoc_error", "association error", "num"),
+    ("sample_marginal_error", "marginal error", "num"),
+    ("sample_detection_auc", "detection AUC", "num"),
+    ("sample_std_ratio", "numeric std ratio", "num"),
+)
+
+
+def _report_final_validation(metrics: dict[str, float]) -> None:
+    console.fields(
+        (label, console.number(metrics[key], kind))
+        for key, label, kind in _FINAL_HEADLINES if key in metrics
+    )
+    if console.verbose():
+        console.blank()
+        console.metric_block([("all", metrics)])
+    else:
+        console.note("full metrics: metrics.jsonl, or rerun with --verbose")
+    console.record(stage="final", validation=metrics)
 
 
 def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
@@ -1436,6 +1719,15 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     Requires the original, unchanged CSV: older checkpoints store row indices
     and row counts, but no source-content hash. Test rows are only exported.
     """
+    _STAGE_RESULTS.clear()
+    started = time.monotonic()
+    try:
+        return _run_flow_from_checkpoint(config, checkpoint, started)
+    finally:
+        console.close_metrics_log()
+
+
+def _run_flow_from_checkpoint(config: dict, checkpoint: str | Path, started: float) -> Path:
     _validate_flow_options(config["training"])
     initialization = str(config["training"].get("flow_initialization", "fresh"))
     if initialization not in {"fresh", "checkpoint"}:
@@ -1449,10 +1741,12 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     seed = int(config.get("seed", 17))
     training_seed = int(config["training"].get("seed", seed))
     seed_everything(training_seed)
-    print(f"seeds split_validation={seed} training={training_seed}")
     device = resolve_device(config.get("device", "auto"))
-    configure_matmul_precision(config.get("float32_matmul_precision"))
-    configure_determinism(bool(config.get("deterministic", False)))
+    precision = configure_matmul_precision(config.get("float32_matmul_precision"))
+    deterministic = configure_determinism(bool(config.get("deterministic", False)))
+    dot = console.glyph("dot")
+    console.header("TabJEPA-Flow flow-only retraining", source.name)
+    console.note("loading checkpoint and data...")
     model, preprocessor, saved_config = load_checkpoint(source, device)
     payload = torch.load(source, map_location="cpu", weights_only=False)
     split = payload.get("split")
@@ -1519,18 +1813,39 @@ def run_flow_from_checkpoint(config: dict, checkpoint: str | Path) -> Path:
     seed_everything(training_seed)
     if not preserve_flow:
         model.flow = ResidualFlow(model_config).to(device)
-    print(f"flow_only source={source} device={device} "
-          f"initialization={initialization} "
-          f"train_rows={len(train_frame)} validation_rows={len(validation_frame)} "
-          f"flow_epochs={training['flow_epochs']}")
     output_directory.mkdir(parents=True, exist_ok=True)
     holdout_path = output_directory / "holdout.csv"
     test_frame.to_csv(holdout_path, index=False)
+    metrics_path = console.open_metrics_log(output_directory / "metrics.jsonl")
+    console.fields([
+        ("source", source),
+        ("initialization", "continue the checkpoint's flow" if preserve_flow
+                           else "fresh flow (representation kept)"),
+        ("rows", (f"{len(train_frame):,} train {dot} {len(validation_frame):,} validation "
+                 f"{dot} {len(test_frame):,} test (holdout)")),
+        ("device", _device_summary(device, precision, deterministic)),
+        ("flow epochs", (f"{int(training['flow_epochs'])} (max) {dot} selection "
+                        f"{training.get('flow_selection', 'loss')}")),
+        ("seeds", f"split {seed} {dot} training {training_seed}"),
+        ("output", output_directory),
+        ("metrics log", metrics_path),
+    ])
+    console.record(event="run_started", mode="flow_only", source=str(source),
+                   initialization=initialization, train_rows=len(train_frame),
+                   validation_rows=len(validation_frame), device=str(device),
+                   flow_epochs=int(training["flow_epochs"]))
     updated_split = {**split, "holdout_csv": str(holdout_path), "source_csv": str(csv_path)}
     train_flow(model, train_loader, mask_sampler, device, training, validation,
                preserve_flow=preserve_flow)
     save_checkpoint(destination, model, preprocessor, relationship, output_config, updated_split)
-    print(f"checkpoint={destination}")
+    elapsed = time.monotonic() - started
+    console.header("Flow-only retraining complete", console.duration(elapsed))
+    _run_summary([
+        ("checkpoint", console.paint(str(destination), "bold")),
+        ("holdout", holdout_path),
+        ("metrics log", metrics_path),
+    ])
+    console.record(event="run_finished", seconds=elapsed, checkpoint=str(destination))
     return destination
 
 
@@ -1556,7 +1871,13 @@ def main() -> None:
         "--flow-from-checkpoint",
         help="Reuse a checkpoint's representation and splits to retrain only the flow",
     )
+    parser.add_argument(
+        "-v", "--verbose", action="store_true",
+        help="Print every train/validation metric under each epoch row "
+             "(they are always written to <output>/metrics.jsonl)",
+    )
     args = parser.parse_args()
+    console.configure(verbose=args.verbose)
     try:
         if args.config is None:
             if not args.csv_path or not args.metadata_path:
