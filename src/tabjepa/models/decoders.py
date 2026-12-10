@@ -415,7 +415,44 @@ class MixtureLogisticHead(nn.Module):
                 torch.as_tensor(zero_value, device=result.device, dtype=result.dtype),
                 result,
             )
-        return result.clamp(-1.0, 1.0)
+        return self.canonical(result.clamp(-1.0, 1.0))
+
+    def canonical(self, encoded: torch.Tensor) -> torch.Tensor:
+        """Move a draw that fell inside an atom run to the run's centre.
+
+        Every point of a run decodes to the same tied value, so this changes no
+        output. What it changes is the *encoded* value, which is not only an
+        intermediate: refinement passes, conditional generation and imputation feed
+        sampled cells back to the tokenizer as context. Training only ever shows the
+        tokenizer a tied value at the centre of its run (``TabularPreprocessor.
+        _encode_base``), while a logistic draw lands anywhere in it -- and a run is as
+        wide as the tie is heavy. On Online Shoppers ``Informational`` is 79% zeros, so
+        its zero run spans ``[-1, 0.57]`` with centre ``-0.21``; under
+        ``zero_inflated_likelihood: output_mixture`` the logistic branch explains
+        almost all of those zeros and drew them at a mean of ``+0.16``, a position the
+        tokenizer has never seen for that column and that sits closer to the encoding
+        of ``1`` than to that of ``0``. Run 20261210-135219, sampled that way with two
+        refinement rounds, came out 10-20 points short of the real zero rate on the
+        coupled count/duration columns; a small-model replay shows the same direction
+        (RUN_REVIEW_20261210.md), the full-size attribution was not yet confirmed when
+        this was written.
+
+        Snapping is ``encode(decode(x))`` restricted to tied values: the canonical
+        representative the training data uses. It also restores the meaning of the
+        encoded-axis diagnostics (``sample_std_ratio``, ``oracle_std_ratio``), which
+        compare draws against real values that sit at run centres.
+        """
+
+        lower, upper = self.atom_run_lower, self.atom_run_upper
+        if not lower.numel():
+            return encoded
+        run = (
+            torch.searchsorted(lower, encoded.detach().contiguous(), right=True) - 1
+        ).clamp_min(0)
+        # Closed interval: a run's own edges are knots that decode to the tie as well.
+        inside = (encoded >= lower[run]) & (encoded <= upper[run])
+        centre = 0.5 * (lower[run] + upper[run])
+        return torch.where(inside, centre.to(encoded.dtype), encoded)
 
 
 @dataclass

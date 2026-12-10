@@ -521,3 +521,67 @@ def test_light_value_on_a_run_edge_does_not_claim_the_tie():
     assert tie_upper.item() == pytest.approx(upper_runs[0].item())
     assert light_lower.item() >= tie_upper.item() - 1e-7
     assert light_upper.item() > light_lower.item()
+
+
+@pytest.mark.parametrize("boundary", ["truncate", "reflect"])
+def test_a_draw_inside_an_atom_run_is_returned_at_the_run_centre(boundary):
+    """Training shows the tokenizer a tied value only at the centre of its run, so a
+    sampled cell that is fed back as context has to sit there too.
+
+    The component here is deliberately off-centre and wide, so raw draws for the 40
+    tie land all over its run. Canonical draws must (a) decode to exactly what the
+    raw draws decode to, and (b) for every tied value, equal the encoding the
+    preprocessor gives that value -- ``encode(decode(x)) == x``.
+    """
+
+    prep = _atom_prep()
+    lower, upper = prep.encoded_atom_runs("hours")
+    centre40 = prep.encoded_numeric_value("hours", 40)
+    head = _atom_head(prep, boundary, centre40 + 0.3, -1.5)
+    raw_head = MixtureLogisticHead(
+        1, 1, False, torch.from_numpy(prep.encoded_quantile_knots("hours")), boundary=boundary,
+    )
+    raw_head.load_state_dict(head.state_dict())
+    with torch.no_grad():
+        draws = head.sample(torch.zeros(20000, 1), -1., torch.Generator().manual_seed(3))
+        raw = raw_head.sample(torch.zeros(20000, 1), -1., torch.Generator().manual_seed(3))
+    decoded = _decode(prep, draws)
+    np.testing.assert_array_equal(decoded, _decode(prep, raw))
+
+    in_run = ((raw.numpy()[:, None] >= lower) & (raw.numpy()[:, None] <= upper)).any(axis=1)
+    off_centre = in_run & (np.abs(raw.numpy() - draws.numpy()) > 1e-4)
+    assert off_centre.mean() > 0.3  # The fixture really does scatter draws inside runs.
+    assert np.array_equal(draws.numpy()[~in_run], raw.numpy()[~in_run])
+    reencoded = prep.transform(pd.DataFrame({"hours": decoded})).values[:, 0]
+    np.testing.assert_allclose(draws.numpy()[in_run], reencoded[in_run], atol=1e-6)
+    # Idempotent, and a no-op for a head fitted without atom runs.
+    torch.testing.assert_close(head.canonical(draws), draws)
+    assert raw_head.canonical(raw) is raw
+
+
+def test_zero_inflated_logistic_zeros_share_the_atom_encoding():
+    """``output_mixture`` lets the logistic branch explain zeros, and it does: with the
+    explicit atom switched off, every zero is still returned at the zero run's centre,
+    i.e. at ``zero_value`` -- the only encoding of zero the tokenizer is trained on."""
+
+    values = np.concatenate([np.zeros(700), np.linspace(0.01, 5.0, 300)])
+    feature = FeatureSpec("x", FeatureKind.CONTINUOUS, lower=0.0,
+                          decoder="zero_inflated_mixture_logistic")
+    prep = TabularPreprocessor(DatasetSchema("toy", (feature,)), atom_runs=True).fit(
+        pd.DataFrame({"x": values})
+    )
+    zero_value = prep.encoded_numeric_value("x", 0.0)
+    head = MixtureLogisticHead(
+        1, 1, True, torch.from_numpy(prep.encoded_quantile_knots("x")),
+        zero_inflated_likelihood="output_mixture", boundary="reflect",
+        atom_interval=prep.numeric_atom_interval("x"),
+        atom_runs=tuple(torch.from_numpy(edge) for edge in prep.encoded_atom_runs("x")),
+    )
+    with torch.no_grad():
+        head.projection.weight.zero_()
+        # One broad component near the run's upper edge; zero logit -20 (atom unused).
+        head.projection.bias.copy_(torch.tensor([0.0, 0.2, -1.0, -20.0]))
+        draws = head.sample(torch.zeros(20000, 1), zero_value, torch.Generator().manual_seed(5))
+    zeros = _decode(prep, draws) == 0.0
+    assert 0.2 < zeros.mean() < 0.9
+    np.testing.assert_allclose(draws.numpy()[zeros], zero_value, atol=1e-6)
