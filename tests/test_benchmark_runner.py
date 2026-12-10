@@ -60,12 +60,13 @@ else:
     env = {**os.environ, 'PATH': f"{root / 'bin'}:{os.environ['PATH']}",
            'CALL_LOG': str(root / 'calls.jsonl')}
 
-    def run(*args, fail_evaluate=False):
+    def run(*args, fail_evaluate=False, pythonpath=None):
         return subprocess.run(
             ['bash', str(root / 'scripts/run_benchmarks.sh'), '--datasets',
              'california_housing,magic_gamma', '--config-suffix', 'quality',
              '--fail-fast', *args], cwd=root, env={**env, **({'FAIL_EVALUATE': '1'}
-             if fail_evaluate else {})}, capture_output=True, text=True, timeout=30, check=False,
+             if fail_evaluate else {}), **({'PYTHONPATH': str(pythonpath)}
+             if pythonpath else {})}, capture_output=True, text=True, timeout=30, check=False,
         )
 
     return root, run
@@ -247,3 +248,25 @@ def test_isolated_dry_run_routes_checkpoint_and_holdout_without_writing(runner):
         assert str(output / 'checkpoints') in command[command.index(key) + 1]
     assert not output.exists()
     assert not calls(root)
+
+
+def test_refuses_entry_points_that_import_another_checkout(runner):
+    root, run = runner
+    package = Path(__file__).resolve().parents[1] / 'src/tabjepa'
+    (root / 'src').mkdir()
+    (root / 'src/tabjepa').symlink_to(package, target_is_directory=True)
+    foreign = root.parent / 'other-checkout/src'
+    (foreign / 'tabjepa').mkdir(parents=True)
+    (foreign / 'tabjepa/__init__.py').touch()
+
+    result = run('--out', str(root / 'output'), pythonpath=foreign)
+    assert result.returncode != 0
+    assert 'would not run this checkout' in result.stderr
+    assert str(foreign / 'tabjepa') in result.stderr
+    assert not calls(root)
+    assert not (root / 'output').exists()
+
+    result = run('--out', str(root / 'output'), pythonpath=root / 'src')
+    assert result.returncode == 0, result.stdout + result.stderr
+    manifest = (root / 'output/run.env').read_text()
+    assert f'tabjepa_package={package}' in manifest

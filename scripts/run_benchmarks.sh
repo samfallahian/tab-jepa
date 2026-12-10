@@ -190,6 +190,45 @@ MISSING
   exit 1
 fi
 
+# The entry points must execute THIS checkout. `tabjepa-train` on PATH belongs
+# to whichever checkout was last `pip install -e`'d into the environment, which
+# is not necessarily the one this script lives in; run.env would then record
+# this checkout's commit for a run that executed different code. Resolved
+# without importing the package (find_spec), using the entry point's own
+# interpreter when its shebang names one.
+TABJEPA_PACKAGE=unknown
+if [[ -d "$REPO_ROOT/src/tabjepa" ]]; then
+  ENTRY_PYTHON="$(head -n 1 "$(command -v tabjepa-train)" 2>/dev/null | sed -n 's/^#! *//p' | awk '{print $1}')"
+  case "$(basename -- "${ENTRY_PYTHON:-none}")" in
+    python*) [[ -x "$ENTRY_PYTHON" ]] || ENTRY_PYTHON=python3 ;;
+    *) ENTRY_PYTHON=python3 ;;
+  esac
+  TABJEPA_PACKAGE="$("$ENTRY_PYTHON" -c '
+import importlib.util, os
+spec = importlib.util.find_spec("tabjepa")
+print(os.path.realpath(list(spec.submodule_search_locations)[0]))' 2>/dev/null || echo unknown)"
+  EXPECTED_PACKAGE="$(cd "$REPO_ROOT/src/tabjepa" && pwd -P)"
+  if [[ "$TABJEPA_PACKAGE" == unknown ]]; then
+    echo "warning: could not locate the installed tabjepa package; cannot confirm it is this checkout" >&2
+  elif [[ "$TABJEPA_PACKAGE" != "$EXPECTED_PACKAGE" && "${TABJEPA_ALLOW_FOREIGN_PACKAGE:-0}" != 1 ]]; then
+    cat >&2 <<FOREIGN
+tabjepa-train would not run this checkout.
+
+    entry point:        $(command -v tabjepa-train)
+    package it imports: $TABJEPA_PACKAGE
+    this checkout:      $EXPECTED_PACKAGE
+
+Results would be attributed to this checkout's commit while a different source
+tree did the work. Point the environment at this checkout and re-run:
+
+    pip install -e '.[dev]'        (from $REPO_ROOT)
+
+Set TABJEPA_ALLOW_FOREIGN_PACKAGE=1 to run anyway.
+FOREIGN
+    exit 1
+  fi
+fi
+
 # ---------------------------------------------------------------------------
 # GPU selection
 #
@@ -433,6 +472,7 @@ MANIFEST="$RUN_ROOT/run.env"
   echo "repo_root=$REPO_ROOT"
   echo "git_commit=$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
   echo "git_dirty=$(test -n "$(git -C "$REPO_ROOT" status --porcelain 2>/dev/null)" && echo yes || echo no)"
+  echo "tabjepa_package=$TABJEPA_PACKAGE"
   echo "python=$(python3 --version 2>&1)"
   echo "torch=$(python3 -c 'import torch; print(torch.__version__)' 2>/dev/null || echo unavailable)"
   echo "smoke=$SMOKE"
@@ -686,10 +726,10 @@ lines += [
     "(1.00x is faithful); `Univariate` is a quantile-space score and cannot see a tail",
     "that is ten times too long, so check this column before trusting it. `Ref rows` is",
     "the size of the real holdout every other column is measured against -- read it with",
-    "`Retention` and `Detect AUC`, both of which are biased by a small reference. At 45",
-    "rows (heart_disease) a *perfect* generator scores only ~0.72 retention and ~0.53",
-    "detection AUC, because the reference declares 48 column pairs structured where the",
-    "full dataset has 33; treat those two columns as comparable only at similar Ref rows.",
+    "`Retention` and `Detect AUC`, both of which are biased by a small reference: a",
+    "few hundred rows declare column pairs structured that the full dataset does not,",
+    "so even a *perfect* generator scores below 100% retention and above 0.5 detection",
+    "AUC against it. Treat those two columns as comparable only at similar Ref rows.",
     "",
 ]
 
