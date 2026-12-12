@@ -1,0 +1,104 @@
+# EXPERIMENT (2026-12-11, untested): data.numeric_atom_runs: true -> false
+# Fallback test for the Online Shoppers regression (overall 0.9646 on September 23, 0.8769 on
+# December 10; the only config difference between those runs is this key). Run it only if
+# the retrain of configs/online_shoppers.yaml with the fixed sampler does not recover: if this
+# variant does and the standard config does not, the regression is in training under atom
+# runs, not in selection. See RUN_REVIEW_20261210.md, "Server steps".
+# One variable against configs/online_shoppers.yaml.
+# Run: scripts/run_benchmarks.sh --datasets online_shoppers --config-suffix noatom --isolate-checkpoints
+# Output-aware likelihoods retained after the paired 42/123 seed review.
+# Current benchmark recipe promoted from the September 13 quality experiments.
+# Trains representation then frozen-backbone flow; no source checkpoint required.
+# Dataset paths, split fractions, batch size and relationship_top_k stay dataset-specific.
+# Seeds: split/validation 17; training 42 (CLI --training-seed can override).
+seed: 17
+device: auto
+data:
+  csv_path: data/online_shoppers_intention.csv
+  metadata_path: metadata/online_shoppers.yaml
+  validation_fraction: 0.1
+  test_fraction: 0.1
+  batch_size: 256
+  num_workers: 4
+  relationship_top_k: 6
+  numeric_atom_runs: false
+model:
+  zero_inflated_likelihood: output_mixture
+  numeric_likelihood_bins: output_precision
+  # Fold logistic mass past the encoded range back inside instead of truncating it
+  # onto the edge; see MixtureLogisticHead.__init__ and MODEL_REVIEW_20260917.md 2c.
+  numeric_boundary: reflect
+  flow_normalize_residuals: true
+  flow_residual_scale_floor: 0.05
+  clean_reconstruction_weight: 0.25
+  flow_solver: heun
+  embedding_dim: 192
+  context_layers: 6
+  predictor_layers: 3
+  flow_layers: 6
+  # No dropout in the velocity network (promoted 2026-12-11). Run 20261211-160559 against
+  # 20261211-001208 on MAGIC / California Housing: validation flow loss -7% at epoch 250 and
+  # -19% / -21% at the stop (the stage also ran 110 / 130 epochs longer), training loss level
+  # with validation, retention +1.9 / +2.5 points. See RUN_REVIEW_20261210.md.
+  flow_dropout: 0.0
+  attention_heads: 6
+  feedforward_multiplier: 4
+  dropout: 0.1
+  numerical_rbf_bins: 32
+  continuous_mixture_components: 5
+  relationship_bias_strength: 1.0
+  separate_decoder_heads: false
+  independent_transformer_init: true
+masking:
+  all_mask_probability: 0.3
+  single_target_probability: 0.1
+  group_mask_probability: 0.1
+  rare_target_probability: 0.05
+  minimum_random_mask_rate: 0.1
+  maximum_random_mask_rate: 1.0
+training:
+  seed: 42
+  flow_ema_decay: 0.999
+  flow_selection: sample_quality
+  flow_selection_candidates: ema
+  flow_quality_interval: 10
+  # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's
+  # selection metric improves, then decays over *_anneal_epochs and stops -- so a stage
+  # neither ends at a high learning rate nor pays for epochs after convergence. Run
+  # 20260918 hit both old budgets: representation best epoch 58-60 of 60 on four datasets,
+  # flow quality still improving at 240 of 240 on four. Run 20260918-195538 then put the best
+  # flow epoch at the end of a 60-epoch anneal on all four datasets, the anneal alone removing
+  # 15-30% of the remaining quality score, so the anneals were lengthened.
+  lr_schedule: plateau_anneal
+  representation_epochs: 160
+  representation_anneal_epochs: 30
+  flow_epochs: 800
+  flow_anneal_epochs: 120
+  flow_quality_patience: 6
+  joint_epochs: 0
+  learning_rate: 0.0003
+  joint_learning_rate: 3.0e-05
+  weight_decay: 0.01
+  gradient_clip_norm: 1.0
+  warmup_fraction: 0.03
+  min_lr_fraction: 0.05
+  early_stopping_patience: 8
+  ema_start: 0.99
+  ema_end: 0.999
+  lambda_jepa: 1.0
+  lambda_decode: 1.0
+  lambda_decode_numeric: 1.0
+  lambda_decode_categorical: 1.0
+  lambda_missing: 0.5
+  lambda_constraint: 0.0
+  lambda_flow: 1.0
+  association_rows: 2000
+  association_flow_steps: 128
+  association_refinement_rounds: 2
+  lambda_association: 0.0
+sampling:
+  flow_steps: 128
+  refinement_rounds: 2
+output:
+  directory: artifacts/online-shoppers-noatom
+  checkpoint_name: checkpoint.pt

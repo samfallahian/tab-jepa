@@ -28,6 +28,11 @@ model:
   context_layers: 6
   predictor_layers: 3
   flow_layers: 6
+  # No dropout in the velocity network (promoted 2026-12-11). Run 20261211-160559 against
+  # 20261211-001208 on MAGIC / California Housing: validation flow loss -7% at epoch 250 and
+  # -19% / -21% at the stop (the stage also ran 110 / 130 epochs longer), training loss level
+  # with validation, retention +1.9 / +2.5 points. See RUN_REVIEW_20261210.md.
+  flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4
   dropout: 0.1
@@ -47,6 +52,7 @@ training:
   seed: 42
   flow_ema_decay: 0.999
   flow_selection: sample_quality
+  flow_selection_candidates: ema
   flow_quality_interval: 10
   # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's
   # selection metric improves, then decays over *_anneal_epochs and stops -- so a stage

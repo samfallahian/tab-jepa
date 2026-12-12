@@ -1308,6 +1308,79 @@ def test_loss_selection_with_averaging_counts_patience_once_per_epoch(
     assert len(epochs_seen) == 4
 
 
+@pytest.mark.parametrize('selection', ['sample_quality', 'loss'])
+def test_averaged_only_candidates_ignore_a_better_raw_score(
+    adult_frame, adult_metadata, monkeypatch, selection,
+) -> None:
+    """``flow_selection_candidates: ema`` keeps the raw weights out of the competition.
+
+    The raw flow scores better at every evaluation here and would be selected under the
+    default. With the option on, the averaged weights from the first evaluation are
+    restored instead (the second evaluation ties, so the first stays best), and the
+    optimizer's module is still the one left installed."""
+
+    import tabjepa.train as training
+
+    quality = selection == 'sample_quality'
+    association = ({'association_rows': 8, 'association_threshold': 0.,
+                    'flow_selection': 'sample_quality'} if quality
+                   else {'association_rows': 0})
+    model, validation = _validation_pieces(adult_frame, adult_metadata, **association)
+    raw = model.flow
+    averaged_seen = []
+
+    def remember():
+        averaged_seen.append({k: v.clone() for k, v in model.flow.state_dict().items()})
+
+    def fake_validate(model_, validation_, device, sample_associations=False, oracle=None):
+        if model_.flow is raw:
+            return {'flow': 1., 'flow_uncond': 1., 'assoc_error': .1,
+                    'sample_marginal_error': .1, 'sample_detection_error': .1}
+        remember()
+        return {'flow': 2., 'flow_uncond': 2.}
+
+    def fake_metrics(model_, *args):
+        assert model_.flow is not raw
+        remember()
+        return {'assoc_error': .3, 'sample_marginal_error': .3, 'sample_detection_error': .3}
+
+    monkeypatch.setattr(training, 'validate', fake_validate)
+    monkeypatch.setattr(training, '_association_metrics', fake_metrics)
+    training.train_flow(
+        model, validation.loader, MaskSampler(adult_metadata.schema, MaskingConfig()),
+        torch.device('cpu'),
+        {'flow_epochs': 2, 'flow_selection': selection, 'flow_quality_interval': 1,
+         'flow_ema_decay': .99, 'flow_selection_candidates': 'ema',
+         'learning_rate': .001, 'weight_decay': 0., 'gradient_clip_norm': 1.,
+         'early_stopping_patience': 0},
+        validation,
+    )
+    assert model.flow is raw
+    assert len(averaged_seen) == 2
+    for key, value in raw.state_dict().items():
+        torch.testing.assert_close(value, averaged_seen[0][key], rtol=0, atol=0)
+
+
+@pytest.mark.parametrize('options, message', [
+    ({'flow_selection_candidates': 'raw'}, "must be 'both' or 'ema'"),
+    ({'flow_selection_candidates': 'ema', 'flow_ema_decay': 0.}, 'requires flow_ema_decay'),
+])
+def test_flow_selection_candidates_is_validated(
+    adult_frame, adult_metadata, options, message,
+) -> None:
+    import tabjepa.train as training
+
+    model, validation = _validation_pieces(adult_frame, adult_metadata, association_rows=0)
+    with pytest.raises(ValueError, match=message):
+        training.train_flow(
+            model, validation.loader, MaskSampler(adult_metadata.schema, MaskingConfig()),
+            torch.device('cpu'),
+            {'flow_epochs': 1, 'flow_selection': 'loss', 'flow_ema_decay': .99,
+             'learning_rate': .001, 'weight_decay': 0., 'gradient_clip_norm': 1., **options},
+            validation,
+        )
+
+
 def test_training_seed_cli_preserves_split_seed(monkeypatch):
     import sys
 

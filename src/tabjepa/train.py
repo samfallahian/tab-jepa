@@ -922,6 +922,12 @@ def train_flow(
     decay = float(config.get("flow_ema_decay", 0.0))
     if not math.isfinite(decay) or not 0 <= decay < 1:
         raise ValueError("flow_ema_decay must be finite and in [0, 1)")
+    candidates = str(config.get("flow_selection_candidates", "both"))
+    if candidates not in {"both", "ema"}:
+        raise ValueError("flow_selection_candidates must be 'both' or 'ema'")
+    averaged_only = candidates == "ema"
+    if averaged_only and not decay:
+        raise ValueError("flow_selection_candidates: ema requires flow_ema_decay > 0")
     # Weight averaging is available under both selection rules. Under sample quality
     # the two variants are compared on the sampled quality score; under loss selection
     # they are compared on the same validation loss the stage already selects on, which
@@ -960,7 +966,9 @@ def train_flow(
         "flow", "Flow", epochs, len(loader), tuple(columns),
         _legend(criterion, "assoc = association retention of a sampled batch",
                 *(["loss = flow + flow_unc"] if quality else []),
-                *(["ema = score of the weight-averaged flow"] if decay else [])),
+                *(["ema = score of the weight-averaged flow"] if decay else []),
+                *(["only the weight-averaged flow is a selection candidate"]
+                  if averaged_only else [])),
     )
     if not preserve_flow:
         _calibrate_flow_residuals(model, loader, device)
@@ -1075,7 +1083,7 @@ def train_flow(
                         averaged_metrics["flow"] + averaged_metrics["flow_uncond"]
                         + _association_term(averaged_metrics, config)
                     )
-                    if averaged_score < score:
+                    if averaged_only or averaged_score < score:
                         exhausted = best.update(averaged_score, epoch)
                         if best.best_epoch == epoch:
                             best_variant = "ema"
@@ -1102,9 +1110,10 @@ def train_flow(
                 if sample_now:
                     previous_best = sample_best.best_score
                     sample_score = _sample_quality_score(metrics)
-                    if sample_score < sample_best.best_score:
-                        best_variant = "raw"
-                    sample_best.update(sample_score, epoch)
+                    if not averaged_only:
+                        if sample_score < sample_best.best_score:
+                            best_variant = "raw"
+                        sample_best.update(sample_score, epoch)
                     if averaged is not None:
                         raw = model.flow
                         try:
