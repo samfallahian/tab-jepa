@@ -261,3 +261,44 @@ def test_imputation_scoring_compares_int_coded_discrete_values_canonically() -> 
 
     assert report["mean_categorical_accuracy"] == 1.0
     assert report["altered_observed_cells"] == 0
+
+
+def test_detection_repeats_add_a_mean_and_spread_without_moving_the_headline(
+    evaluation_frame: pd.DataFrame,
+    evaluation_schema: DatasetSchema,
+) -> None:
+    """The headline AUC is one draw of candidate rows. Repeats report how much that
+    draw moves and build a second overall score from the mean; every number the report
+    carried before is the same with and without them."""
+
+    rng = np.random.default_rng(11)
+    real = evaluation_frame.copy()
+    # Four times as many candidate rows as real ones, so each draw uses a quarter.
+    candidate = pd.concat([evaluation_frame] * 4, ignore_index=True)
+    candidate["value"] = candidate["value"] + rng.normal(scale=0.5, size=len(candidate))
+
+    single = evaluate_data(real, candidate, evaluation_schema)
+    repeated = evaluate_data(real, candidate, evaluation_schema, detection_repeats=6)
+
+    assert "resampled" not in single.detection
+    assert "overall_quality_resampled" not in single.aggregate
+    for key, value in single.aggregate.items():
+        assert repeated.aggregate[key] == pytest.approx(value, abs=0)
+    assert repeated.detection["roc_auc"] == single.detection["roc_auc"]
+
+    resampled = repeated.detection["resampled"]
+    assert resampled["repeats"] == 6
+    assert resampled["roc_auc_min"] <= resampled["roc_auc_mean"] <= resampled["roc_auc_max"]
+    assert resampled["roc_auc_min"] <= single.detection["roc_auc"] <= resampled["roc_auc_max"]
+    assert resampled["roc_auc_sd"] > 0.0  # the draws differ
+    assert resampled["quality_score"] == pytest.approx(
+        1.0 - abs(2.0 * resampled["roc_auc_mean"] - 1.0)
+    )
+    terms = [repeated.aggregate[key] for key in
+             ("univariate_fidelity", "association_fidelity", "constraint_validity")]
+    assert repeated.aggregate["overall_quality_resampled"] == pytest.approx(
+        np.mean([*terms, resampled["quality_score"]])
+    )
+
+    with pytest.raises(ValueError, match="detection_repeats"):
+        evaluate_data(real, candidate, evaluation_schema, detection_repeats=0)

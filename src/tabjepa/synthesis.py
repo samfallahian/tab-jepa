@@ -233,6 +233,10 @@ def synthesize(
     support = engine.encoded_support(batch.encoded, batch.mask, preprocessor, batch.frame)
     support_tensors = _support_tensors(support, device)
     condition_columns = pd.DataFrame(batch.mask, columns=preprocessor.schema.column_names)
+    restorable = _restorable_targets(preprocessor.schema)
+    # ``draw`` and ``repair`` are called in turn on the same pending rows; the values
+    # the decoder drew for cells it then marked missing travel between them here.
+    fallback: dict[str, pd.DataFrame | None] = {"frame": None}
 
     def draw(pending: np.ndarray) -> pd.DataFrame:
         row_index = torch.from_numpy(pending).to(device)
@@ -251,6 +255,7 @@ def synthesize(
         # missing. The relationship therefore holds by construction, and the constraint
         # report counts only violations the model is actually responsible for.
         drawn = _decode_samples(preprocessor, sampled_values, sampled_states)
+        fallback["frame"] = _decode_values(preprocessor, sampled_values, restorable)
         for name in set(date_csv_dtypes(preprocessor.schema)) & set(batch.frame.columns):
             drawn[name] = batch.frame[name].iloc[pending].array
         rebuilt, _ = preprocessor.reconstruct_derived(
@@ -263,6 +268,7 @@ def synthesize(
             drawn,
             immutable_columns=batch.frame.columns,
             reject_unresolved=False,
+            fallback=fallback["frame"],
         )
         return repaired
 
@@ -399,6 +405,8 @@ def impute(
         dtype=torch.bool,
         device=device,
     ).unsqueeze(0)
+    restorable = _restorable_targets(preprocessor.schema)
+    fallback: dict[str, pd.DataFrame | None] = {"frame": None}
 
     def draw(pending: np.ndarray) -> pd.DataFrame:
         row_index = torch.from_numpy(pending).to(device)
@@ -426,6 +434,7 @@ def impute(
         # education-num that disagrees with the education they also supplied, that is a
         # conflict for the constraint pass to resolve, not for reconstruction.
         drawn = _decode_samples(preprocessor, sampled_values, sampled_states)
+        fallback["frame"] = _decode_values(preprocessor, sampled_values, restorable)
         for name in date_csv_dtypes(preprocessor.schema):
             drawn[name] = drawn[name].where(
                 ~immutable_cells[name].to_numpy()[pending], batch.frame[name].iloc[pending].array
@@ -440,6 +449,7 @@ def impute(
             drawn,
             immutable_cells=immutable_cells.iloc[pending].reset_index(drop=True),
             reject_unresolved=False,
+            fallback=fallback["frame"],
         )
         return repaired
 
@@ -725,6 +735,42 @@ def _decode_samples(
             sampled_states.cpu().numpy().astype(np.int64),
             tuple(preprocessor.schema.column_names),
         )
+    )
+
+
+def _restorable_targets(schema: Any) -> tuple[str, ...]:
+    """Targets of exclusive ``conditional_missing`` rules that repair may un-blank."""
+
+    return tuple(sorted({
+        str(constraint.parameters["target"])
+        for constraint in schema.constraints
+        if constraint.kind == "conditional_missing"
+        and constraint.enforcement == "repair"
+        and bool(constraint.parameters.get("exclusive", False))
+    }))
+
+
+def _decode_values(
+    preprocessor: TabularPreprocessor,
+    sampled_values: torch.Tensor,
+    columns: tuple[str, ...],
+) -> pd.DataFrame | None:
+    """Decode the drawn values of ``columns`` as if every cell were present.
+
+    The decoder samples a value for every cell and a missingness state beside it;
+    ordinary decoding discards the value wherever the state says missing. An exclusive
+    ``conditional_missing`` can overrule that state, and then the discarded value is
+    the one the cell should show. Every other column is left null: nothing may read it.
+    """
+
+    if not columns:
+        return None
+    names = tuple(preprocessor.schema.column_names)
+    states = np.full(tuple(sampled_values.shape), int(ValueState.NATURAL_MISSING), dtype=np.int64)
+    for name in columns:
+        states[:, names.index(name)] = int(ValueState.OBSERVED)
+    return preprocessor.inverse_transform(
+        EncodedTable(sampled_values.cpu().numpy().astype(np.float32), states, names)
     )
 
 

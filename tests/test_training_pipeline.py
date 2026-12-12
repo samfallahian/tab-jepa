@@ -1381,6 +1381,126 @@ def test_flow_selection_candidates_is_validated(
         )
 
 
+@pytest.mark.parametrize('keep', ['best', 'final', 'both'])
+def test_flow_checkpoint_chooses_between_the_selected_and_the_final_weights(
+    adult_frame, adult_metadata, monkeypatch, keep,
+) -> None:
+    """The first of three evaluations scores best, so ``best`` installs the averaged
+    weights of epoch 1. ``final`` installs those of epoch 3 instead, and ``both`` keeps
+    epoch 1 installed and hands epoch 3 back for the second checkpoint file. Scores,
+    and therefore the patience count and the anneal trigger, are the same in all three."""
+
+    import tabjepa.train as training
+
+    model, validation = _validation_pieces(
+        adult_frame, adult_metadata, association_rows=8, association_threshold=0.,
+        flow_selection='sample_quality',
+    )
+    raw = model.flow
+    averaged_seen = []
+    scores = iter([.1, .3, .3])
+
+    def fake_validate(model_, validation_, device, sample_associations=False, oracle=None):
+        return {'flow': 1., 'flow_uncond': 1., 'assoc_error': .5,
+                'sample_marginal_error': .5, 'sample_detection_error': .5}
+
+    def fake_metrics(model_, *args):
+        assert model_.flow is not raw
+        averaged_seen.append({k: v.clone() for k, v in model_.flow.state_dict().items()})
+        score = next(scores)
+        return {'assoc_error': score, 'sample_marginal_error': score,
+                'sample_detection_error': score}
+
+    monkeypatch.setattr(training, 'validate', fake_validate)
+    monkeypatch.setattr(training, '_association_metrics', fake_metrics)
+    returned = training.train_flow(
+        model, validation.loader, MaskSampler(adult_metadata.schema, MaskingConfig()),
+        torch.device('cpu'),
+        {'flow_epochs': 3, 'flow_selection': 'sample_quality', 'flow_quality_interval': 1,
+         'flow_ema_decay': .9, 'flow_selection_candidates': 'ema', 'flow_checkpoint': keep,
+         'learning_rate': .01, 'weight_decay': 0., 'gradient_clip_norm': 1.,
+         'early_stopping_patience': 0},
+        validation,
+    )
+    assert model.flow is raw
+    assert len(averaged_seen) == 3
+    first, last = averaged_seen[0], averaged_seen[2]
+    assert any(not torch.equal(first[key], last[key]) for key in first)
+    installed = last if keep == 'final' else first
+    for key, value in raw.state_dict().items():
+        torch.testing.assert_close(value, installed[key], rtol=0, atol=0)
+    if keep == 'both':
+        assert returned is not None and set(returned) == set(last)
+        for key, value in returned.items():
+            torch.testing.assert_close(value, last[key], rtol=0, atol=0)
+    else:
+        assert returned is None
+
+
+@pytest.mark.parametrize('options, message', [
+    ({'flow_checkpoint': 'last'}, "must be 'best', 'final' or 'both'"),
+    ({'flow_checkpoint': 'final', 'joint_epochs': 2}, 'requires joint_epochs: 0'),
+    ({'flow_checkpoint': 'both', 'flow_initialization': 'checkpoint'}, 'cannot be combined'),
+])
+def test_flow_checkpoint_is_validated(options, message) -> None:
+    with pytest.raises(ValueError, match=message):
+        _validate_flow_options(options)
+    _validate_flow_options({'flow_checkpoint': 'both', 'joint_epochs': 0})
+
+
+def test_flow_checkpoint_both_writes_a_second_file_that_differs_in_the_flow_only(
+    adult_frame, adult_metadata, tmp_path,
+) -> None:
+    """End to end through the flow-only path: ``checkpoint.pt`` holds the selected flow,
+    ``checkpoint-final.pt`` the end-of-stage one, and nothing else differs between them."""
+
+    from tabjepa.checkpoint import load_checkpoint, save_checkpoint
+    from tabjepa.config import load_config
+    from tabjepa.train import final_checkpoint_path, run_flow_from_checkpoint
+
+    config = load_config('configs/adult-smoke.yaml')
+    source_csv = tmp_path / 'source.csv'
+    adult_frame.to_csv(source_csv, index=False)
+    config['data']['csv_path'] = str(source_csv)
+    config['device'] = 'cpu'
+    config['model'] = _model_config()
+    # Loss selection with a learning rate large enough to overshoot: the validation
+    # loss is best early and the stage still runs its three epochs.
+    config['training'].update(
+        flow_epochs=3, association_rows=0, flow_selection='loss', flow_ema_decay=0.,
+        seed=123, flow_checkpoint='both', early_stopping_patience=0, lr_schedule='cosine',
+    )
+    config['training'].pop('flow_selection_candidates', None)
+    config['output']['directory'] = str(tmp_path / 'candidate')
+    indices = {'train_indices': [0, 1, 2, 3, 4], 'validation_indices': [5, 6],
+               'test_indices': [7], 'source_rows': len(adult_frame), 'seed': 17}
+    prep = TabularPreprocessor(
+        adult_metadata.schema, atom_runs=bool(config['data'].get('numeric_atom_runs', False))
+    ).fit(adult_frame.iloc[:5])
+    rel = np.eye(len(prep.schema.features), dtype=np.float32)
+    model = TabJEPAFlowModel(prep.schema, prep, torch.from_numpy(rel), config['model'])
+    source = save_checkpoint(tmp_path / 'original.pt', model, prep, rel, config, split=indices)
+    destination = run_flow_from_checkpoint(config, source)
+    final = final_checkpoint_path(destination)
+    assert final.name == 'checkpoint-final.pt' and final.is_file()
+    selected_state = torch.load(destination, weights_only=False)['model_state']
+    final_state = torch.load(final, weights_only=False)['model_state']
+    assert set(selected_state) == set(final_state)
+    for name, value in selected_state.items():
+        if not name.startswith('flow.'):
+            torch.testing.assert_close(final_state[name], value, rtol=0, atol=0)
+    # Both files load as complete models.
+    load_checkpoint(final, torch.device('cpu'))
+    # Without the option no second file is written.
+    config['training']['flow_checkpoint'] = 'best'
+    config['output']['directory'] = str(tmp_path / 'plain')
+    plain = run_flow_from_checkpoint(config, source)
+    assert not final_checkpoint_path(plain).exists()
+    plain_state = torch.load(plain, weights_only=False)['model_state']
+    for name, value in selected_state.items():
+        torch.testing.assert_close(plain_state[name], value, rtol=0, atol=0)
+
+
 def test_training_seed_cli_preserves_split_seed(monkeypatch):
     import sys
 

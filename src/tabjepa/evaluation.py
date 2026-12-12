@@ -66,17 +66,25 @@ def evaluate_data(
     incomplete: pd.DataFrame | None = None,
     seed: int = 17,
     max_detection_rows: int = 20_000,
+    detection_repeats: int = 1,
 ) -> EvaluationReport:
     """Compare generated or imputed data with real reference data.
 
     ``incomplete`` is optional.  When supplied, its null cells define the cells
     that were imputed and all three frames must be row-aligned.
+
+    ``detection_repeats`` above 1 repeats the linear detector on that many draws of
+    candidate rows and reports their mean and spread under ``detection.resampled``,
+    with ``aggregate.overall_quality_resampled`` built from the mean. The headline
+    ``roc_auc`` and ``overall_quality`` are not changed by it.
     """
 
     if not schema.features:
         raise ValueError("schema must contain at least one modeled feature")
     if max_detection_rows < 4:
         raise ValueError("max_detection_rows must be at least 4")
+    if detection_repeats < 1:
+        raise ValueError("detection_repeats must be at least 1")
     candidate_source = candidate.copy()
     real = _normalize_frame(real, schema, "real")
     candidate = _normalize_frame(candidate, schema, "candidate")
@@ -110,6 +118,11 @@ def evaluate_data(
     )
     if detection.get("status") != "ok":
         warnings.append(str(detection["reason"]))
+    elif detection_repeats > 1:
+        detection["resampled"] = _resample_detection(
+            real, candidate, schema, seed=seed, max_rows=max_detection_rows,
+            repeats=detection_repeats, first=float(detection["roc_auc"]),
+        )
 
     selected_target = target or _default_target(schema)
     utility = None
@@ -145,6 +158,18 @@ def evaluate_data(
         if value is not None and isinstance(value, (int, float)) and np.isfinite(value)
     ]
     aggregate["overall_quality"] = float(np.mean(available)) if available else None
+    resampled = detection.get("resampled")
+    if isinstance(resampled, dict):
+        # Same four terms, with the detection term taken from the mean of the repeated
+        # draws instead of from one. Added after ``available`` was collected, so it is
+        # not itself averaged into anything.
+        steadier = [
+            float(resampled["quality_score"]) if key == "detection_quality" else float(value)
+            for key, value in aggregate.items()
+            if key != "overall_quality" and value is not None
+            and isinstance(value, (int, float)) and np.isfinite(value)
+        ]
+        aggregate["overall_quality_resampled"] = float(np.mean(steadier))
 
     return EvaluationReport(
         overview={
@@ -514,6 +539,56 @@ def _evaluate_detection(
         report["roc_auc_boosted"] = float(roc_auc_score(labels, boosted_probabilities))
         report["boosted_model"] = "cross_validated_hist_gradient_boosting"
     return report
+
+
+def _resample_detection(
+    real: pd.DataFrame,
+    candidate: pd.DataFrame,
+    schema: DatasetSchema,
+    *,
+    seed: int,
+    max_rows: int,
+    repeats: int,
+    first: float,
+) -> dict[str, Any]:
+    """Mean and spread of the linear detector's AUC over repeated candidate draws.
+
+    The headline AUC is one draw: ``min(real, candidate)`` candidate rows sampled once,
+    one fold assignment. With 20,000 generated rows and a 1,100-3,300 row holdout that
+    uses 6-16% of the candidate, and the draw matters. Over 30 draws the AUC's standard
+    deviation was 0.006-0.016 on the five benchmark datasets (runs 20260923-171525 to
+    20261212-154708 and the TabSyn outputs), which is 0.006-0.016 of
+    ``overall_quality`` at two standard deviations -- the size of most differences
+    that table has been read for. On run 20261212-154708 the single draw read 0.4963
+    where the 30-draw mean is 0.530; on 20261212-021114, same dataset, 0.5593 against
+    0.544. Their ``overall_quality`` differed by 0.028 on the single draws and by 0.008
+    on the means.
+
+    ``first`` is the headline draw and counts as one of the ``repeats``; the others use
+    ``seed + 1 ...``. The real rows are the same in every draw (all of them, when the
+    reference is the smaller side), so a difference between two candidates scored
+    against one reference is a difference between candidates. The quality score is
+    taken from the mean AUC, not averaged over draws: ``1 - |2 AUC - 1|`` folds noise
+    around 0.5 into a penalty, so the mean of the scores is biased low for a good
+    candidate.
+    """
+
+    values = [first]
+    for offset in range(1, repeats):
+        report = _evaluate_detection(
+            real, candidate, schema, seed=seed + offset, max_rows=max_rows, boosted=False,
+        )
+        values.append(float(report["roc_auc"]))
+    aucs = np.asarray(values, dtype=np.float64)
+    mean = float(aucs.mean())
+    return {
+        "repeats": int(repeats),
+        "roc_auc_mean": mean,
+        "roc_auc_sd": float(aucs.std(ddof=1)),
+        "roc_auc_min": float(aucs.min()),
+        "roc_auc_max": float(aucs.max()),
+        "quality_score": 1.0 - abs(2.0 * mean - 1.0),
+    }
 
 
 def sample_fidelity_metrics(

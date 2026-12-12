@@ -239,16 +239,25 @@ constraints:
   # despite a recorded pdays -- declaring that as hard would make the source table
   # itself invalid.
   #
-  # The cost of a numeric trigger is that `DecoderHead.constraint_penalty` skips
-  # non-discrete sources (src/tabjepa/models/decoders.py:389), so these two rules
+  # The cost of a numeric trigger is that `HeterogeneousDecoder.constraint_penalty` skips
+  # non-discrete sources (`if not ...is_discrete: continue`), so these two rules
   # contribute nothing to `lambda_constraint`. They are still enforced everywhere
   # else: forced missingness before decoder sampling, repair after inverse transform,
   # and hard-violation validation. Expect the training `constraint` metric to read
   # near zero for this dataset and judge the rules by the constraint report instead.
+  #
+  # `exclusive: true` on the first rule (added 2026-12-12) states the converse as well:
+  # `pdays` is missing ONLY when `previous == 0`. That holds in all 11,162 source rows
+  # (8,324 with both, none with one and not the other). Without it run 20261212-021114
+  # generated 590 of 20,000 rows with `previous > 0` and no `pdays` -- a client who was
+  # contacted before, on no day -- and still reported constraint validity 1.0000. The
+  # second rule cannot take the flag: 2 source rows have `previous > 0` beside an
+  # unknown outcome.
   - name: no_previous_campaign_has_no_pdays
     type: conditional_missing
     severity: hard
     enforcement: repair
+    exclusive: true
     if:
       column: previous
       equals: 0

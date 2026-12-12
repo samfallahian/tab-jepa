@@ -48,6 +48,9 @@ WORKER_GPU=""
 FAIL_FAST=0
 ALLOW_OVERLAP=""
 BOOTSTRAP=60
+DETECTION_REPEATS=20
+FROM_RUN=""
+CHECKPOINT_NAME=""
 DRY_RUN=0
 RUN_ROOT=""
 SELECTED=""
@@ -80,6 +83,21 @@ Options:
   --refinement-rounds N Override sampling refinement (0 disables it).
   --bootstrap N         Bootstrap draws for the association noise band
                         (default 60; 0 disables).
+  --detection-repeats N Score the linear detector on N draws of candidate rows and
+                        report their mean and spread beside the single-draw
+                        `Detect AUC` (default 20; 1 = the single draw only). The
+                        single draw moves by 0.006-0.016 (sd) between draws, which
+                        is half that again in `Overall`.
+  --from-run DIR        Sample and evaluate the checkpoints of an earlier
+                        --isolate-checkpoints run into a NEW run directory, leaving
+                        DIR untouched. Reads DIR/checkpoints/<dataset>/ and the
+                        config archived in DIR/configs/. Requires --stage
+                        postprocess. This is how to try another --refinement-rounds
+                        or --flow-steps on an isolated run: `--isolate-checkpoints
+                        --out DIR --stage postprocess` would overwrite DIR's results.
+  --checkpoint-name F   With --from-run: load DIR/checkpoints/<dataset>/F instead of
+                        the config's checkpoint_name, e.g. checkpoint-final.pt as
+                        written by training.flow_checkpoint: both.
   --skip-existing       Skip training when a checkpoint is already present.
   --isolate-checkpoints Train into <run>/checkpoints/<dataset>, preserving shared weights.
                         Use the same flag and --out for later postprocess/evaluate.
@@ -126,6 +144,9 @@ while [[ $# -gt 0 ]]; do
     --config-suffix) CONFIG_SUFFIX="${2:?--config-suffix needs a value}"; shift 2 ;;
     --refinement-rounds) REFINEMENT_ROUNDS="${2:?--refinement-rounds needs a value}"; shift 2 ;;
     --bootstrap)     BOOTSTRAP="${2:?--bootstrap needs a value}"; shift 2 ;;
+    --detection-repeats) DETECTION_REPEATS="${2:?--detection-repeats needs a value}"; shift 2 ;;
+    --from-run)      FROM_RUN="${2:?--from-run needs a value}"; shift 2 ;;
+    --checkpoint-name) CHECKPOINT_NAME="${2:?--checkpoint-name needs a value}"; shift 2 ;;
     --skip-existing) SKIP_EXISTING=1; shift ;;
     --allow-overlap) ALLOW_OVERLAP="--allow-training-overlap"; shift ;;
     --fail-fast)     FAIL_FAST=1; shift ;;
@@ -156,6 +177,25 @@ fi
 
 if [[ -n "$CONFIG_SUFFIX" && ! "$CONFIG_SUFFIX" =~ ^[a-zA-Z0-9_-]+$ ]]; then
   echo "--config-suffix must contain only letters, digits, underscores or hyphens" >&2; exit 2
+fi
+if [[ ! "$DETECTION_REPEATS" =~ ^[1-9][0-9]*$ ]]; then
+  echo "--detection-repeats must be a positive integer (got '$DETECTION_REPEATS')" >&2; exit 2
+fi
+if [[ -n "$FROM_RUN" ]]; then
+  if [[ "$STAGE" != postprocess ]]; then
+    echo "--from-run requires --stage postprocess (it never trains, and it writes a new run)" >&2; exit 2
+  fi
+  if [[ "$ISOLATE_CHECKPOINTS" -eq 1 || "$SKIP_EXISTING" -eq 1 ]]; then
+    echo "--from-run reads another run's checkpoints; drop --isolate-checkpoints / --skip-existing" >&2; exit 2
+  fi
+fi
+if [[ -n "$CHECKPOINT_NAME" ]]; then
+  if [[ -z "$FROM_RUN" ]]; then
+    echo "--checkpoint-name requires --from-run" >&2; exit 2
+  fi
+  if [[ ! "$CHECKPOINT_NAME" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "--checkpoint-name is a file name, not a path (got '$CHECKPOINT_NAME')" >&2; exit 2
+  fi
 fi
 
 # ---------------------------------------------------------------------------
@@ -296,6 +336,15 @@ if [[ "$WORKER" -eq 0 && "$ISOLATE_CHECKPOINTS" -eq 1 \
       && ( "$STAGE" == all || "$STAGE" == train ) && -e "$RUN_ROOT" ]]; then
   echo "Isolated training requires a new --out directory: $RUN_ROOT" >&2; exit 2
 fi
+if [[ -n "$FROM_RUN" ]]; then
+  FROM_RUN="$(python3 -c 'import pathlib, sys; print(pathlib.Path(sys.argv[1]).expanduser().resolve())' "$FROM_RUN")"
+  if [[ ! -d "$FROM_RUN/checkpoints" || ! -d "$FROM_RUN/configs" ]]; then
+    echo "--from-run needs a run made with --isolate-checkpoints (no checkpoints/ and configs/ in $FROM_RUN)" >&2; exit 2
+  fi
+  if [[ "$FROM_RUN" == "$RUN_ROOT" ]]; then
+    echo "--from-run and --out are the same directory; the point is to leave $FROM_RUN untouched" >&2; exit 2
+  fi
+fi
 RUN_LOG="$RUN_ROOT/run.log"
 STATUS_TSV="$RUN_ROOT/status.tsv"
 
@@ -390,7 +439,9 @@ for name in "${ORDER[@]}"; do
   [[ -n "$ROWS_OVERRIDE" ]] && rows="$ROWS_OVERRIDE"
 
   # Later stages use the archived config rather than a subsequently edited YAML.
-  if [[ "$ISOLATE_CHECKPOINTS" -eq 1 && "$STAGE" != all && "$STAGE" != train ]]; then
+  if [[ -n "$FROM_RUN" ]]; then
+    config="$FROM_RUN/configs/$name.yaml"
+  elif [[ "$ISOLATE_CHECKPOINTS" -eq 1 && "$STAGE" != all && "$STAGE" != train ]]; then
     config="$RUN_ROOT/configs/$name.yaml"
   fi
 
@@ -403,7 +454,13 @@ for name in "${ORDER[@]}"; do
     echo "Could not read $config" >&2; exit 1
   fi
   IFS=$'\t' read -r meta csv artifact checkpoint source <<< "$fields"
-  if [[ "$ISOLATE_CHECKPOINTS" -eq 1 ]]; then
+  if [[ -n "$FROM_RUN" ]]; then
+    artifact="$FROM_RUN/checkpoints/$name"
+    checkpoint="$artifact/${CHECKPOINT_NAME:-$(basename "$checkpoint")}"
+    if [[ "$DRY_RUN" -eq 0 && ! -f "$checkpoint" ]]; then
+      echo "No checkpoint for $name in the source run: $checkpoint" >&2; exit 1
+    fi
+  elif [[ "$ISOLATE_CHECKPOINTS" -eq 1 ]]; then
     artifact="$RUN_ROOT/checkpoints/$name"
     checkpoint="$artifact/$(basename "$checkpoint")"
   fi
@@ -485,6 +542,9 @@ MANIFEST="$RUN_ROOT/run.env"
   echo "isolate_checkpoints=$ISOLATE_CHECKPOINTS"
   echo "flow_steps=${FLOW_STEPS:-from-config}"
   echo "bootstrap=$BOOTSTRAP"
+  echo "detection_repeats=$DETECTION_REPEATS"
+  echo "from_run=${FROM_RUN:-none}"
+  echo "checkpoint_name=${CHECKPOINT_NAME:-from-config}"
   echo "allow_training_overlap=$([[ -n "$ALLOW_OVERLAP" ]] && echo yes || echo no)"
   echo "datasets=${PLAN_NAME[*]}"
 } > "$MANIFEST"
@@ -505,6 +565,7 @@ if [[ "$WORKER" -eq 0 ]]; then
   log "TabJEPA-Flow benchmark run $TIMESTAMP"
   log "run directory: $RUN_ROOT"
   log "stage=$STAGE smoke=$SMOKE device=$DEVICE seed=$SEED"
+  [[ -n "$FROM_RUN" ]] && log "checkpoints from: $FROM_RUN${CHECKPOINT_NAME:+ ($CHECKPOINT_NAME)}"
   [[ "${#GPUS[@]}" -gt 1 ]] && log "gpus=${GPUS[*]} (one dataset per gpu)"
   rule
   log "DATASET                CONFIG                                 ROWS"
@@ -541,6 +602,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
       command=(tabjepa-evaluate --real "${PLAN_ARTIFACT[$i]}/holdout.csv"
                --generated "$RUN_ROOT/synthetic/$name.csv" --metadata "${PLAN_META[$i]}"
                --checkpoint "${PLAN_CHECKPOINT[$i]}" --output "$RUN_ROOT/eval/$name.json" --seed "$SEED")
+      [[ "$DETECTION_REPEATS" -gt 1 ]] && command+=(--detection-repeats "$DETECTION_REPEATS")
       [[ -n "$ALLOW_OVERLAP" ]] && command+=("$ALLOW_OVERLAP")
       printf '%q ' "${command[@]}"; printf '\n'
     fi
@@ -645,6 +707,10 @@ for name in order:
             detection_quality=num(aggregate.get("detection_quality")),
             constraint_validity=num(aggregate.get("constraint_validity")),
             roc_auc=num(detection.get("roc_auc")),
+            roc_auc_mean=num((detection.get("resampled") or {}).get("roc_auc_mean")),
+            roc_auc_sd=num((detection.get("resampled") or {}).get("roc_auc_sd")),
+            detection_repeats=num((detection.get("resampled") or {}).get("repeats")),
+            overall_resampled=num(aggregate.get("overall_quality_resampled")),
             utility_relative=num(utility.get("relative_score")),
             exact_match_rate=num(privacy.get("exact_match_rate")),
             candidate_duplicate_rate=num(privacy.get("candidate_duplicate_row_rate")),
@@ -660,6 +726,8 @@ columns = [
     "overall", "univariate", "associations", "detection_quality", "roc_auc",
     "utility_relative", "constraint_validity", "worst_std_ratio", "exact_match_rate",
     "candidate_duplicate_rate", "retention", "warnings",
+    # Appended, so the positions of the columns above are what they always were.
+    "roc_auc_mean", "roc_auc_sd", "detection_repeats", "overall_resampled",
 ]
 with (run / "summary.csv").open("w", newline="") as handle:
     # Rows are rebuilt key by key from `columns` below, so no extras can reach
@@ -690,8 +758,25 @@ lines = [
     "",
     "## Results",
     "",
-    "| Dataset | Status | Overall | Univariate | Assoc | Detect AUC | Utility | Constraints | Retention | Std ratio | Ref rows | Train |",
-    "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+]
+if env.get("from_run", "none") not in ("none", ""):
+    lines[-3:-3] = [
+        f"- checkpoints from: `{env['from_run']}`"
+        + ("" if env.get("checkpoint_name", "from-config") == "from-config"
+           else f" (`{env['checkpoint_name']}`)") + "  ",
+        f"- sampler: refinement rounds `{env.get('refinement_rounds', '?')}`, "
+        f"flow steps `{env.get('flow_steps', '?')}`",
+    ]
+# The repeated-draw columns appear only when an evaluation in this run produced them,
+# so a summary regenerated for an older run keeps the table it always had.
+resampled = any(isinstance(record.get("roc_auc_mean"), (int, float)) for record in records)
+header = ["Dataset", "Status", "Overall", "Univariate", "Assoc", "Detect AUC"]
+if resampled:
+    header += ["AUC mean ± sd", "Overall (mean AUC)"]
+header += ["Utility", "Constraints", "Retention", "Std ratio", "Ref rows", "Train"]
+lines += [
+    "| " + " | ".join(header) + " |",
+    "|---|---|" + "---:|" * (len(header) - 2),
 ]
 for record in records:
     statuses = [record.get(f"{s}_status") for s in ("train", "sample", "evaluate")]
@@ -701,9 +786,17 @@ for record in records:
         failed = [s for s in ("train", "sample", "evaluate")
                   if record.get(f"{s}_status") not in ("ok", "skipped", "reused")]
         status = "FAILED: " + ",".join(failed)
+    steadier = ""
+    if resampled:
+        if isinstance(record.get("roc_auc_mean"), (int, float)):
+            steadier = " {} ± {} | {} |".format(
+                fmt(record.get("roc_auc_mean")), fmt(record.get("roc_auc_sd")),
+                fmt(record.get("overall_resampled")))
+        else:
+            steadier = " n/a | n/a |"
     lines.append(
-        "| `{dataset}` | {status} | {overall} | {univ} | {assoc} | {auc} | {util} | {cons} | {ret} | {spread} | {refrows} | {train} |".format(
-            dataset=record["dataset"], status=status,
+        "| `{dataset}` | {status} | {overall} | {univ} | {assoc} | {auc} |{steadier} {util} | {cons} | {ret} | {spread} | {refrows} | {train} |".format(
+            dataset=record["dataset"], status=status, steadier=steadier,
             overall=fmt(record.get("overall")), univ=fmt(record.get("univariate")),
             assoc=fmt(record.get("associations")), auc=fmt(record.get("roc_auc")),
             util=fmt(record.get("utility_relative")),
@@ -732,6 +825,20 @@ lines += [
     "AUC against it. Treat those two columns as comparable only at similar Ref rows.",
     "",
 ]
+if resampled:
+    repeats = next(int(record["detection_repeats"]) for record in records
+                   if isinstance(record.get("detection_repeats"), (int, float)))
+    lines += [
+        "`Detect AUC` is one draw: the detector sees as many generated rows as there are",
+        "reference rows, sampled once from the generated file. `AUC mean ± sd` repeats",
+        f"that on {repeats} draws; the sd is how far a single draw sits from the mean, so two",
+        "runs whose `Detect AUC` differ by less than about two of it are not shown to",
+        "differ. `Overall` is built on the single draw and inherits half of its movement;",
+        "`Overall (mean AUC)` is the same four-term score built on the mean, and is the",
+        "one to compare between runs. Both are kept because every earlier run and every",
+        "baseline was reported with the single draw.",
+        "",
+    ]
 
 problems = [r for r in records if any(
     r.get(f"{s}_status") not in ("ok", "skipped", "reused")
@@ -878,7 +985,10 @@ if [[ "${#GPUS[@]}" -gt 1 && "${#PLAN_NAME[@]}" -gt 1 ]]; then
     rm -f "$RUN_ROOT/.stop" "$RUN_ROOT/.failed"
 
     WORKER_ARGS=(--out "$RUN_ROOT" --stage "$STAGE" --device "$DEVICE"
-                 --seed "$SEED" --bootstrap "$BOOTSTRAP")
+                 --seed "$SEED" --bootstrap "$BOOTSTRAP"
+                 --detection-repeats "$DETECTION_REPEATS")
+    [[ -n "$FROM_RUN" ]] && WORKER_ARGS+=(--from-run "$FROM_RUN")
+    [[ -n "$CHECKPOINT_NAME" ]] && WORKER_ARGS+=(--checkpoint-name "$CHECKPOINT_NAME")
     [[ "$SMOKE" -eq 1 ]] && WORKER_ARGS+=(--smoke)
     [[ -n "$ROWS_OVERRIDE" ]] && WORKER_ARGS+=(--rows "$ROWS_OVERRIDE")
     [[ -n "$TRAINING_SEED" ]] && WORKER_ARGS+=(--training-seed "$TRAINING_SEED")
@@ -1048,6 +1158,7 @@ for i in "${!PLAN_NAME[@]}"; do
     else
       eval_cmd=(tabjepa-evaluate --real "$holdout" --generated "$synthetic"
                 --metadata "$meta" --checkpoint "$checkpoint" --output "$report" --seed "$SEED")
+      [[ "$DETECTION_REPEATS" -gt 1 ]] && eval_cmd+=(--detection-repeats "$DETECTION_REPEATS")
       [[ -n "$ALLOW_OVERLAP" ]] && eval_cmd+=("$ALLOW_OVERLAP")
       if ! run_stage "$name" evaluate "$logfile" "${eval_cmd[@]}"; then
         dataset_ok=0
@@ -1058,6 +1169,7 @@ for i in "${!PLAN_NAME[@]}"; do
                  --seed "$SEED" --bootstrap "$BOOTSTRAP")
       [[ -n "$CONFIG_SUFFIX" ]] && retry_cmd+=(--config-suffix "$CONFIG_SUFFIX")
       [[ "$ISOLATE_CHECKPOINTS" -eq 1 ]] && retry_cmd+=(--isolate-checkpoints)
+      [[ "$DETECTION_REPEATS" -ne 20 ]] && retry_cmd+=(--detection-repeats "$DETECTION_REPEATS")
       [[ "$SMOKE" -eq 1 ]] && retry_cmd+=(--smoke)
       [[ -n "$ALLOW_OVERLAP" ]] && retry_cmd+=(--allow-overlap)
       log "    $(printf '%q ' "${retry_cmd[@]}")"

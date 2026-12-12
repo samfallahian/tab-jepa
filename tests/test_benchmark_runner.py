@@ -48,7 +48,12 @@ elif name == 'tabjepa-sample':
 else:
  assert Path(arg('--checkpoint')).exists()
  if os.environ.get('FAIL_EVALUATE'): sys.exit(9)
- Path(arg('--output')).write_text(json.dumps({'aggregate':{'overall_quality':.9},'warnings':[]}))
+ report={'aggregate':{'overall_quality':.9},'detection':{'roc_auc':.52},'warnings':[]}
+ if os.environ.get('RESAMPLED'):
+  report['aggregate']['overall_quality_resampled']=.91
+  report['detection']['resampled']={'repeats':int(arg('--detection-repeats')),
+                                    'roc_auc_mean':.53,'roc_auc_sd':.012}
+ Path(arg('--output')).write_text(json.dumps(report))
 '''
     for name in ('tabjepa-train', 'tabjepa-sample', 'tabjepa-evaluate'):
         p = root / 'bin' / name
@@ -60,12 +65,13 @@ else:
     env = {**os.environ, 'PATH': f"{root / 'bin'}:{os.environ['PATH']}",
            'CALL_LOG': str(root / 'calls.jsonl')}
 
-    def run(*args, fail_evaluate=False, pythonpath=None):
+    def run(*args, fail_evaluate=False, pythonpath=None, resampled=False):
         return subprocess.run(
             ['bash', str(root / 'scripts/run_benchmarks.sh'), '--datasets',
              'california_housing,magic_gamma', '--config-suffix', 'quality',
              '--fail-fast', *args], cwd=root, env={**env, **({'FAIL_EVALUATE': '1'}
-             if fail_evaluate else {}), **({'PYTHONPATH': str(pythonpath)}
+             if fail_evaluate else {}), **({'RESAMPLED': '1'} if resampled else {}),
+             **({'PYTHONPATH': str(pythonpath)}
              if pythonpath else {})}, capture_output=True, text=True, timeout=30, check=False,
         )
 
@@ -270,3 +276,154 @@ def test_refuses_entry_points_that_import_another_checkout(runner):
     assert result.returncode == 0, result.stdout + result.stderr
     manifest = (root / 'output/run.env').read_text()
     assert f'tabjepa_package={package}' in manifest
+
+
+def _tree(directory):
+    return {str(p.relative_to(directory)): p.read_bytes()
+            for p in sorted(directory.rglob('*')) if p.is_file()}
+
+
+def test_from_run_resamples_an_isolated_run_into_a_new_directory(runner):
+    """`--from-run` is the way to try another sampler setting on an isolated run: it
+    reads that run's checkpoints, holdout and archived config and writes everything
+    to a new directory. Re-running postprocess on the run itself would overwrite it."""
+
+    root, run = runner
+    source = root / 'trained'
+    result = run('--isolate-checkpoints', '--out', str(source))
+    assert result.returncode == 0, result.stdout + result.stderr
+    for dataset in ('california_housing', 'magic_gamma'):
+        (source / 'checkpoints' / dataset / 'selected-final.pt').touch()
+    before = _tree(source)
+    (root / 'calls.jsonl').unlink()
+    # The current configs are not needed: the archived ones are read.
+    shutil.rmtree(root / 'configs')
+
+    target = root / 'resampled'
+    result = run('--from-run', str(source), '--stage', 'postprocess',
+                 '--refinement-rounds', '4', '--out', str(target))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _tree(source) == before
+    assert [name for name, _ in calls(root)] == ['tabjepa-sample', 'tabjepa-evaluate'] * 2
+    for name, args in calls(root):
+        checkpoint = Path(args[args.index('--checkpoint') + 1])
+        assert checkpoint.parent.parent == source / 'checkpoints'
+        assert checkpoint.name == 'selected.pt'
+        output = Path(args[args.index('--output') + 1])
+        assert target in output.parents
+        if name == 'tabjepa-sample':
+            assert args[args.index('--refinement-rounds') + 1] == '4'
+        else:
+            holdout = Path(args[args.index('--real') + 1])
+            assert holdout.parent.parent == source / 'checkpoints'
+    manifest = (target / 'run.env').read_text()
+    assert f'from_run={source}' in manifest and 'refinement_rounds=4' in manifest
+    assert f'checkpoints from: `{source}`' in (target / 'summary.md').read_text()
+    assert (target / 'configs/magic_gamma.yaml').exists()
+    assert not (target / 'checkpoints').exists()
+
+    # A named checkpoint file, as written by training.flow_checkpoint: both.
+    (root / 'calls.jsonl').unlink()
+    final = root / 'final'
+    result = run('--from-run', str(source), '--stage', 'postprocess',
+                 '--checkpoint-name', 'selected-final.pt', '--out', str(final))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert all(args[args.index('--checkpoint') + 1].endswith('/selected-final.pt')
+               for _, args in calls(root))
+    assert 'checkpoint_name=selected-final.pt' in (final / 'run.env').read_text()
+    assert _tree(source) == before
+
+
+@pytest.mark.parametrize('arguments, message', [
+    (('--from-run', 'SOURCE'), 'requires --stage postprocess'),
+    (('--from-run', 'SOURCE', '--stage', 'postprocess', '--isolate-checkpoints'),
+     'drop --isolate-checkpoints'),
+    (('--checkpoint-name', 'other.pt', '--stage', 'postprocess'), 'requires --from-run'),
+    (('--from-run', 'SOURCE', '--stage', 'postprocess', '--checkpoint-name', '../x.pt'),
+     'file name, not a path'),
+    (('--from-run', 'EMPTY', '--stage', 'postprocess'), 'made with --isolate-checkpoints'),
+    (('--from-run', 'SOURCE', '--stage', 'postprocess', '--out', 'SOURCE'), 'same directory'),
+    (('--from-run', 'SOURCE', '--stage', 'postprocess', '--checkpoint-name', 'absent.pt'),
+     'No checkpoint for california_housing'),
+    (('--detection-repeats', '0'), 'positive integer'),
+])
+def test_from_run_misuse_fails_before_anything_runs(runner, arguments, message):
+    root, run = runner
+    source = root / 'trained'
+    assert run('--isolate-checkpoints', '--out', str(source)).returncode == 0
+    (root / 'empty').mkdir()
+    before = _tree(source)
+    (root / 'calls.jsonl').unlink()
+    resolved = [str(source) if a == 'SOURCE' else str(root / 'empty') if a == 'EMPTY' else a
+                for a in arguments]
+    if '--out' not in resolved:
+        resolved += ['--out', str(root / 'never')]
+    result = run(*resolved)
+    assert result.returncode != 0
+    assert message in result.stderr
+    assert not calls(root)
+    assert not (root / 'never').exists()
+    assert _tree(source) == before
+
+
+def test_detection_repeats_reach_the_evaluator_and_the_summary(runner):
+    root, run = runner
+    old_header = '| Dataset | Status | Overall | Univariate | Assoc | Detect AUC | Utility |'
+
+    plain = root / 'plain'
+    result = run('--out', str(plain), '--detection-repeats', '1')
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert all('--detection-repeats' not in args for _, args in calls(root))
+    # Without repeated draws the table is the one every earlier run has.
+    assert old_header in (plain / 'summary.md').read_text()
+    assert 'AUC mean' not in (plain / 'summary.md').read_text()
+
+    (root / 'calls.jsonl').unlink()
+    repeated = root / 'repeated'
+    result = run('--out', str(repeated), resampled=True)
+    assert result.returncode == 0, result.stdout + result.stderr
+    evaluations = [args for name, args in calls(root) if name == 'tabjepa-evaluate']
+    assert [args[args.index('--detection-repeats') + 1] for args in evaluations] == ['20', '20']
+    assert 'detection_repeats=20' in (repeated / 'run.env').read_text()
+    summary = (repeated / 'summary.md').read_text()
+    assert '| Detect AUC | AUC mean ± sd | Overall (mean AUC) | Utility |' in summary
+    assert '| 0.5200 | 0.5300 ± 0.0120 | 0.9100 |' in summary
+    assert 'on 20 draws' in summary
+    with (repeated / 'summary.csv').open() as handle:
+        rows = list(csv.DictReader(handle))
+        columns = rows[0].keys()
+    # New columns are appended; the old ones keep their positions.
+    assert list(columns)[-4:] == ['roc_auc_mean', 'roc_auc_sd', 'detection_repeats',
+                                  'overall_resampled']
+    assert list(columns)[:3] == ['dataset', 'train_status', 'train_seconds']
+    assert [(r['roc_auc'], r['roc_auc_mean'], r['overall_resampled']) for r in rows] == [
+        ('0.52', '0.53', '0.91')] * 2
+
+
+def test_from_run_reaches_parallel_workers(runner):
+    """With --gpus the work is done by re-invoked workers; they must be told where the
+    checkpoints are, or each would look in the new run directory and find none."""
+
+    if shutil.which('flock') is None:
+        pytest.skip('flock is not installed; the runner falls back to the sequential path')
+    root, run = runner
+    source = root / 'trained'
+    assert run('--isolate-checkpoints', '--out', str(source)).returncode == 0
+    for dataset in ('california_housing', 'magic_gamma'):
+        (source / 'checkpoints' / dataset / 'selected-final.pt').touch()
+    before = _tree(source)
+    (root / 'calls.jsonl').unlink()
+
+    target = root / 'parallel'
+    result = run('--from-run', str(source), '--stage', 'postprocess', '--gpus', '0,1',
+                 '--checkpoint-name', 'selected-final.pt', '--out', str(target))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert sorted(name for name, _ in calls(root)) == (
+        ['tabjepa-evaluate'] * 2 + ['tabjepa-sample'] * 2)
+    for _, args in calls(root):
+        checkpoint = Path(args[args.index('--checkpoint') + 1])
+        assert checkpoint.parent.parent == source / 'checkpoints'
+        assert checkpoint.name == 'selected-final.pt'
+    assert _tree(source) == before
+    with (target / 'summary.csv').open() as handle:
+        assert [row['evaluate_status'] for row in csv.DictReader(handle)] == ['ok', 'ok']

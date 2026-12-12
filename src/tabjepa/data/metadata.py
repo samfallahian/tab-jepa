@@ -348,6 +348,13 @@ def _validate_constraints(
                 raise MetadataError(
                     f"Constraint {constraint.name!r} target {target!r} must be nullable"
                 )
+            # ``exclusive: true`` makes the rule two-sided: the target is missing only
+            # under the trigger (see ``constraints.conditional_missing_violation``). A
+            # quoted "false" would be truthy, so only a real YAML boolean is accepted.
+            if not isinstance(parameters.get("exclusive", False), bool):
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} exclusive must be true or false"
+                )
             source_feature = features[str(condition["column"])]
             if source_feature.categories and str(condition["equals"]) not in set(
                 source_feature.categories

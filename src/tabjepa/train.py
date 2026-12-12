@@ -878,6 +878,28 @@ def _validate_flow_options(config: dict) -> None:
     if retired:
         raise ValueError('Retired experimental flow options: ' + ', '.join(retired)
                          + '. Use the final dataset configs; see configs/README.md.')
+    keep = str(config.get("flow_checkpoint", "best"))
+    if keep not in _FLOW_CHECKPOINTS:
+        raise ValueError("flow_checkpoint must be 'best', 'final' or 'both'")
+    if keep != "best":
+        # Both exclusions keep "final" meaning one thing: the weights the flow stage
+        # ended with. Joint fine-tuning moves the flow again afterwards, and a warm
+        # start exists precisely to keep the incoming weights unless an epoch beats them.
+        if int(config.get("joint_epochs", 0)) > 0:
+            raise ValueError(f"flow_checkpoint: {keep} requires joint_epochs: 0")
+        if str(config.get("flow_initialization", "fresh")) == "checkpoint":
+            raise ValueError(
+                f"flow_checkpoint: {keep} cannot be combined with flow_initialization: checkpoint"
+            )
+
+
+_FLOW_CHECKPOINTS = ("best", "final", "both")
+
+
+def final_checkpoint_path(checkpoint: Path) -> Path:
+    """Where ``flow_checkpoint: both`` writes the end-of-stage flow: ``<name>-final<ext>``."""
+
+    return checkpoint.with_name(f"{checkpoint.stem}-final{checkpoint.suffix}")
 
 
 def _resolve_training_config(config: dict, validation_rows: int) -> dict:
@@ -903,11 +925,32 @@ def train_flow(
     config: dict,
     validation: ValidationSet,
     *, preserve_flow: bool = False,
-) -> None:
+) -> dict[str, torch.Tensor] | None:
+    """Train the flow on the frozen representation and install the selected weights.
+
+    Returns the end-of-stage flow weights under ``flow_checkpoint: both`` so the caller
+    can write them beside the selected checkpoint, and ``None`` otherwise.
+    """
+
     _validate_flow_options(config)
     epochs = int(config["flow_epochs"])
     if epochs <= 0:
-        return
+        return None
+    # ``flow_checkpoint`` chooses which weights the stage hands back. ``best`` is the
+    # selected evaluation, as always. ``final`` is the flow the stage ended with -- the
+    # averaged weights when averaging is on -- and ``both`` keeps ``best`` installed and
+    # returns the final weights for a second checkpoint file. It exists to measure a
+    # selection effect, not because final is known to be better: on the twelve flow
+    # stages of 20261211-140740 .. 20261212-154708 the detection term of the averaged
+    # flow's score scattered by 0.004-0.013 about its trend (standard deviation over
+    # the last 160 peak-rate epochs) while the marginal term scattered by 0.001-0.002,
+    # and the four stages that did not select one of their last three evaluations each
+    # selected one whose detection term was below both neighbouring evaluations
+    # (0.0009 against 0.016 on California Housing ``flow8``, which saved epoch 240 of
+    # 310). See RUN_REVIEW_20261212.md. Anneal trigger, scores and logs are unaffected.
+    keep = str(config.get("flow_checkpoint", "best"))
+    if keep != "best" and preserve_flow:
+        raise ValueError(f"flow_checkpoint: {keep} cannot continue a checkpoint's flow")
     selection = str(config.get("flow_selection", "loss"))
     if selection not in {"loss", "sample_quality"}:
         raise ValueError("flow_selection must be 'loss' or 'sample_quality'")
@@ -1164,11 +1207,46 @@ def train_flow(
             )
             break
     selected = sample_best if sample_best is not None else best
+    final_state: dict[str, torch.Tensor] | None = None
+    if keep != "best":
+        # Taken before ``restore``: under loss selection with averaging the winning
+        # module may be the one installed, and restoring loads into whatever is.
+        ending = averaged if averaged is not None else model.flow
+        final_state = {
+            name: tensor.detach().cpu().clone() for name, tensor in ending.state_dict().items()
+        }
     selected.restore()
+    if keep == "final":
+        assert final_state is not None
+        model.flow.load_state_dict(final_state)
     summary: dict[str, object] = {"selection": selection, "variant": best_variant}
     if sample_best is not None:
         summary["loss-best epoch"] = best.best_epoch
+    if keep != "best":
+        summary["checkpoint"] = keep
+        summary["final epoch"] = epoch
+        summary["final variant"] = "ema" if averaged is not None else "raw"
     report.finish(selected, **summary)
+    return final_state if keep == "both" else None
+
+
+def _save_final_flow(
+    model: TabJEPAFlowModel, final_state: dict[str, torch.Tensor], save,
+) -> None:
+    """Call ``save`` with the end-of-stage flow installed, then put the selection back.
+
+    The second checkpoint must differ from the first in the flow weights only, so the
+    model object is shared and the selected weights are reinstated whatever happens.
+    """
+
+    selected = {
+        name: tensor.detach().cpu().clone() for name, tensor in model.flow.state_dict().items()
+    }
+    model.flow.load_state_dict(final_state)
+    try:
+        save()
+    finally:
+        model.flow.load_state_dict(selected)
 
 
 def train_joint(
@@ -1641,31 +1719,34 @@ def _run(config: dict, started: float) -> Path:
     )
     validation = _build_validation_set(validation_loader, mask_sampler, seed, association)
     train_representation(model, train_loader, mask_sampler, device, training_config, validation)
-    train_flow(model, train_loader, mask_sampler, device, training_config, validation)
+    final_flow = train_flow(
+        model, train_loader, mask_sampler, device, training_config, validation
+    )
     train_joint(model, train_loader, mask_sampler, device, training_config, validation)
-    console.header("Final validation", "restored best weights")
+    kept_final = str(training_config.get("flow_checkpoint", "best")) == "final"
+    console.header("Final validation",
+                   "final flow weights" if kept_final else "restored best weights")
     with console.Progress(1, "final validation", unit="pass", plain_every=None) as bar:
         bar.update(status="validating + sampling")
         final_metrics = validate(model, validation, device, sample_associations=True)
     _report_final_validation(final_metrics)
 
     checkpoint_path = output_directory / output_config["checkpoint_name"]
-    save_checkpoint(
-        checkpoint_path,
-        model,
-        preprocessor,
-        relationship_matrix,
-        config,
-        split={
-            "seed": seed,
-            "train_indices": [int(index) for index in train_indices],
-            "validation_indices": [int(index) for index in validation_indices],
-            "test_indices": [int(index) for index in test_indices],
-            "holdout_csv": str(holdout_path),
-            "source_csv": str(csv_path),
-            "source_rows": len(frame),
-        },
-    )
+    split = {
+        "seed": seed,
+        "train_indices": [int(index) for index in train_indices],
+        "validation_indices": [int(index) for index in validation_indices],
+        "test_indices": [int(index) for index in test_indices],
+        "holdout_csv": str(holdout_path),
+        "source_csv": str(csv_path),
+        "source_rows": len(frame),
+    }
+    save_checkpoint(checkpoint_path, model, preprocessor, relationship_matrix, config, split=split)
+    final_path = None
+    if final_flow is not None:
+        final_path = final_checkpoint_path(checkpoint_path)
+        _save_final_flow(model, final_flow, lambda: save_checkpoint(
+            final_path, model, preprocessor, relationship_matrix, config, split=split))
 
     model.eval()
     sample_frame, report = synthesize(
@@ -1683,6 +1764,8 @@ def _run(config: dict, started: float) -> Path:
     console.header("Training complete", console.duration(elapsed))
     _run_summary([
         ("checkpoint", console.paint(str(checkpoint_path), "bold")),
+        ("final flow", f"{final_path}  (same model, end-of-stage flow weights)"
+                       if final_path else None),
         ("holdout", f"{holdout_path}  ({len(test_frame):,} test rows; evaluate against this)"),
         ("preview", (f"{preview_path}  (8 rows {dot} repairs {console.mapping(repairs)} "
                     f"{dot} rejection attempts {report.rejection_attempts})")),
@@ -1690,7 +1773,8 @@ def _run(config: dict, started: float) -> Path:
     ])
     console.record(event="run_finished", seconds=elapsed, checkpoint=str(checkpoint_path),
                    preview=str(preview_path), repairs=repairs,
-                   rejection_attempts=report.rejection_attempts)
+                   rejection_attempts=report.rejection_attempts,
+                   **({"final_checkpoint": str(final_path)} if final_path else {}))
     return checkpoint_path
 
 
@@ -1853,17 +1937,25 @@ def _run_flow_from_checkpoint(config: dict, checkpoint: str | Path, started: flo
                    validation_rows=len(validation_frame), device=str(device),
                    flow_epochs=int(training["flow_epochs"]))
     updated_split = {**split, "holdout_csv": str(holdout_path), "source_csv": str(csv_path)}
-    train_flow(model, train_loader, mask_sampler, device, training, validation,
-               preserve_flow=preserve_flow)
+    final_flow = train_flow(model, train_loader, mask_sampler, device, training, validation,
+                            preserve_flow=preserve_flow)
     save_checkpoint(destination, model, preprocessor, relationship, output_config, updated_split)
+    final_path = None
+    if final_flow is not None:
+        final_path = final_checkpoint_path(destination)
+        _save_final_flow(model, final_flow, lambda: save_checkpoint(
+            final_path, model, preprocessor, relationship, output_config, updated_split))
     elapsed = time.monotonic() - started
     console.header("Flow-only retraining complete", console.duration(elapsed))
     _run_summary([
         ("checkpoint", console.paint(str(destination), "bold")),
+        ("final flow", f"{final_path}  (same model, end-of-stage flow weights)"
+                       if final_path else None),
         ("holdout", holdout_path),
         ("metrics log", metrics_path),
     ])
-    console.record(event="run_finished", seconds=elapsed, checkpoint=str(destination))
+    console.record(event="run_finished", seconds=elapsed, checkpoint=str(destination),
+                   **({"final_checkpoint": str(final_path)} if final_path else {}))
     return destination
 
 

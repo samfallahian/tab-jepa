@@ -160,6 +160,22 @@ Like retention, detection is biased by a small reference: the classifier is bala
 already scores about 0.53 with a spread of ±0.08 across subsamples. A single detection
 AUC on a small holdout carries an error bar wide enough to swamp most model differences.
 
+**`roc_auc` is one draw.** With 20,000 generated rows and a holdout of 1,100-3,300, the
+detector sees 6-16% of the generated file, sampled once. Scoring 30 draws per file (runs
+`20260923-171525` to `20261212-154708` and the TabSyn outputs) gave a standard deviation
+of 0.006-0.016 in AUC on the five benchmark datasets, which is the same amount again in
+`overall_quality` at two standard deviations. `--detection-repeats N` (20 in
+`scripts/run_benchmarks.sh`) repeats the logistic detector on N draws and writes
+`detection.resampled`: `roc_auc_mean`, `roc_auc_sd`, `roc_auc_min`, `roc_auc_max` and a
+`quality_score` taken from the mean. The first draw is the headline one, so `roc_auc` is
+unchanged. The real rows are the same in every draw, so a difference between two
+candidates scored against one holdout is a difference between candidates.
+
+A mean below 0.5 is not a better result than 0.5. A cross-validated detector on two
+samples it cannot separate tends to land slightly under 0.5 (the training rows resampled
+to 20,000 score 0.489-0.503 on the five holdouts), and `detection_quality` folds the
+distance from 0.5 in either direction into the same penalty.
+
 ### Downstream utility
 
 The real data is split into train and held-out test partitions. A baseline model is
@@ -191,6 +207,11 @@ detection quality, and constraint validity. It is a convenient regression signal
 not a universal acceptance criterion. Review the component metrics and set thresholds
 based on the intended use, important subgroups, and risk level.
 
+With `--detection-repeats` above 1 the report also carries `overall_quality_resampled`:
+the same four terms with the detection term taken from the mean AUC of the repeated
+draws. Compare runs on that one. `overall_quality` stays as it was because every earlier
+run and every baseline was reported with it.
+
 ## Python API
 
 ```python
@@ -219,6 +240,10 @@ Evaluation noise and training noise are separate, and both matter:
 
 - **Sampling noise**, from drawing a finite candidate set: sd 0.5-0.6% on retention at
   20,000 rows, bounded by `scripts/association_retention.py --bootstrap`.
+- **Detector draw noise**, from scoring the detector on one subsample of that candidate
+  set: sd 0.006-0.016 on `roc_auc`, bounded by `--detection-repeats` (see Detection).
+  On Online Shoppers, runs `20261212-021114` and `20261212-154708` differ by 0.028 in
+  `overall_quality` and by 0.010 in `overall_quality_resampled`.
 - **Training noise**, from a training run that is not bit-reproducible: measured on two
   runs of identical source and configuration at the same seed, association retention
   differed by 0.0 points on `magic_gamma` and `california_housing` (one discrete column

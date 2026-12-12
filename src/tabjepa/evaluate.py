@@ -70,7 +70,19 @@ def main() -> None:
         default=20_000,
         help="Maximum combined rows used by the distinguishability test",
     )
+    parser.add_argument(
+        "--detection-repeats",
+        type=int,
+        default=1,
+        help=(
+            "Repeat the linear distinguishability test on this many draws of candidate "
+            "rows and report the mean and spread beside the single-draw headline "
+            "(default 1: headline only)"
+        ),
+    )
     args = parser.parse_args()
+    if args.detection_repeats < 1:
+        parser.error("--detection-repeats must be at least 1")
 
     started = time.monotonic()
     console.header("TabJEPA-Flow evaluation", Path(args.generated).name)
@@ -101,6 +113,7 @@ def main() -> None:
         incomplete=incomplete,
         seed=args.seed,
         max_detection_rows=args.max_detection_rows,
+        detection_repeats=args.detection_repeats,
     )
     output_path = Path(args.output).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -116,6 +129,9 @@ def main() -> None:
         ("univariate", _format(aggregate.get("univariate_fidelity"))),
         ("associations", _format(aggregate.get("association_fidelity"))),
         ("detection", _format(aggregate.get("detection_quality"))),
+        ("detection AUC", _detection_line(report.detection)),
+        ("overall (mean AUC)", _format(aggregate.get("overall_quality_resampled"))
+                               if "overall_quality_resampled" in aggregate else None),
         ("utility (relative)", _format(utility.get("relative_score"))),
         ("constraint validity", _format(aggregate.get("constraint_validity"))),
         ("report", console.paint(str(output_path), "bold")),
@@ -250,6 +266,20 @@ def _read_csv(path: str, options: CsvOptions, date_dtypes: dict[str, str] | None
         for column in frame.select_dtypes(include=["object", "string"]).columns:
             frame[column] = frame[column].astype("string").str.strip()
     return frame
+
+
+def _detection_line(detection: dict) -> str | None:
+    """The single-draw AUC, and the mean and spread of the repeated draws if any."""
+
+    auc = detection.get("roc_auc")
+    if auc is None:
+        return None
+    line = f"{float(auc):.4f}"
+    resampled = detection.get("resampled")
+    if isinstance(resampled, dict):
+        line += (f"  (mean {resampled['roc_auc_mean']:.4f}, sd {resampled['roc_auc_sd']:.4f} "
+                 f"over {resampled['repeats']} draws)")
+    return line
 
 
 def _format(value: object) -> str:

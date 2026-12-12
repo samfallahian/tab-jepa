@@ -391,3 +391,233 @@ constraints:
     bad.write_text(text.replace("EXCLUSIVE_VALUE", '"false"'))
     with pytest.raises(MetadataError, match="exclusive"):
         load_metadata(bad)
+
+
+def _contact_schema(exclusive: bool) -> DatasetSchema:
+    """Bank Marketing's prior-campaign rule in miniature: previous == 0 <=> no pdays."""
+
+    parameters: dict[str, object] = {
+        "if": {"column": "previous", "equals": 0},
+        "target": "pdays",
+    }
+    if exclusive:
+        parameters["exclusive"] = True
+    return DatasetSchema(
+        name="toy_contact",
+        features=(
+            FeatureSpec(name="previous", kind=FeatureKind.COUNT, lower=0, nullable=True),
+            FeatureSpec(name="pdays", kind=FeatureKind.COUNT, lower=0, nullable=True),
+        ),
+        constraints=(
+            ConstraintSpec(
+                name="no_previous_campaign_has_no_pdays",
+                kind="conditional_missing",
+                parameters=parameters,
+            ),
+        ),
+    )
+
+
+def test_exclusive_conditional_missing_flags_a_missing_target_without_the_trigger() -> None:
+    frame = pd.DataFrame(
+        {
+            "previous": pd.array([0, 0, 3, 2, pd.NA, pd.NA], dtype="Int64"),
+            "pdays": pd.array([pd.NA, 40, 91, pd.NA, pd.NA, 7], dtype="Int64"),
+        }
+    )
+
+    forward = ConstraintEngine(_contact_schema(False)).violation_masks(frame)
+    exclusive = ConstraintEngine(_contact_schema(True)).violation_masks(frame)
+    name = "no_previous_campaign_has_no_pdays"
+
+    # Forward rule only: previous == 0 beside a pdays breaks it; previous == 2 beside a
+    # missing pdays is invisible.
+    assert forward[name].tolist() == [False, True, False, False, False, False]
+    # Exclusive adds that row. A missing source carries no claim either way.
+    assert exclusive[name].tolist() == [False, True, False, True, False, False]
+    assert exclusive[name].dtype == bool
+
+
+def test_exclusive_conditional_missing_survives_repair_so_the_row_is_redrawn() -> None:
+    """Repair can blank ``pdays`` under the trigger. It cannot invent the number of days
+    a contacted client should have had, and it must not zero ``previous`` (which would
+    distort that column's marginal), so the row stays a hard violation."""
+
+    engine = ConstraintEngine(_contact_schema(True))
+    frame = pd.DataFrame(
+        {
+            "previous": pd.array([0, 2, 4], dtype="Int64"),
+            "pdays": pd.array([12, pd.NA, 180], dtype="Int64"),
+        }
+    )
+
+    repaired, report = engine.validate_and_repair(frame)
+
+    assert repaired["previous"].tolist() == [0, 2, 4]
+    assert pd.isna(repaired.loc[0, "pdays"]) and pd.isna(repaired.loc[1, "pdays"])
+    assert repaired.loc[2, "pdays"] == 180
+    failing = engine.hard_violation_rows(engine.violation_masks(repaired), len(repaired))
+    assert failing.tolist() == [False, True, False]
+    assert report.unresolved_hard_violations == {"no_previous_campaign_has_no_pdays": 1}
+    with pytest.raises(ConstraintViolationError):
+        engine.validate_and_repair(frame, reject_unresolved=True)
+    # Without the flag the same frame repairs cleanly, as before.
+    _, plain = ConstraintEngine(_contact_schema(False)).validate_and_repair(frame)
+    assert plain.is_valid
+
+
+def test_exclusive_conditional_missing_rows_are_redrawn_until_consistent() -> None:
+    """Through the sampler's own rejection loop: only the inconsistent row is redrawn,
+    and the accepted output contains none."""
+
+    from tabjepa.synthesis import _resample_failing_rows
+
+    engine = ConstraintEngine(_contact_schema(True))
+    draws: list[int] = []
+
+    def draw(pending: np.ndarray) -> pd.DataFrame:
+        draws.append(len(pending))
+        first = len(draws) == 1
+        return pd.DataFrame(
+            {
+                # Row 1 of the first draw is the impossible one: contacted, no pdays.
+                "previous": pd.array([0, 2, 5][: len(pending)] if first else [3], dtype="Int64"),
+                "pdays": pd.array([pd.NA, pd.NA, 30][: len(pending)] if first else [44],
+                                  dtype="Int64"),
+            }
+        )
+
+    def repair(frame: pd.DataFrame, pending: np.ndarray) -> pd.DataFrame:
+        return engine.validate_and_repair(frame)[0]
+
+    frame, report = _resample_failing_rows(engine, 3, 5, draw, repair)
+
+    assert draws == [3, 1]
+    assert frame["previous"].tolist() == [0, 3, 5]
+    assert frame["pdays"].tolist()[1:] == [44, 30] and pd.isna(frame.loc[0, "pdays"])
+    assert report.is_valid and report.rejection_attempts == 1
+    assert not engine.violation_masks(frame)["no_previous_campaign_has_no_pdays"].any()
+
+
+def test_exclusive_conditional_missing_lets_a_known_null_target_fix_the_source() -> None:
+    """A ``pdays`` supplied as an observed null can only belong to a never-contacted
+    client, so the trigger value is forced into ``previous`` before decoding. Without
+    the flag nothing is inferred from it."""
+
+    training = pd.DataFrame(
+        {
+            "previous": pd.array([0, 0, 1, 2, 3, 5], dtype="Int64"),
+            "pdays": pd.array([pd.NA, pd.NA, 10, 20, 30, 50], dtype="Int64"),
+        }
+    )
+    partial = pd.DataFrame(
+        {
+            "previous": pd.array([pd.NA, pd.NA, 2], dtype="Int64"),
+            "pdays": pd.array([pd.NA, pd.NA, pd.NA], dtype="Int64"),
+        }
+    )
+    # Row 0: pdays is a known null. Row 1: pdays is a cell to fill. Row 2: previous known.
+    context_mask = np.array([[False, True], [False, False], [True, False]])
+    previous = 0
+    for exclusive in (True, False):
+        schema = _contact_schema(exclusive)
+        preprocessor = TabularPreprocessor(schema).fit(training)
+        encoded = preprocessor.transform(partial)
+        encoded.values[~context_mask] = 0.0
+        encoded.states[~context_mask] = int(ValueState.ARTIFICIAL_MASK)
+        support = ConstraintEngine(schema, preprocessor).encoded_support(
+            encoded, context_mask, preprocessor
+        )
+        assert bool(support.mask[0, previous]) is exclusive
+        assert not support.mask[1].any() and not support.mask[2].any()
+        if exclusive:
+            forced = preprocessor.inverse_transform(
+                EncodedTable(support.values, support.states, encoded.columns)
+            )
+            assert forced.loc[0, "previous"] == 0
+
+    # A known null beside a known non-trigger source cannot be satisfied at all.
+    schema = _contact_schema(True)
+    preprocessor = TabularPreprocessor(schema).fit(training)
+    conflict = pd.DataFrame(
+        {"previous": pd.array([2], dtype="Int64"), "pdays": pd.array([pd.NA], dtype="Int64")}
+    )
+    with pytest.raises(ValueError, match="conflicts with a hard constraint"):
+        ConstraintEngine(schema, preprocessor).encoded_support(
+            preprocessor.transform(conflict), np.array([[True, True]]), preprocessor
+        )
+
+
+def test_conditional_missing_exclusive_must_be_a_real_boolean(tmp_path) -> None:
+    from tabjepa.data.metadata import MetadataError, load_metadata
+
+    text = """
+metadata_version: 1
+dataset: {name: toy}
+columns:
+  - {name: previous, type: count}
+  - {name: pdays, type: count, nullable: true}
+constraints:
+  - name: rule
+    type: conditional_missing
+    if: {column: previous, equals: 0}
+    target: pdays
+    exclusive: EXCLUSIVE_VALUE
+"""
+    good = tmp_path / "good.yaml"
+    good.write_text(text.replace("EXCLUSIVE_VALUE", "true"))
+    assert load_metadata(good).schema.constraints[0].parameters["exclusive"] is True
+    bad = tmp_path / "bad.yaml"
+    bad.write_text(text.replace("EXCLUSIVE_VALUE", '"false"'))
+    with pytest.raises(MetadataError, match="exclusive"):
+        load_metadata(bad)
+
+
+def test_exclusive_conditional_missing_restores_the_drawn_value_when_it_is_supplied() -> None:
+    """With the decoder's own draw available, the reverse half is repaired instead of
+    rejected: the blanked ``pdays`` beside ``previous > 0`` takes its drawn value back.
+    The source column is never edited, a caller's own cell is never overwritten, and a
+    row with nothing to restore stays a violation for the rejection loop."""
+
+    engine = ConstraintEngine(_contact_schema(True))
+    frame = pd.DataFrame(
+        {
+            "previous": pd.array([0, 2, 4, 1, 3], dtype="Int64"),
+            "pdays": pd.array([12, pd.NA, 180, pd.NA, pd.NA], dtype="Int64"),
+        }
+    )
+    drawn = pd.DataFrame(
+        {
+            "previous": pd.array([pd.NA] * 5, dtype="Int64"),
+            # Row 1 was drawn as 77 days before its missingness draw blanked it; row 3
+            # was drawn below the column's lower bound; row 4 has nothing to restore.
+            "pdays": pd.array([5, 77, 9, -3, pd.NA], dtype="Int64"),
+        }
+    )
+    name = "no_previous_campaign_has_no_pdays"
+
+    repaired, report = engine.validate_and_repair(frame, fallback=drawn)
+
+    assert repaired["previous"].tolist() == [0, 2, 4, 1, 3]
+    assert pd.isna(repaired.loc[0, "pdays"])           # forward half, as before
+    assert repaired.loc[1, "pdays"] == 77              # restored
+    assert repaired.loc[2, "pdays"] == 180             # untouched
+    assert repaired.loc[3, "pdays"] == 0               # restored, then held to the bound
+    assert pd.isna(repaired.loc[4, "pdays"])           # nothing to restore
+    assert report.violations_before_repair[name] == 4
+    assert report.violations_after_repair[name] == 1
+    assert report.repairs[name] == 3
+    failing = engine.hard_violation_rows(engine.violation_masks(repaired), len(repaired))
+    assert failing.tolist() == [False, False, False, False, True]
+
+    # A cell the caller supplied is context, not a draw.
+    immutable = pd.DataFrame({"previous": [False] * 5, "pdays": [False, True, False, False, False]})
+    kept, _ = engine.validate_and_repair(frame, immutable_cells=immutable, fallback=drawn)
+    assert pd.isna(kept.loc[1, "pdays"]) and kept.loc[3, "pdays"] == 0
+
+    # The one-sided rule ignores the fallback entirely.
+    plain, _ = ConstraintEngine(_contact_schema(False)).validate_and_repair(frame, fallback=drawn)
+    assert plain["pdays"].isna().tolist() == [True, True, False, True, True]
+
+    with pytest.raises(ValueError, match="fallback must match"):
+        engine.validate_and_repair(frame, fallback=drawn.iloc[:2])

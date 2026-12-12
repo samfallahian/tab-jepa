@@ -16,7 +16,43 @@ from tabjepa.schema import DatasetSchema, ValueState
 # Re-exported: these lived here first and ``synthesis`` imports them from this
 # module. They moved to ``tabjepa.canonical`` so the preprocessor's vocabulary
 # lookup can share them without importing this module, which imports it.
-__all__ = ["canonical_key", "derived_mapping_mismatch", "values_equal"]
+__all__ = [
+    "canonical_key",
+    "conditional_missing_violation",
+    "derived_mapping_mismatch",
+    "values_equal",
+]
+
+
+def conditional_missing_violation(
+    parameters: Mapping[str, object], source: pd.Series, target: pd.Series
+) -> pd.Series:
+    """Rows that break a ``conditional_missing``: forward, and in reverse when exclusive.
+
+    Forward: when the source equals the trigger the target must be missing
+    (``previous == 0`` -> no ``pdays``). With ``exclusive: true`` the target is missing
+    *only* then: a row whose source is known and is not the trigger must carry a target
+    value. That is the half of "missing <=> trigger" the forward rule cannot say, and
+    the half repair cannot enforce -- repair can blank a cell, it cannot invent the
+    value a blank one should have held -- so it stays a hard violation and
+    ``synthesis._resample_failing_rows`` rejects and redraws the row.
+
+    Run 20261212-021114 is the case: Bank Marketing has ``pdays`` missing exactly when
+    ``previous == 0`` in all 11,162 source rows, and 590 of 20,000 generated rows (2.9%)
+    carried ``previous > 0`` beside a missing ``pdays`` while the report read 1.0000
+    constraint validity, because the missingness head is drawn independently of the
+    count it depends on.
+
+    A missing source carries no claim either way.
+    """
+
+    condition = parameters["if"]
+    assert isinstance(condition, Mapping)
+    triggered = source.eq(condition["equals"]).fillna(False).astype(bool)
+    violation = triggered & target.notna()
+    if bool(parameters.get("exclusive", False)):
+        violation = violation | (source.notna() & ~triggered & target.isna())
+    return violation
 
 
 def derived_mapping_mismatch(
@@ -142,10 +178,22 @@ class ConstraintEngine:
         immutable_columns: Collection[str] = (),
         immutable_cells: pd.DataFrame | None = None,
         reject_unresolved: bool = False,
+        fallback: pd.DataFrame | None = None,
     ) -> tuple[pd.DataFrame, ConstraintReport]:
-        """Repair violations without changing immutable condition columns or cells."""
+        """Repair violations without changing immutable condition columns or cells.
+
+        ``fallback`` holds, row for row, the value the decoder drew for each cell
+        whatever its missingness draw said. It is what lets the reverse half of an
+        exclusive ``conditional_missing`` be repaired rather than rejected: a target
+        blanked beside a non-trigger source takes back the value it was drawn with.
+        Without it that half stays a hard violation.
+        """
 
         repaired = frame.copy()
+        if fallback is not None and (
+            len(fallback) != len(repaired) or list(fallback.columns) != list(repaired.columns)
+        ):
+            raise ValueError("fallback must match the frame rows and columns")
         immutable = set(immutable_columns)
         unknown = immutable - set(self.schema.column_names)
         if unknown:
@@ -166,10 +214,8 @@ class ConstraintEngine:
             cell_mask |= supplied_mask
         before_masks = self.violation_masks(repaired)
         violations = {name: int(mask.sum()) for name, mask in before_masks.items()}
-        for feature in self.schema.features:
-            if not feature.is_numeric or feature.is_date:
-                continue
-            values = pd.to_numeric(repaired[feature.name], errors="coerce")
+        def within_domain(column: pd.Series, feature) -> pd.Series:
+            values = pd.to_numeric(column, errors="coerce")
             decimal_places = feature.effective_decimal_places
             if decimal_places is not None:
                 values = values.round(decimal_places)
@@ -179,9 +225,21 @@ class ConstraintEngine:
                 values = values.clip(upper=feature.upper)
             if decimal_places == 0:
                 values = values.astype("Int64")
+            return values
+
+        if fallback is not None:
+            fallback = fallback.copy()
+            fallback.index = repaired.index
+        for feature in self.schema.features:
+            if not feature.is_numeric or feature.is_date:
+                continue
             repaired[feature.name] = repaired[feature.name].where(
-                cell_mask[feature.name], values
+                cell_mask[feature.name], within_domain(repaired[feature.name], feature)
             )
+            # A restored value enters the frame after this loop, so it gets the same
+            # rounding and clipping here.
+            if fallback is not None and bool(fallback[feature.name].notna().any()):
+                fallback[feature.name] = within_domain(fallback[feature.name], feature)
 
         # Repairs run to a fixed point: the reverse ``derived_mapping`` branch edits a
         # *source* column, which can invalidate a constraint the loop already passed.
@@ -226,6 +284,22 @@ class ConstraintEngine:
                     target = str(constraint.parameters["target"])
                     applies = repaired[source].eq(condition["equals"])
                     repaired.loc[applies & ~cell_mask[target], target] = pd.NA
+                    if fallback is not None and bool(constraint.parameters.get("exclusive", False)):
+                        # The source decides the target's missingness in both
+                        # directions, as it already does forward. Rejecting these rows
+                        # instead would remove only non-trigger rows and so inflate the
+                        # trigger's share: on Bank run 20261212-021114 dropping the 590
+                        # offending rows moves ``previous == 0`` from 0.800 to 0.825
+                        # against a real 0.735.
+                        triggered = applies.fillna(False).astype(bool)
+                        blank = repaired[source].notna() & ~triggered & repaired[target].isna()
+                        restorable = (
+                            blank & ~cell_mask[target] & fallback[target].notna().to_numpy()
+                        )
+                        if bool(restorable.any()):
+                            repaired.loc[restorable, target] = fallback[target].to_numpy()[
+                                restorable.to_numpy()
+                            ]
             if not source_edited:
                 break
 
@@ -289,9 +363,9 @@ class ConstraintEngine:
             elif constraint.kind == "conditional_missing":
                 condition = constraint.parameters["if"]
                 target = str(constraint.parameters["target"])
-                masks[constraint.name] = frame[str(condition["column"])].eq(
-                    condition["equals"]
-                ) & frame[target].notna()
+                masks[constraint.name] = conditional_missing_violation(
+                    constraint.parameters, frame[str(condition["column"])], frame[target]
+                )
             elif constraint.kind == "ordering":
                 masks[constraint.name] = ordering_violation(
                     constraint.parameters["columns"], frame, self.schema
@@ -391,11 +465,27 @@ class ConstraintEngine:
                     target = str(constraint.parameters["target"])
                     source_index = self.schema.column_names.index(source)
                     target_index = self.schema.column_names.index(target)
+                    exclusive = bool(constraint.parameters.get("exclusive", False))
                     for row in range(row_count):
                         if known[row, source_index] and str(domain.iat[row, source_index]) == str(
                             condition["equals"]
                         ):
                             changed |= force(row, target, pd.NA)
+                        # Exclusive: the target is missing only under the trigger, so
+                        # a target known to be missing fixes the source. (A known
+                        # non-trigger source cannot force the target the other way:
+                        # there is no value to force, so the draw is left to the model
+                        # and a missing one is rejected.)
+                        if (
+                            exclusive
+                            and known[row, target_index]
+                            and pd.isna(domain.iat[row, target_index])
+                            and not (
+                                known[row, source_index]
+                                and pd.isna(domain.iat[row, source_index])
+                            )
+                        ):
+                            changed |= force(row, source, condition["equals"])
                         if (
                             known[row, target_index]
                             and pd.notna(domain.iat[row, target_index])
