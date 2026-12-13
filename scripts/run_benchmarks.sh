@@ -19,11 +19,11 @@
 set -Eeuo pipefail
 
 DATASET_TABLE=(
-  "adult|configs/adult.yaml|20000"
-  "california_housing|configs/california_housing.yaml|20000"
-  "bank_marketing|configs/bank_marketing.yaml|20000"
-  "online_shoppers|configs/online_shoppers.yaml|20000"
-  "magic_gamma|configs/magic_gamma.yaml|20000"
+  "adult|configs/adult.yaml|5000"
+  "california_housing|configs/california_housing.yaml|5000"
+  "bank_marketing|configs/bank_marketing.yaml|5000"
+  "online_shoppers|configs/online_shoppers.yaml|5000"
+  "magic_gamma|configs/magic_gamma.yaml|5000"
 )
 
 SMOKE_ROWS=200

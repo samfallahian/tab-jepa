@@ -939,15 +939,20 @@ def train_flow(
     # ``flow_checkpoint`` chooses which weights the stage hands back. ``best`` is the
     # selected evaluation, as always. ``final`` is the flow the stage ended with -- the
     # averaged weights when averaging is on -- and ``both`` keeps ``best`` installed and
-    # returns the final weights for a second checkpoint file. It exists to measure a
-    # selection effect, not because final is known to be better: on the twelve flow
-    # stages of 20261211-140740 .. 20261212-154708 the detection term of the averaged
-    # flow's score scattered by 0.004-0.013 about its trend (standard deviation over
-    # the last 160 peak-rate epochs) while the marginal term scattered by 0.001-0.002,
-    # and the four stages that did not select one of their last three evaluations each
-    # selected one whose detection term was below both neighbouring evaluations
-    # (0.0009 against 0.016 on California Housing ``flow8``, which saved epoch 240 of
-    # 310). See RUN_REVIEW_20261212.md. Anneal trigger, scores and logs are unaffected.
+    # returns the final weights for a second checkpoint file. It was added to measure a
+    # selection effect: on the twelve flow stages of 20261211-140740 .. 20261212-154708
+    # the detection term of the averaged flow's score scattered by 0.004-0.013 about its
+    # trend (standard deviation over the last 160 peak-rate epochs) while the marginal
+    # term scattered by 0.001-0.002, and the four stages that did not select one of
+    # their last three evaluations each selected one whose detection term was below
+    # both neighbouring evaluations (0.0009 against 0.016 on California Housing
+    # ``flow8``, which saved epoch 240 of 310). See RUN_REVIEW_20261212.md.
+    # The measurement (runs 20261212-flowonly6, -flowonly8, -flow700; both snapshots of
+    # six stages scored on the holdout): the final weights were higher on the 20-draw
+    # overall score in all six, and on retention moved -0.5 to +3.5 points, beyond the
+    # sampling band on Online Shoppers and Bank. The five benchmark configs therefore set
+    # ``final``; the code default stays ``best``. See RUN_REVIEW_20261212_ROUND2.md.
+    # Anneal trigger, scores and logs are unaffected by the choice.
     keep = str(config.get("flow_checkpoint", "best"))
     if keep != "best" and preserve_flow:
         raise ValueError(f"flow_checkpoint: {keep} cannot continue a checkpoint's flow")
@@ -1570,6 +1575,19 @@ def _device_summary(device: torch.device, precision: object, deterministic: obje
     )
 
 
+def _checkpoint_field(path: Path, training_config: dict) -> str:
+    """The closing block's checkpoint line.
+
+    Under ``flow_checkpoint: final`` the stage line above it still reports the
+    best-scoring epoch, which need not be the epoch the file holds; say so beside the path.
+    """
+
+    text = console.paint(str(path), "bold")
+    if str(training_config.get("flow_checkpoint", "best")) == "final":
+        text += "  (end-of-stage flow weights, whichever epoch the flow line above names)"
+    return text
+
+
 def _run_summary(rows: list[tuple[str, object]]) -> None:
     """The closing block: what each stage selected, then where the artifacts are."""
 
@@ -1763,7 +1781,7 @@ def _run(config: dict, started: float) -> Path:
     elapsed = time.monotonic() - started
     console.header("Training complete", console.duration(elapsed))
     _run_summary([
-        ("checkpoint", console.paint(str(checkpoint_path), "bold")),
+        ("checkpoint", _checkpoint_field(checkpoint_path, training_config)),
         ("final flow", f"{final_path}  (same model, end-of-stage flow weights)"
                        if final_path else None),
         ("holdout", f"{holdout_path}  ({len(test_frame):,} test rows; evaluate against this)"),
@@ -1948,7 +1966,7 @@ def _run_flow_from_checkpoint(config: dict, checkpoint: str | Path, started: flo
     elapsed = time.monotonic() - started
     console.header("Flow-only retraining complete", console.duration(elapsed))
     _run_summary([
-        ("checkpoint", console.paint(str(destination), "bold")),
+        ("checkpoint", _checkpoint_field(destination, training)),
         ("final flow", f"{final_path}  (same model, end-of-stage flow weights)"
                        if final_path else None),
         ("holdout", holdout_path),

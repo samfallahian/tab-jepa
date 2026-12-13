@@ -1,4 +1,8 @@
-# EXPERIMENT (2026-12-12, untested): flow depth on a FROZEN representation, depth 6 arm.
+# EXPERIMENT (2026-12-12): flow depth on a FROZEN representation, depth 6 arm.
+# RESULT (run 20261212-flowonly6): retention 86.0% selected / 85.5% final; the depth-8 arm 86.2%
+# / 87.4%. Depth not credited (RUN_REVIEW_20261212_ROUND2.md).
+# SPENT: the standard config has changed since this ran, so the comparison described below is
+# no longer one variable. Kept as the record of what ran; rebase it before any rerun.
 # Run 20261212-142754 (flow8) was not a one-variable comparison: the flow is built before the
 # decoder (src/tabjepa/models/model.py:28-29), so two more flow layers consume random numbers
 # the decoder's initialization would have drawn, and the representation stage differed from

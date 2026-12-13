@@ -1449,10 +1449,11 @@ def test_flow_checkpoint_is_validated(options, message) -> None:
 
 
 def test_flow_checkpoint_both_writes_a_second_file_that_differs_in_the_flow_only(
-    adult_frame, adult_metadata, tmp_path,
+    adult_frame, adult_metadata, tmp_path, capsys,
 ) -> None:
     """End to end through the flow-only path: ``checkpoint.pt`` holds the selected flow,
-    ``checkpoint-final.pt`` the end-of-stage one, and nothing else differs between them."""
+    ``checkpoint-final.pt`` the end-of-stage one, and nothing else differs between them.
+    ``final`` then writes that second model as the only checkpoint."""
 
     from tabjepa.checkpoint import load_checkpoint, save_checkpoint
     from tabjepa.config import load_config
@@ -1499,6 +1500,17 @@ def test_flow_checkpoint_both_writes_a_second_file_that_differs_in_the_flow_only
     plain_state = torch.load(plain, weights_only=False)['model_state']
     for name, value in selected_state.items():
         torch.testing.assert_close(plain_state[name], value, rtol=0, atol=0)
+    # ``final`` writes one file: the model ``both`` put in checkpoint-final.pt. The
+    # closing summary says so, because its stage line still names the best epoch.
+    assert 'whichever epoch the flow line' not in ' '.join(capsys.readouterr().out.split())
+    config['training']['flow_checkpoint'] = 'final'
+    config['output']['directory'] = str(tmp_path / 'kept-final')
+    kept = run_flow_from_checkpoint(config, source)
+    assert not final_checkpoint_path(kept).exists()
+    kept_state = torch.load(kept, weights_only=False)['model_state']
+    for name, value in final_state.items():
+        torch.testing.assert_close(kept_state[name], value, rtol=0, atol=0)
+    assert 'whichever epoch the flow line' in ' '.join(capsys.readouterr().out.split())
 
 
 def test_training_seed_cli_preserves_split_seed(monkeypatch):

@@ -27,6 +27,13 @@ model:
   context_layers: 6
   predictor_layers: 3
   flow_layers: 6
+  # No dropout in the velocity network (benchmark configs since 2026-12-11; this config since
+  # 2026-12-12). Run 20261211-160559 against 20261211-001208 on MAGIC / California Housing:
+  # validation flow loss -19% / -21% at the stop, training loss level with validation instead
+  # of 17-22% above it, retention +1.9 / +2.5 points. At 227,847 training rows the flow is
+  # further from overfitting than on any benchmark table. Not yet run on this dataset.
+  # See RUN_REVIEW_20261210.md.
+  flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4
   dropout: 0.1
@@ -46,6 +53,16 @@ training:
   seed: 42
   flow_ema_decay: 0.999
   flow_selection: sample_quality
+  flow_selection_candidates: ema
+  # Keep the flow the stage ends with -- the averaged weights at the last epoch -- not the
+  # evaluation with the lowest score (benchmark configs since 2026-12-12; this config since
+  # 2026-12-12). Runs 20261212-flowonly6, -flowonly8 and -flow700: on the six stages where the
+  # two snapshots differ the final weights scored higher on Overall (mean AUC) every time and
+  # retention moved -0.5 to +3.5 points, beyond the band on Online Shoppers and Bank. The
+  # selection score is dominated by the scatter of its detection term. The plateau trigger
+  # below is unchanged; the fixed 580+120 schedule stays specific to Online Shoppers and Bank.
+  # Not yet run on this dataset. See RUN_REVIEW_20261212_ROUND2.md.
+  flow_checkpoint: final
   flow_quality_interval: 10
   # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's
   # selection metric improves, then decays over *_anneal_epochs and stops -- so a stage

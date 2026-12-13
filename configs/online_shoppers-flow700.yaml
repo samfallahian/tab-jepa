@@ -1,4 +1,9 @@
-# EXPERIMENT (2026-12-12, untested): a fixed flow schedule instead of the plateau trigger.
+# EXPERIMENT (2026-12-12): a fixed flow schedule instead of the plateau trigger.
+# RESULT (run 20261212-flow700): retention 63.5% selected / 66.1% final against 62.3%. The
+# schedule and flow_checkpoint: final were promoted into configs/online_shoppers.yaml
+# (RUN_REVIEW_20261212_ROUND2.md).
+# SPENT: the standard config has changed since this ran, so the comparison described below is
+# no longer one variable. Kept as the record of what ran; rebase it before any rerun.
 # flow_quality_patience: 6 -> 0 and flow_epochs: 800 -> 700, which under plateau_anneal means
 # 580 epochs at the peak rate and then the 120-epoch anneal, whatever the score does.
 # Why: in run 20261212-021114 the anneal started at epoch 391 while the averaged flow's

@@ -1,4 +1,8 @@
-# EXPERIMENT (2026-12-12, untested): a second flow stage on a FROZEN representation.
+# EXPERIMENT (2026-12-12): a second flow stage on a FROZEN representation.
+# RESULT (run 20261212-flowonly6): retention 81.6% selected / 81.9% final against 81.6% for the
+# first flow stage; capital-loss 0.87x against 0.78x (RUN_REVIEW_20261212_ROUND2.md).
+# SPENT: the standard config has changed since this ran, so the comparison described below is
+# no longer one variable. Kept as the record of what ran; rebase it before any rerun.
 # Retrains only the flow, at the standard depth 6, on the representation run 20261212-021114
 # saved, and writes the end-of-stage flow beside the selected one. Two readings: how far a
 # second flow stage on one representation sits from the first (Adult's flow stage is not

@@ -1,4 +1,3 @@
-# Shared full-training recipe from the benchmark configs. See CONFIG_INSTRUCTION.md.
 seed: 17
 device: auto
 data:
@@ -22,6 +21,8 @@ model:
   context_layers: 6
   predictor_layers: 3
   flow_layers: 6
+  # Small tables: 0.1 (see header).
+  flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4
   dropout: 0.1
@@ -42,6 +43,9 @@ training:
   flow_ema_decay: 0.999
   # Use sample quality from 100 validation rows onward and loss on smaller splits.
   flow_selection: auto
+  # Small tables: both / best (see header).
+  flow_selection_candidates: ema
+  flow_checkpoint: final
   flow_quality_interval: 10
   flow_quality_patience: 6
   lr_schedule: plateau_anneal

@@ -1,8 +1,11 @@
-# EXPERIMENT (2026-12-10, untested): training.early_stopping_patience: 8 -> 16
-# Representation anneal trigger only. Run 20261210-135219 started California Housing's anneal at
-# epoch 32 (58 in run 20260923-171525, same rule) while target-decode NLL was still falling
-# 0.02/epoch; the stage ended at 61 epochs with that NLL 7% worse (1.848 vs 1.728).
-# One variable against configs/magic_gamma.yaml; see RUN_REVIEW_20261210.md.
+# EXPERIMENT (rebased 2026-12-12, untested on the current recipe):
+# training.early_stopping_patience: 8 -> 16. Representation anneal trigger only.
+# Why: run 20261211-140740 scored 91.5% retention with this key against 89.3-90.2% for its
+# contemporaries, under the pre-December-11 flow recipe (flow dropout 0.1, raw or averaged
+# selection). Never isolated on the current one, where the standard config scores 92.1%.
+# The representation stage should reproduce that run to the digit: best epoch 154,
+# score 10.6331, oracle retention 98.3%.
+# One key and the output directory against configs/magic_gamma.yaml.
 # Run: scripts/run_benchmarks.sh --datasets magic_gamma --config-suffix rep16 --isolate-checkpoints
 # Current benchmark recipe promoted from the September 13 quality experiments.
 # Trains representation then frozen-backbone flow; no source checkpoint required.
@@ -33,6 +36,11 @@ model:
   context_layers: 6
   predictor_layers: 3
   flow_layers: 6
+  # No dropout in the velocity network (promoted 2026-12-11). Run 20261211-160559 against
+  # 20261211-001208 on MAGIC / California Housing: validation flow loss -7% at epoch 250 and
+  # -19% / -21% at the stop (the stage also ran 110 / 130 epochs longer), training loss level
+  # with validation, retention +1.9 / +2.5 points. See RUN_REVIEW_20261210.md.
+  flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4
   dropout: 0.1
@@ -52,6 +60,16 @@ training:
   seed: 42
   flow_ema_decay: 0.999
   flow_selection: sample_quality
+  flow_selection_candidates: ema
+  # Keep the flow the stage ends with, not the evaluation with the lowest score (promoted
+  # 2026-12-12). Runs 20261212-flowonly6, -flowonly8 and -flow700 wrote both snapshots from one
+  # training run each. On the six stages where they differ the final weights scored higher on
+  # Overall (mean AUC) every time (+0.001 to +0.004), and retention moved -0.5 to +3.5 points:
+  # beyond the sampling band on Online Shoppers (+2.6) and Bank (+3.5), inside it on the
+  # other four. The score that picks a snapshot is dominated by the scatter of its detection
+  # term. Scores, the anneal trigger and the logs are unchanged; `best epoch` in the log is
+  # still reported. See RUN_REVIEW_20261212_ROUND2.md.
+  flow_checkpoint: final
   flow_quality_interval: 10
   # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's
   # selection metric improves, then decays over *_anneal_epochs and stops -- so a stage

@@ -1,4 +1,9 @@
-# EXPERIMENT (2026-12-11, untested): model.flow_layers: 6 -> 8
+# EXPERIMENT (2026-12-11): model.flow_layers: 6 -> 8
+# RESULT (run 20261212-142754): retention 85.8%, but not a one-variable run
+# (RUN_REVIEW_20261212.md). The flow-only pair then showed no depth effect: 86.2% at depth 8
+# against 86.0% at depth 6 (RUN_REVIEW_20261212_ROUND2.md). flow_layers stays 6.
+# SPENT: the standard config has changed since this ran, so the comparison described below is
+# no longer one variable. Kept as the record of what ran; rebase it before any rerun.
 # With flow_dropout 0.0 the flow's training and validation losses are level and both were
 # still falling when the stage stopped (run 20261211-160559), so capacity is the next
 # single variable. Depth 8 was only ever run bundled with whitening (20260919-203732).

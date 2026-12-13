@@ -1,4 +1,8 @@
-# EXPERIMENT (2026-12-11, untested): data.numeric_atom_runs: true -> false
+# EXPERIMENT (2026-12-11): data.numeric_atom_runs: true -> false
+# RESULT (run 20261212-154708): retention 59.9% against 62.3%, the two detectors disagreeing on
+# direction; not evidence against atom runs, which stay on (RUN_REVIEW_20261212.md).
+# SPENT: the standard config has changed since this ran, so the comparison described below is
+# no longer one variable. Kept as the record of what ran; rebase it before any rerun.
 # Fallback test for the Online Shoppers regression (overall 0.9646 on September 23, 0.8769 on
 # December 10; the only config difference between those runs is this key). Run it only if
 # the retrain of configs/online_shoppers.yaml with the fixed sampler does not recover: if this

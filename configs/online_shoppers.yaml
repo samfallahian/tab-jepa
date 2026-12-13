@@ -53,6 +53,15 @@ training:
   flow_ema_decay: 0.999
   flow_selection: sample_quality
   flow_selection_candidates: ema
+  # Keep the flow the stage ends with, not the evaluation with the lowest score (promoted
+  # 2026-12-12). Runs 20261212-flowonly6, -flowonly8 and -flow700 wrote both snapshots from one
+  # training run each. On the six stages where they differ the final weights scored higher on
+  # Overall (mean AUC) every time (+0.001 to +0.004), and retention moved -0.5 to +3.5 points:
+  # beyond the sampling band on Online Shoppers (+2.6) and Bank (+3.5), inside it on the
+  # other four. The score that picks a snapshot is dominated by the scatter of its detection
+  # term. Scores, the anneal trigger and the logs are unchanged; `best epoch` in the log is
+  # still reported. See RUN_REVIEW_20261212_ROUND2.md.
+  flow_checkpoint: final
   flow_quality_interval: 10
   # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's
   # selection metric improves, then decays over *_anneal_epochs and stops -- so a stage
@@ -64,9 +73,17 @@ training:
   lr_schedule: plateau_anneal
   representation_epochs: 160
   representation_anneal_epochs: 30
-  flow_epochs: 800
+  # A fixed flow schedule (promoted 2026-12-12): flow_quality_patience 0 removes the plateau
+  # trigger, so the stage holds the peak rate for flow_epochs - flow_anneal_epochs = 580 epochs
+  # and then anneals for 120. Flow-only on the representation of run 20261212-021114, whose
+  # trigger fired at epoch 391: holdout retention 66.1% against 62.3% (difference +3.8, 95%
+  # interval +1.7 to +5.9), Overall (mean AUC) 0.9630 against 0.9554, validation flow loss 0.310
+  # against 0.340. Both at end-of-stage weights; at the selected snapshot of the fixed run the
+  # retention difference is +1.2 and inside the band.
+  # See RUN_REVIEW_20261212_ROUND2.md.
+  flow_epochs: 700
   flow_anneal_epochs: 120
-  flow_quality_patience: 6
+  flow_quality_patience: 0
   joint_epochs: 0
   learning_rate: 0.0003
   joint_learning_rate: 3.0e-05

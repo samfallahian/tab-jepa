@@ -52,6 +52,15 @@ training:
   flow_ema_decay: 0.999
   flow_selection: sample_quality
   flow_selection_candidates: ema
+  # Keep the flow the stage ends with, not the evaluation with the lowest score (promoted
+  # 2026-12-12). Runs 20261212-flowonly6, -flowonly8 and -flow700 wrote both snapshots from one
+  # training run each. On the six stages where they differ the final weights scored higher on
+  # Overall (mean AUC) every time (+0.001 to +0.004), and retention moved -0.5 to +3.5 points:
+  # beyond the sampling band on Online Shoppers (+2.6) and Bank (+3.5), inside it on the
+  # other four. The score that picks a snapshot is dominated by the scatter of its detection
+  # term. Scores, the anneal trigger and the logs are unchanged; `best epoch` in the log is
+  # still reported. See RUN_REVIEW_20261212_ROUND2.md.
+  flow_checkpoint: final
   flow_quality_interval: 10
   # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's
   # selection metric improves, then decays over *_anneal_epochs and stops -- so a stage
