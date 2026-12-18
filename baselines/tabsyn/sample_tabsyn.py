@@ -1,30 +1,8 @@
 """Sample from a trained TabSyn checkpoint at an arbitrary row count, on any device.
 
-    python -m baselines.tabsyn.sample_tabsyn --dataset bank_marketing \
-        --tabsyn-root ~/src/tabsyn --rows 20000
-
-Why this exists rather than `python main.py --method tabsyn --mode sample`:
-
-* `tabsyn/sample.py:32` hardcodes `num_samples = train_z.shape[0]`, so upstream always
-  generates exactly the training-set row count. Its `--num-samples` flag is parsed
-  (`utils.py:52`) but never read. We need 20,000 (50,000 for creditcard) to match
-  every other model in the comparison.
-* `tabsyn/diffusion_utils.py:18` defaults `device='cuda:0'` and `sample.py` never
-  overrides it, so sampling crashes on a CPU-only machine even with `--gpu -1`.
-* Upstream also ignores `--steps`: `sample.py:19` reads it into a local and never uses
-  it, so NFE is always 50.
-
-**No upstream files are modified.** This calls TabSyn's own `get_input_generate`,
-`sample`, `split_num_cat_target` and `recover_data`, in the same order and with the
-same arithmetic as `tabsyn/sample.py`, and only passes `num_samples`, `num_steps` and
-`device` as the arguments those functions already accept. The one line reproduced
-verbatim is the latent de-normalisation `x_next * 2 + mean`, which inverts the
-`(train_z - mean) / 2` applied in `tabsyn/main.py:35`. Keep that in sync if you ever
-update the clone.
-
-After sampling it inverts the `__isnull` encoding applied by `prepare_tabsyn.py`,
-maps TabSyn's `'nan'` category back to a real null, and writes a CSV the shared
-evaluator can read.
+The shared driver supplies the benchmark budget, sampling device and diffusion
+steps directly to upstream functions. It restores numeric missingness indicators
+and categorical nulls before writing modeled columns for the shared evaluator.
 """
 
 from __future__ import annotations
@@ -41,9 +19,10 @@ from types import SimpleNamespace
 import pandas as pd
 
 from baselines.common import nulls, postprocess
-from baselines.common.datasets import BASELINES_ROOT, load_dataset
+from baselines.common._paths import OUTPUT_ROOT
+from baselines.common.datasets import load_dataset
 
-OUTPUT_DIR = BASELINES_ROOT / "output" / "tabsyn"
+OUTPUT_DIR = OUTPUT_ROOT / "tabsyn"
 
 # TabSyn's own placeholder for a missing categorical value (src/data.py:31).
 TABSYN_CAT_MISSING = "nan"
@@ -75,8 +54,9 @@ def tabsyn_context(root: Path):
                 pass
 
 
-def sample(dataset_name: str, tabsyn_root: Path, rows: int | None, device: str | None,
-           steps: int) -> Path:
+def sample(
+    dataset_name: str, tabsyn_root: Path, rows: int | None, device: str | None, steps: int
+) -> Path:
     dataset = load_dataset(dataset_name)
 
     prep_path = OUTPUT_DIR / f"{dataset_name}.prep.json"
@@ -90,7 +70,6 @@ def sample(dataset_name: str, tabsyn_root: Path, rows: int | None, device: str |
 
     with tabsyn_context(tabsyn_root):
         import torch
-
         from tabsyn.diffusion_utils import sample as edm_sample
         from tabsyn.latent_utils import get_input_generate, recover_data, split_num_cat_target
         from tabsyn.model import MLPDiffusion, Model
@@ -120,9 +99,7 @@ def sample(dataset_name: str, tabsyn_root: Path, rows: int | None, device: str |
 
         denoise_fn = MLPDiffusion(in_dim, 1024).to(resolved)
         model = Model(denoise_fn=denoise_fn, hid_dim=train_z.shape[1]).to(resolved)
-        model.load_state_dict(
-            torch.load(f"{ckpt_path}/model.pt", map_location=resolved)
-        )
+        model.load_state_dict(torch.load(f"{ckpt_path}/model.pt", map_location=resolved))
         model.eval()
 
         torch.manual_seed(dataset.seed)
@@ -133,9 +110,7 @@ def sample(dataset_name: str, tabsyn_root: Path, rows: int | None, device: str |
         )
         started = time.time()
         # The three arguments upstream never passes through.
-        x_next = edm_sample(
-            model.denoise_fn_D, count, in_dim, num_steps=steps, device=resolved
-        )
+        x_next = edm_sample(model.denoise_fn_D, count, in_dim, num_steps=steps, device=resolved)
         # Inverts `(train_z - mean) / 2` from tabsyn/main.py:35. Verbatim from
         # tabsyn/sample.py:39.
         x_next = x_next * 2 + mean.to(resolved)
@@ -160,16 +135,14 @@ def sample(dataset_name: str, tabsyn_root: Path, rows: int | None, device: str |
 
     decoded = nulls.decode(raw, encoding)
     decoded = nulls.strip_indicators(decoded)
-    final, report = postprocess.finalize(
-        decoded, dataset.schema, reference=dataset.train_frame()
-    )
+    final, report = postprocess.finalize(decoded, dataset.schema, reference=dataset.train_frame())
     output = OUTPUT_DIR / f"{dataset_name}.csv"
     postprocess.write_csv(final, output)
 
     prep.update(
         {
             "stage": "sample",
-            "generated_rows": int(len(final)),
+            "generated_rows": len(final),
             "sample_seconds": round(elapsed, 1),
             "num_steps": steps,
             "device": resolved,

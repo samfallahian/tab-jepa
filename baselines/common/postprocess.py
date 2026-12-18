@@ -7,7 +7,7 @@ model**. Clipping an out-of-range value or replacing an invented category would 
 exactly what `constraint_validity` in the evaluation report exists to measure, so both
 are off by default and available only behind explicit flags for a separate ablation.
 
-TabJEPA-Flow does enforce bounds and category support on its own output, so leaving
+TabJEPA does enforce bounds and category support on its own output, so leaving
 them unenforced here is not a like-for-like comparison of the *sampling pipelines* --
 it is a like-for-like comparison of the *models*, with the difference reported rather
 than repaired. `--clip-to-bounds` exists for anyone who wants the other framing; say
@@ -23,9 +23,10 @@ from ._paths import ensure_tabjepa_importable
 
 ensure_tabjepa_importable()
 
-from tabjepa.schema import DatasetSchema  # noqa: E402
+from tabjepa.data.dates import date_strings
+from tabjepa.schema import DatasetSchema
 
-from . import columns as columns_mod  # noqa: E402
+from . import columns as columns_mod
 
 
 def finalize(
@@ -47,7 +48,7 @@ def finalize(
     collapse in the report.
     """
 
-    report: dict = {"rows": int(len(frame))}
+    report: dict = {"rows": len(frame)}
     out = frame.copy()
 
     expected = columns_mod.column_names(schema)
@@ -93,7 +94,7 @@ def finalize(
             if name in integers:
                 # Nullable integer, so a legitimately missing cell survives rounding.
                 series = series.astype("Float64").round(0).astype("Int64")
-            out[name] = series
+            out[name] = date_strings(series, feature.date_format) if feature.is_date else series
             continue
 
         # Discrete. Match the reference dtype so the evaluator's astype(str) agrees.

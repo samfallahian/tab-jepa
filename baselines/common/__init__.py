@@ -13,6 +13,6 @@ provably share them:
 * `evaluate`    -- scoring via `tabjepa.evaluation.evaluate_data`, same reference rows
 """
 
-from . import columns, datasets, nulls, postprocess  # noqa: F401
+from . import columns, datasets, nulls, postprocess
 
 __all__ = ["columns", "datasets", "nulls", "postprocess"]

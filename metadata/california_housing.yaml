@@ -4,22 +4,13 @@ dataset:
   name: california_housing
   version: "1.0"
   description: >-
-    1990 U.S. Census block groups in California. One row is one block group, so rows
-    are independently generated records in the sense the metadata contract requires.
+    1990 U.S. Census block groups in California. One row describes one block group.
   source: https://www.dcc.fc.up.pt/~ltorgo/Regression/cal_housing.html
   license: Public domain (derived from the 1990 U.S. Census)
   citation: >-
     Pace, R. K. and Barry, R. (1997). Sparse Spatial Autoregressions.
     Statistics and Probability Letters 33 (3), 291-297.
-  notes: >-
-    The only natural missingness in this table is 207 empty `total_bedrooms` cells
-    (1.0% of rows), which arrive as empty CSV fields and are therefore picked up by
-    pandas' default NA tokens -- no `csv.null_values` entry is needed. Two columns are
-    censored at their upper bound in the source data rather than being genuinely
-    capped populations: `median_house_value` piles 965 rows on exactly 500001 and
-    `housing_median_age` piles 1273 rows on exactly 52. Those spikes are real features
-    of the table, not defects to model away, but they are the first thing to check in
-    generated output.
+  notes: Blank total_bedrooms cells are natural missing values. Published age and price ceilings create real atoms at 52 and 500001.
 
 csv:
   header: true
@@ -169,9 +160,9 @@ columns:
       - NEAR OCEAN
     relationship_groups: [geography, economics]
 
-# No cross-column rule is declared. The obvious candidates -- total_bedrooms <=
-# total_rooms (99.0% of rows) and households <= population (99.99%) -- are
-# inequalities, which the constraint engine does not implement, and neither holds in
-# every row of the real table, so declaring them as hard rules would make the source
-# data itself invalid.
-constraints: []
+constraints:
+  - name: bedrooms_within_rooms
+    type: ordering
+    columns: [total_bedrooms, total_rooms]
+    severity: hard
+    enforcement: validate

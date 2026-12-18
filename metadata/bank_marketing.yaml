@@ -11,14 +11,7 @@ dataset:
   citation: >-
     Moro, S., Rita, P. and Cortez, P. (2014). Bank Marketing. UCI Machine Learning
     Repository.
-  notes: >-
-    This is the class-balanced 11,162-row redistribution of the UCI file (5,289 yes /
-    5,873 no), not the 45,211-row original. The table is the most interesting of the
-    six for this model because it carries both kinds of missingness at once: genuine
-    non-response (`job`, `education`, `contact`) and structural not-applicable
-    (`pdays`, `poutcome`, absent for the 8,324 clients with no prior campaign). Both
-    arrive as sentinel tokens in the raw CSV and both are declared as nulls here --
-    see the missing-value convention in METADATA_INSTRUCTION.md.
+  notes: The 11,162-row version uses per-column sentinels. A previous campaign count of zero forces both history fields to be absent. Only pdays has the reverse implication.
 
 csv:
   header: true
@@ -232,27 +225,8 @@ columns:
     relationship_groups: [outcome]
 
 constraints:
-  # Both rules are triggered by `previous`, not by `poutcome`, and the choice is
-  # deliberate. `previous == 0` reproduces both targets' missingness in 100% of rows
-  # (verified: 8,324 of 8,324), whereas the more natural-looking trigger
-  # `poutcome == unknown` is contradicted by 2 real rows that have an unknown outcome
-  # despite a recorded pdays -- declaring that as hard would make the source table
-  # itself invalid.
-  #
-  # The cost of a numeric trigger is that `HeterogeneousDecoder.constraint_penalty` skips
-  # non-discrete sources (`if not ...is_discrete: continue`), so these two rules
-  # contribute nothing to `lambda_constraint`. They are still enforced everywhere
-  # else: forced missingness before decoder sampling, repair after inverse transform,
-  # and hard-violation validation. Expect the training `constraint` metric to read
-  # near zero for this dataset and judge the rules by the constraint report instead.
-  #
-  # `exclusive: true` on the first rule (added 2026-12-12) states the converse as well:
-  # `pdays` is missing ONLY when `previous == 0`. That holds in all 11,162 source rows
-  # (8,324 with both, none with one and not the other). Without it run 20261212-021114
-  # generated 590 of 20,000 rows with `previous > 0` and no `pdays` -- a client who was
-  # contacted before, on no day -- and still reported constraint validity 1.0000. The
-  # second rule cannot take the flag: 2 source rows have `previous > 0` beside an
-  # unknown outcome.
+  # No previous contact implies both fields are absent. Only pdays has a
+  # strict converse. A contacted client can have an unknown outcome.
   - name: no_previous_campaign_has_no_pdays
     type: conditional_missing
     severity: hard

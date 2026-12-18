@@ -6,10 +6,10 @@
 Reads `baselines/tabularargn/configs/<dataset>.json`, generated from the TabJEPA
 metadata by `python -m baselines.make_inputs`. Writes:
 
-    baselines/output/tabularargn/<dataset>.csv        synthetic rows
-    baselines/output/tabularargn/<dataset>.run.json   what was actually run
-    baselines/output/tabularargn/<dataset>.eval.json  scores
-    baselines/output/tabularargn/generators/          exported generator zips
+    artifacts/baselines/tabularargn/<dataset>.csv        synthetic rows
+    artifacts/baselines/tabularargn/<dataset>.run.json   what was actually run
+    artifacts/baselines/tabularargn/<dataset>.eval.json  scores
+    artifacts/baselines/tabularargn/generators/          exported generator zips
 
 Verified against mostlyai 6.1.4 / mostlyai-engine 2.7.0. Notes that drove this code:
 
@@ -48,10 +48,11 @@ from pathlib import Path
 import pandas as pd
 
 from baselines.common import postprocess
-from baselines.common.datasets import BASELINES_ROOT, load_dataset, verify_against_holdout
+from baselines.common._paths import OUTPUT_ROOT
+from baselines.common.datasets import load_dataset, verify_against_holdout
 
 CONFIG_DIR = Path(__file__).resolve().parent / "configs"
-OUTPUT_DIR = BASELINES_ROOT / "output" / "tabularargn"
+OUTPUT_DIR = OUTPUT_ROOT / "tabularargn"
 LOCAL_DIR = OUTPUT_DIR / "mostlyai_home"
 
 
@@ -75,9 +76,7 @@ class _ExtraFieldWatcher(logging.Handler):
 def load_config(name: str) -> dict:
     path = CONFIG_DIR / f"{name}.json"
     if not path.is_file():
-        raise SystemExit(
-            f"No config at {path}. Generate it with: python -m baselines.make_inputs"
-        )
+        raise SystemExit(f"No config at {path}. Generate it with: python -m baselines.make_inputs")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -196,7 +195,7 @@ def train(dataset_name: str) -> str:
     export_dir.mkdir(parents=True, exist_ok=True)
     try:
         exported = generator.export_to_file(str(export_dir))
-    except Exception as error:  # pragma: no cover - export is a convenience
+    except Exception as error:  # noqa: BLE001 - optional SDK export
         exported = None
         print(f"[tabularargn] generator export skipped: {error}")
 
@@ -204,7 +203,7 @@ def train(dataset_name: str) -> str:
         "dataset": dataset_name,
         "stage": "train",
         "generator_id": str(generator.id),
-        "train_rows": int(len(frame)),
+        "train_rows": len(frame),
         "columns": list(frame.columns),
         "generator_config": config["generator_config"],
         "seed": dataset.seed,
@@ -219,8 +218,7 @@ def train(dataset_name: str) -> str:
         json.dumps(run, indent=2) + "\n", encoding="utf-8"
     )
     print(
-        f"[tabularargn] {dataset_name}: trained in {elapsed / 60:.1f} min, "
-        f"generator={generator.id}"
+        f"[tabularargn] {dataset_name}: trained in {elapsed / 60:.1f} min, generator={generator.id}"
     )
     return str(generator.id)
 
@@ -270,9 +268,7 @@ def sample(dataset_name: str, rows: int | None) -> Path:
     if not isinstance(raw, pd.DataFrame):  # pragma: no cover - defensive
         raise SystemExit(f"Expected a DataFrame from the SDK, got {type(raw)!r}")
 
-    final, report = postprocess.finalize(
-        raw, dataset.schema, reference=dataset.train_frame()
-    )
+    final, report = postprocess.finalize(raw, dataset.schema, reference=dataset.train_frame())
     output = OUTPUT_DIR / f"{dataset_name}.csv"
     postprocess.write_csv(final, output)
 
@@ -288,7 +284,7 @@ def sample(dataset_name: str, rows: int | None) -> Path:
     run.update(
         {
             "stage": "sample",
-            "generated_rows": int(len(final)),
+            "generated_rows": len(final),
             "sample_seconds": round(elapsed, 1),
             "postprocess": report,
             "rare_token_counts": rare,
@@ -337,9 +333,7 @@ def evaluate(dataset_name: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", required=True)
-    parser.add_argument(
-        "--stage", default="all", choices=("all", "train", "sample", "evaluate")
-    )
+    parser.add_argument("--stage", default="all", choices=("all", "train", "sample", "evaluate"))
     parser.add_argument("--rows", type=int, help="Override rows_to_generate")
     arguments = parser.parse_args()
 

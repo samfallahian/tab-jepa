@@ -7,12 +7,11 @@ import json
 import time
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
 import torch
 
 from tabjepa import console
-from tabjepa.checkpoint import source_sha256
+from tabjepa.checkpoint import CURRENT_FORMAT, source_sha256, verified_indices, verified_source
 from tabjepa.config import run_input_path
 from tabjepa.data.csv_loader import load_csv_dataset
 from tabjepa.data.dates import date_csv_dtypes
@@ -55,8 +54,7 @@ def main(argv: list[str] | None = None) -> None:
         "--target",
         help="Target for train-on-generated/test-on-real utility (defaults to metadata target)",
     )
-    parser.add_argument("--sampler", help="Optional generation method recorded in the report")
-    parser.add_argument("--output", default="outputs/evaluation.json")
+    parser.add_argument("--output", help="Defaults to <generated>.eval.json")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
         "--checkpoint",
@@ -95,7 +93,7 @@ def main(argv: list[str] | None = None) -> None:
         parser.error("--detection-repeats must be at least 1")
 
     started = time.monotonic()
-    console.header("TabJEPA-Flow evaluation", Path(args.generated).name)
+    console.header("TabJEPA evaluation", Path(args.generated).name)
     metadata = load_metadata(args.metadata)
     date_dtypes = date_csv_dtypes(metadata.schema)
     real = read_modeled_csv(args.real, metadata)
@@ -109,6 +107,17 @@ def main(argv: list[str] | None = None) -> None:
         metadata=metadata,
         source_csv=args.source_csv,
     )
+    candidate = Path(args.generated).expanduser().resolve()
+    sidecar = candidate.with_suffix(".generation.json")
+    generation = json.loads(sidecar.read_text()) if sidecar.is_file() else None
+    if generation:
+        if generation["csv_sha256"] != source_sha256(candidate):
+            raise ValueError("Generated CSV differs from its generation report")
+        if (
+            reference.get("checkpoint_sha256")
+            and generation["provenance"]["checkpoint_sha256"] != reference["checkpoint_sha256"]
+        ):
+            raise ValueError("Generation checkpoint differs from the evaluation checkpoint")
     generated = read_modeled_csv(args.generated, metadata)
     incomplete = read_modeled_csv(args.incomplete, metadata) if args.incomplete else None
     console.fields(
@@ -137,11 +146,35 @@ def main(argv: list[str] | None = None) -> None:
         detection_repeats=args.detection_repeats,
     )
     report.overview["reference"] = reference
-    if args.sampler:
-        report.overview["sampler"] = args.sampler
+    report.overview["evaluation_seed"] = args.seed
+    if generation:
+        report.overview["sampler"] = generation["method"]
+        report.overview["generation"] = generation
     if reference["status"] != "checkpoint_test":
         report.warnings.append(f"Reference status: {reference['status']}")
-    output_path = Path(args.output).expanduser().resolve()
+    output_path = (
+        Path(args.output).expanduser().resolve()
+        if args.output
+        else candidate.with_suffix(".eval.json")
+    )
+    if output_path in {
+        candidate,
+        sidecar,
+        *[
+            Path(f).expanduser().resolve()
+            for f in (
+                args.real,
+                args.checkpoint,
+                args.metadata,
+                args.incomplete,
+                args.source_csv,
+                reference.get("source_csv"),
+                reference.get("checkpoint"),
+            )
+            if f
+        ],
+    }:
+        parser.error("Report must be separate from all inputs")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
         json.dumps(report.to_dict(), indent=2, sort_keys=True) + "\n",
@@ -165,9 +198,11 @@ def main(argv: list[str] | None = None) -> None:
             ("associations", _format(aggregate.get("association_fidelity"))),
             (
                 "detection",
-                _format(report.detection.get("resampled", {}).get(
-                    "quality_score", aggregate.get("detection_quality")
-                )),
+                _format(
+                    report.detection.get("resampled", {}).get(
+                        "quality_score", aggregate.get("detection_quality")
+                    )
+                ),
             ),
             ("detection AUC", _detection_line(report.detection)),
             (
@@ -225,37 +260,28 @@ def _guard_reference(
     source_path = (
         Path(source_csv).expanduser()
         if source_csv
-        else run_input_path(split.get("source_csv") or "", path.parent.parent.parent)
+        else run_input_path(split.get("source_csv") or "", path.parent.parent)
     )
     if not source_path.is_file():
         raise FileNotFoundError(
             f"Cannot verify the checkpoint split. Pass --source-csv pointing to the original "
             f"source file ({source_path})."
         )
-    digest = source_sha256(source_path)
-    if split.get("source_sha256", digest) != digest:
-        raise ValueError("Source CSV fingerprint differs from the checkpoint")
-    if metadata is None:
-        source = _read_csv(str(source_path), options, date_dtypes)
+    if payload.get("format_version") == CURRENT_FORMAT:
+        if metadata is None:
+            raise ValueError("Metadata required for checkpoint verification")
+        source, indices = verified_source(split, source_path, metadata)
+        digest = split["source_sha256"]
     else:
-        source = load_csv_dataset(source_path, metadata)
-    if len(source) != split.get("source_rows"):
-        raise ValueError("Source CSV row count differs from the checkpoint")
-    indices = []
-    for name in ("train_indices", "validation_indices", "test_indices"):
-        part = np.asarray(split.get(name, []))
-        if (
-            part.ndim != 1
-            or not part.size
-            or part.dtype.kind not in "iu"
-            or part.min() < 0
-            or part.max() >= len(source)
-        ):
-            raise ValueError(f"Invalid checkpoint {name}")
-        indices.append(part)
-    combined = np.concatenate(indices)
-    if len(np.unique(combined)) != len(combined):
-        raise ValueError("Checkpoint split indices must be unique and disjoint")
+        digest = source_sha256(source_path)
+        if split.get("source_sha256", digest) != digest:
+            raise ValueError("Source CSV fingerprint differs from the checkpoint")
+        source = (
+            load_csv_dataset(source_path, metadata)
+            if metadata
+            else _read_csv(str(source_path), options, date_dtypes)
+        )
+        indices = verified_indices(split, len(source))
     # Smoke and capped runs can leave unused source rows.
     train, validation, test = [source.iloc[i].reset_index(drop=True) for i in indices]
     verification = "sha256" if split.get("source_sha256") else "indices"
@@ -291,7 +317,9 @@ def _guard_reference(
     reference = normalized(real)
     info = {
         "checkpoint": str(path),
+        "checkpoint_sha256": source_sha256(path),
         "source_sha256": digest,
+        "source_csv": str(source_path.resolve()),
         "verification": verification,
         "split_seed": split.get("seed"),
         "status": "checkpoint_test",

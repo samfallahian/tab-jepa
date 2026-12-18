@@ -13,11 +13,13 @@ anything.
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 BASELINES_ROOT = REPO_ROOT / "baselines"
+OUTPUT_ROOT = Path(os.environ.get("TABJEPA_BASELINE_OUT", REPO_ROOT / "artifacts" / "baselines"))
 SRC_ROOT = REPO_ROOT / "src"
 
 

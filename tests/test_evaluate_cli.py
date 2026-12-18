@@ -152,8 +152,12 @@ def test_relocated_checkpoint_and_source_fingerprint(artifacts):
 
     def verify():
         return _guard_reference(
-            pd.read_csv(artifacts["holdout"]), artifacts["holdout"], None, False,
-            CsvOptions(), source_csv=str(artifacts["source"])
+            pd.read_csv(artifacts["holdout"]),
+            artifacts["holdout"],
+            None,
+            False,
+            CsvOptions(),
+            source_csv=str(artifacts["source"]),
         )
 
     train, info = verify()
@@ -176,10 +180,8 @@ def test_reject_invalid_or_overlapping_indices(artifacts, index):
 def test_sample_and_evaluate_scores_the_written_csv(artifacts, tmp_path, monkeypatch):
     import json
     import sys
-    from types import SimpleNamespace
 
     from tabjepa import sample
-    from tabjepa.data.metadata import load_metadata
 
     metadata = tmp_path / "metadata.yaml"
     metadata.write_text(
@@ -187,25 +189,34 @@ def test_sample_and_evaluate_scores_the_written_csv(artifacts, tmp_path, monkeyp
         "  - {name: age, type: count}\n"
         "  - {name: income, type: categorical, role: target}\n"
     )
-    config = {
-        "sampling": {"flow_steps": 2},
-        "data": {"metadata_path": str(metadata), "csv_path": str(artifacts["source"])},
-    }
-    pre = SimpleNamespace(schema=load_metadata(metadata).schema)
-    monkeypatch.setattr(sample, "load_checkpoint", lambda *args: (
-        SimpleNamespace(flow=None), pre, config
-    ))
-    monkeypatch.setattr(sample, "synthesize", lambda *args, **kwargs: (
-        _dataset(40), SimpleNamespace(repairs={}, rejection_attempts=0)
-    ))
+    from tabjepa.config import load_config
+    from tabjepa.train import run
+
+    config = load_config("configs/adult-smoke.yaml")
+    config["data"].update(csv_path=str(artifacts["source"]), metadata_path=str(metadata))
+    config["matching"].pop("blocks")
+    config["device"] = "cpu"
+    config["output"]["directory"] = str(tmp_path)
+    run(config)
     output = tmp_path / "sample.csv"
-    command = ["tabjepa-sample", "--checkpoint", str(artifacts["checkpoint"]),
-               "--evaluate", "--device", "cpu", "--rows", "40", "--output", str(output),
-               "--detection-repeats", "1"]
+    command = [
+        "tabjepa-sample",
+        "--checkpoint",
+        str(artifacts["checkpoint"]),
+        "--evaluate",
+        "--device",
+        "cpu",
+        "--rows",
+        "40",
+        "--output",
+        str(output),
+        "--detection-repeats",
+        "1",
+    ]
     monkeypatch.setattr(sys, "argv", command)
     sample.main()
     report = json.loads(output.with_suffix(".eval.json").read_text())
-    assert report["overview"]["sampler"] == "flow"
+    assert report["overview"]["sampler"] == "matching"
     assert report["overview"]["reference"]["status"] == "checkpoint_test"
     assert report["utility"]["test_rows"] == 10
     assert report["utility"]["real_train_rows"] == 80

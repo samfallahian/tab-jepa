@@ -21,8 +21,6 @@ off a TTY, and ``TABJEPA_PLAIN=1`` forces the log-file rendering on a terminal.
 
 from __future__ import annotations
 
-import contextlib
-import contextvars
 import json
 import math
 import os
@@ -30,7 +28,7 @@ import shutil
 import sys
 import textwrap
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
@@ -89,12 +87,38 @@ def _unicode() -> bool:
 
 def _glyphs() -> dict[str, str]:
     if _unicode():
-        return {"rule": "━", "thin": "─", "dot": "·", "best": "★", "ok": "✓",
-                "warn": "!", "event": "↳", "fill": "━", "empty": "━", "head": "╸",
-                "dash": "—", "sep": "│", "arrow": "←", "ellipsis": "…"}
-    return {"rule": "=", "thin": "-", "dot": "|", "best": "*", "ok": "ok", "warn": "!",
-            "event": "->", "fill": "#", "empty": "-", "head": ">", "dash": "-", "sep": "|",
-            "arrow": "<-", "ellipsis": "..."}
+        return {
+            "rule": "━",
+            "thin": "─",
+            "dot": "·",
+            "best": "★",
+            "ok": "✓",
+            "warn": "!",
+            "event": "↳",
+            "fill": "━",
+            "empty": "━",
+            "head": "╸",
+            "dash": "—",
+            "sep": "│",
+            "arrow": "←",
+            "ellipsis": "…",
+        }
+    return {
+        "rule": "=",
+        "thin": "-",
+        "dot": "|",
+        "best": "*",
+        "ok": "ok",
+        "warn": "!",
+        "event": "->",
+        "fill": "#",
+        "empty": "-",
+        "head": ">",
+        "dash": "-",
+        "sep": "|",
+        "arrow": "<-",
+        "ellipsis": "...",
+    }
 
 
 def glyph(name: str) -> str:
@@ -111,8 +135,18 @@ def width() -> int:
     return max(60, min(160, shutil.get_terminal_size((100, 24)).columns))
 
 
-_CODES = {"bold": "1", "dim": "2", "italic": "3", "red": "31", "green": "32",
-          "yellow": "33", "blue": "34", "magenta": "35", "cyan": "36", "gray": "90"}
+_CODES = {
+    "bold": "1",
+    "dim": "2",
+    "italic": "3",
+    "red": "31",
+    "green": "32",
+    "yellow": "33",
+    "blue": "34",
+    "magenta": "35",
+    "cyan": "36",
+    "gray": "90",
+}
 
 
 def paint(text: str, *styles: str) -> str:
@@ -244,8 +278,12 @@ def subheader(title: str) -> None:
     glyph = _glyphs()
     plain = f"{glyph['thin'] * 2} {title} "
     fill = max(3, min(width(), 72) - len(plain))
-    _write(paint(f"{glyph['thin'] * 2} ", "dim") + paint(title, "bold")
-           + " " + paint(glyph["thin"] * fill, "dim"))
+    _write(
+        paint(f"{glyph['thin'] * 2} ", "dim")
+        + paint(title, "bold")
+        + " "
+        + paint(glyph["thin"] * fill, "dim")
+    )
 
 
 def fields(items: Iterable[tuple[str, object]] | Mapping[str, object], indent: int = 2) -> None:
@@ -261,14 +299,16 @@ def fields(items: Iterable[tuple[str, object]] | Mapping[str, object], indent: i
         _write(f"{pad}{paint(key.ljust(key_width), 'dim')}  {value}")
 
 
-def _wrapped(indent: int, marker: str, message: str, *styles: str,
-             marker_styles: tuple[str, ...] = ()) -> None:
+def _wrapped(
+    indent: int, marker: str, message: str, *styles: str, marker_styles: tuple[str, ...] = ()
+) -> None:
     """Write ``marker message`` wrapped to the line width, continuation lines aligned."""
 
     lead = " " * indent
     hang = " " * (indent + len(marker) + 1)
-    lines = textwrap.wrap(message, max(30, width() - len(hang)),
-                          break_on_hyphens=False, break_long_words=False) or [""]
+    lines = textwrap.wrap(
+        message, max(30, width() - len(hang)), break_on_hyphens=False, break_long_words=False
+    ) or [""]
     marker_text = paint(marker, *(marker_styles or styles))
     _write(f"{lead}{marker_text} {paint(lines[0], *styles)}")
     for rest in lines[1:]:
@@ -298,7 +338,8 @@ def warning(message: str) -> None:
 
 
 def metric_block(
-    groups: Sequence[tuple[str, Mapping[str, object]]], indent: int = 4,
+    groups: Sequence[tuple[str, Mapping[str, object]]],
+    indent: int = 4,
 ) -> None:
     """Every metric of a few named groups, wrapped into aligned cells.
 
@@ -320,7 +361,7 @@ def metric_block(
     pad = " " * indent
     for label, cells in cells_by_group:
         for start in range(0, len(cells), per_line):
-            chunk = "".join(cell.ljust(cell_width) for cell in cells[start:start + per_line])
+            chunk = "".join(cell.ljust(cell_width) for cell in cells[start : start + per_line])
             prefix = label.ljust(label_width) if start == 0 else " " * label_width
             _write(f"{pad}{paint(prefix, 'cyan')}  {paint(chunk.rstrip(), 'dim')}")
 
@@ -388,9 +429,15 @@ class Progress:
             self.postfix.update(postfix)
         self.redraw()
 
-    def update(self, *, completed: int | None = None, total: int | None = None,
-               label: str | None = None, status: str | None = None,
-               **postfix: object) -> None:
+    def update(
+        self,
+        *,
+        completed: int | None = None,
+        total: int | None = None,
+        label: str | None = None,
+        status: str | None = None,
+        **postfix: object,
+    ) -> None:
         if completed is not None:
             self.completed = completed
         if total is not None:
@@ -445,9 +492,13 @@ class Progress:
             self._last_plain = now
             rate, eta = self._rate_eta()
             pct = 100.0 * self.completed / self.total if self.total else 100.0
-            parts = [f"  {self.label}", f"{self.completed:,}/{self.total:,} {self.unit}",
-                     f"({pct:.0f}%)", f"{rate:.1f} {self.unit}/s",
-                     f"elapsed {duration(self.elapsed)}"]
+            parts = [
+                f"  {self.label}",
+                f"{self.completed:,}/{self.total:,} {self.unit}",
+                f"({pct:.0f}%)",
+                f"{rate:.1f} {self.unit}/s",
+                f"elapsed {duration(self.elapsed)}",
+            ]
             if math.isfinite(eta) and self.completed < self.total:
                 parts.append(f"eta {duration(eta)}")
             if self.status:
@@ -466,52 +517,28 @@ class Progress:
         filled = int(fraction * bar_width)
         head = glyph["head"] if 0 < filled < bar_width else ""
         empty = bar_width - filled - len(head)
-        bar = (paint(glyph["fill"] * filled + head, "magenta")
-               + paint(glyph["empty"] * max(0, empty), "gray"))
+        bar = paint(glyph["fill"] * filled + head, "magenta") + paint(
+            glyph["empty"] * max(0, empty), "gray"
+        )
         rate, eta = self._rate_eta()
         counts = f"{self.completed:,}/{self.total:,} {self.unit}"
         timing = f"{duration(self.elapsed)}"
         if self.completed < self.total and math.isfinite(eta):
             timing += f" < {duration(eta)}"
-        speed = f"{rate:.1f} {self.unit}/s" if rate >= 1 or rate == 0 else f"{1 / rate:.1f}s/{self.unit}"
+        speed = (
+            f"{rate:.1f} {self.unit}/s"
+            if rate >= 1 or rate == 0
+            else f"{1 / rate:.1f}s/{self.unit}"
+        )
         tail = self.status or self._postfix_text()
         plain = f"  {self.label}  {'x' * bar_width}  {counts}  {speed}  {timing}  "
         room = width() - 1 - len(plain)
         tail = _truncate(tail, room) if room > 4 else ""
-        return (f"  {paint(self.label, 'bold')}  {bar}  {counts}  "
-                f"{paint(speed, 'dim')}  {paint(timing, 'cyan')}  "
-                + (paint(tail, "yellow") if self.status else paint(tail, "dim")))
-
-
-# ---------------------------------------------------------------------------
-# Hook for per-step progress deep inside the sampler
-# ---------------------------------------------------------------------------
-
-_STEP_HOOK: contextvars.ContextVar[Callable[[Any], None] | None] = contextvars.ContextVar(
-    "tabjepa_step_hook", default=None
-)
-
-
-def step_hook() -> Callable[[Any], None] | None:
-    """The callback the flow integrator should call after each step, if any.
-
-    A context variable rather than a parameter: the integrator sits four calls below
-    ``synthesize`` (``sample_conditional`` -> ``_sample_once`` -> ``flow.sample``), and
-    threading a callback through every signature would change the model API for the
-    sake of a progress bar. Outside :func:`steps_reporting_to` this returns ``None`` and
-    the integrator does no extra work -- training-time validation sampling stays silent.
-    """
-
-    return _STEP_HOOK.get()
-
-
-@contextlib.contextmanager
-def steps_reporting_to(callback: Callable[[Any], None]) -> Iterator[None]:
-    token = _STEP_HOOK.set(callback)
-    try:
-        yield
-    finally:
-        _STEP_HOOK.reset(token)
+        return (
+            f"  {paint(self.label, 'bold')}  {bar}  {counts}  "
+            f"{paint(speed, 'dim')}  {paint(timing, 'cyan')}  "
+            + (paint(tail, "yellow") if self.status else paint(tail, "dim"))
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -564,9 +591,17 @@ class EpochTable:
         glyph = _glyphs()
         cells = [c.label.rjust(c.width) for c in self.FIXED]
         stage = [c.label.rjust(c.width) for c in self.columns]
-        tail = [c.label.rjust(c.width) if c.label != "best" else c.label.ljust(c.width)
-                for c in self.TAIL]
-        text = " ".join(cells) + f" {glyph['sep']} " + " ".join(stage) + f" {glyph['sep']} " + " ".join(tail)
+        tail = [
+            c.label.rjust(c.width) if c.label != "best" else c.label.ljust(c.width)
+            for c in self.TAIL
+        ]
+        text = (
+            " ".join(cells)
+            + f" {glyph['sep']} "
+            + " ".join(stage)
+            + f" {glyph['sep']} "
+            + " ".join(tail)
+        )
         _write(paint("  " + text.rstrip(), "bold"))
         _write(paint("  " + glyph["thin"] * len(text.rstrip()), "dim"))
 
@@ -587,7 +622,8 @@ class EpochTable:
         glyph = _glyphs()
         epoch_text = f"{epoch}/{self.epochs}".rjust(self.FIXED[0].width)
         time_text = (duration(seconds) if seconds is not None else glyph["dash"]).rjust(
-            self.FIXED[1].width)
+            self.FIXED[1].width
+        )
         lr_text = number(lr, "lr").rjust(self.FIXED[2].width)
         stage = []
         for column in self.columns:
@@ -602,9 +638,18 @@ class EpochTable:
             best_cell = paint(f"({best_epoch})", "dim")
             score_cell = score_text
         text = (
-            "  " + paint(epoch_text, "bold") + " " + paint(time_text, "dim") + " "
-            + paint(lr_text, "dim") + f" {paint(glyph['sep'], 'dim')} " + " ".join(stage)
-            + f" {paint(glyph['sep'], 'dim')} " + score_cell + " " + best_cell
+            "  "
+            + paint(epoch_text, "bold")
+            + " "
+            + paint(time_text, "dim")
+            + " "
+            + paint(lr_text, "dim")
+            + f" {paint(glyph['sep'], 'dim')} "
+            + " ".join(stage)
+            + f" {paint(glyph['sep'], 'dim')} "
+            + score_cell
+            + " "
+            + best_cell
         )
         _write(text.rstrip())
 

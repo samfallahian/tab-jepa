@@ -64,17 +64,8 @@ def resolve_device(requested: str | None = "auto") -> torch.device:
 def configure_matmul_precision(precision: str | None) -> str:
     """Set float32 matmul precision, returning what was applied.
 
-    ``highest`` is PyTorch's default and keeps true fp32 matmuls. ``high`` enables
-    TF32 on Ampere and later, which is where most of the speed on an H200 is: the
-    model is small (11M parameters over ~30 tokens per row), so a training step is
-    dominated by kernel-launch and Python overhead rather than arithmetic, and the
-    arithmetic that remains runs at fp32 rates by default. Measured on run
-    20260917: 46 ms per step for a batch of 256 on an H200, against roughly 17 ms of
-    ideal fp32 work and 3 ms of ideal TF32 work.
-
-    This is deliberately **not** enabled by default. It changes numerics, so a run
-    with it on is not bit-comparable with the existing run chain, and that is a
-    decision for whoever is comparing runs rather than a default.
+    The default keeps full float32 precision. Higher-throughput settings can
+    change the learned weights and which donors fall inside a neighborhood.
     """
 
     allowed = {"highest", "high", "medium"}
@@ -150,19 +141,6 @@ def random_uniform(
 
     draw_device = device if generator is None else generator.device
     drawn = torch.rand(shape, device=draw_device, dtype=dtype, generator=generator)
-    return drawn.to(device)
-
-
-def random_normal(
-    shape: tuple[int, ...],
-    device: torch.device,
-    generator: torch.Generator | None = None,
-    dtype: torch.dtype = torch.float32,
-) -> torch.Tensor:
-    """Standard normal draw that honours an explicit generator on any backend."""
-
-    draw_device = device if generator is None else generator.device
-    drawn = torch.randn(shape, device=draw_device, dtype=dtype, generator=generator)
     return drawn.to(device)
 
 

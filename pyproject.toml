@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "tabjepa"
 version = "0.1.0"
-description = "JEPA-guided residual flow generation for heterogeneous tabular data"
+description = "JEPA predictive matching for heterogeneous tabular data"
 readme = "README.md"
 requires-python = ">=3.10,<3.14"
 license = {text = "MIT"}
@@ -38,6 +38,7 @@ packages = ["src/tabjepa"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+pythonpath = [".", "src"]
 addopts = "-q"
 
 [tool.ruff]

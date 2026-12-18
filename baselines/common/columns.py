@@ -12,14 +12,14 @@ from ._paths import ensure_tabjepa_importable
 
 ensure_tabjepa_importable()
 
-from tabjepa.schema import DatasetSchema, FeatureKind, FeatureRole, FeatureSpec  # noqa: E402
+from tabjepa.schema import DatasetSchema, FeatureKind, FeatureRole, FeatureSpec
 
 # TabJEPA models these as softmax heads over a vocabulary; every baseline should treat
 # them as unordered discrete columns. `ordinal` is included deliberately: none of the
 # three baselines has an ordinal-aware encoder, so declaring an ordinal column as
 # numeric would invent a metric on labels that have none.
 DISCRETE_KINDS = {FeatureKind.CATEGORICAL, FeatureKind.BOOLEAN, FeatureKind.ORDINAL}
-NUMERIC_KINDS = {FeatureKind.CONTINUOUS, FeatureKind.COUNT}
+NUMERIC_KINDS = {FeatureKind.CONTINUOUS, FeatureKind.COUNT, FeatureKind.DATE}
 
 
 def modeled_features(schema: DatasetSchema) -> list[FeatureSpec]:
@@ -109,6 +109,7 @@ def declared_categories(schema: DatasetSchema) -> dict[str, list[str]]:
 MOSTLYAI_ENCODING = {
     FeatureKind.CONTINUOUS: "TABULAR_NUMERIC_AUTO",
     FeatureKind.COUNT: "TABULAR_NUMERIC_AUTO",
+    FeatureKind.DATE: "TABULAR_NUMERIC_AUTO",
     FeatureKind.CATEGORICAL: "TABULAR_CATEGORICAL",
     FeatureKind.BOOLEAN: "TABULAR_CATEGORICAL",
     FeatureKind.ORDINAL: "TABULAR_CATEGORICAL",
@@ -117,8 +118,7 @@ MOSTLYAI_ENCODING = {
 
 def mostlyai_columns(schema: DatasetSchema) -> list[dict[str, str]]:
     return [
-        {"name": f.name, "model_encoding_type": MOSTLYAI_ENCODING[f.kind]}
-        for f in schema.features
+        {"name": f.name, "model_encoding_type": MOSTLYAI_ENCODING[f.kind]} for f in schema.features
     ]
 
 

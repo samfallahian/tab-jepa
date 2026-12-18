@@ -52,6 +52,7 @@ import pandas as pd
 
 from baselines.common import columns as cols
 from baselines.common import nulls
+from baselines.common._paths import OUTPUT_ROOT
 from baselines.common.datasets import load_dataset, verify_against_holdout
 
 CONFIG_DIR = Path(__file__).resolve().parent / "configs"
@@ -63,9 +64,7 @@ CATEGORICAL_MISSING_TOKEN = "?"
 def load_config(name: str) -> dict:
     path = CONFIG_DIR / f"{name}.json"
     if not path.is_file():
-        raise SystemExit(
-            f"No config at {path}. Generate it with: python -m baselines.make_inputs"
-        )
+        raise SystemExit(f"No config at {path}. Generate it with: python -m baselines.make_inputs")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -96,9 +95,7 @@ def build_frame(dataset_name: str) -> tuple[pd.DataFrame, nulls.NullEncoding, di
         if column in discrete:
             series = prepared[column]
             prepared[column] = (
-                series.astype(object)
-                .where(series.notna(), CATEGORICAL_MISSING_TOKEN)
-                .astype(str)
+                series.astype(object).where(series.notna(), CATEGORICAL_MISSING_TOKEN).astype(str)
             )
 
     residual = {
@@ -139,13 +136,11 @@ def prepare(dataset_name: str, tabsyn_root: Path, force: bool) -> None:
 
     info_source = INFO_DIR / f"{dataset_name}.json"
     if not info_source.is_file():
-        raise SystemExit(
-            f"No Info JSON at {info_source}. Run `python -m baselines.make_inputs`."
-        )
+        raise SystemExit(f"No Info JSON at {info_source}. Run `python -m baselines.make_inputs`.")
     shutil.copyfile(info_source, info_dir / f"{dataset_name}.json")
 
     # Record the encoding next to our outputs so sampling can invert it later.
-    state_dir = Path(__file__).resolve().parents[1] / "output" / "tabsyn"
+    state_dir = OUTPUT_ROOT / "tabsyn"
     state_dir.mkdir(parents=True, exist_ok=True)
     (state_dir / f"{dataset_name}.prep.json").write_text(
         json.dumps(
@@ -153,7 +148,7 @@ def prepare(dataset_name: str, tabsyn_root: Path, force: bool) -> None:
                 "dataset": dataset_name,
                 "tabsyn_root": str(tabsyn_root),
                 "csv": str(csv_path),
-                "rows": int(len(prepared)),
+                "rows": len(prepared),
                 "columns": list(prepared.columns),
                 "null_encoding": encoding.to_dict(),
                 "categorical_missing_token": CATEGORICAL_MISSING_TOKEN,
@@ -173,8 +168,10 @@ def prepare(dataset_name: str, tabsyn_root: Path, force: bool) -> None:
         f"[tabsyn] {dataset_name}: wrote {len(prepared):,} rows x "
         f"{len(prepared.columns)} columns -> {csv_path}"
     )
-    print(f"[tabsyn] {dataset_name}: task_type={info['task_type']} "
-          f"num={len(info['num_col_idx'])} cat={n_cat} target={info['target_col_idx']}")
+    print(
+        f"[tabsyn] {dataset_name}: task_type={info['task_type']} "
+        f"num={len(info['num_col_idx'])} cat={n_cat} target={info['target_col_idx']}"
+    )
     if encoding.columns:
         print(f"[tabsyn] {dataset_name}: null-encoded numeric columns {encoding.columns}")
     if n_cat == 0:

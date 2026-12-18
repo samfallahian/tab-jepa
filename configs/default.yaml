@@ -13,16 +13,10 @@ model:
   zero_inflated_likelihood: legacy
   numeric_likelihood_bins: quantile
   numeric_boundary: reflect
-  flow_normalize_residuals: true
-  flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
-  flow_solver: heun
   embedding_dim: 192
   context_layers: 6
   predictor_layers: 3
-  flow_layers: 6
-  # Small tables: 0.1 (see header).
-  flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4
   dropout: 0.1
@@ -32,31 +26,19 @@ model:
   separate_decoder_heads: false
   independent_transformer_init: true
 masking:
-  all_mask_probability: 0.3
-  single_target_probability: 0.1
+  all_mask_probability: 0.05
+  single_target_probability: 0.15
   group_mask_probability: 0.1
   rare_target_probability: 0.05
   minimum_random_mask_rate: 0.1
   maximum_random_mask_rate: 1.0
+  prefix_probability: 0.3
 training:
   seed: 42
-  flow_ema_decay: 0.999
-  # Use sample quality from 100 validation rows onward and loss on smaller splits.
-  flow_selection: auto
-  # Small tables: both / best (see header).
-  flow_selection_candidates: ema
-  flow_checkpoint: final
-  flow_quality_interval: 10
-  flow_quality_patience: 6
   lr_schedule: plateau_anneal
-  # Epoch budgets are maxima. Each stage anneals and can finish early.
   representation_epochs: 160
   representation_anneal_epochs: 30
-  flow_epochs: 800
-  flow_anneal_epochs: 120
-  joint_epochs: 0
   learning_rate: 0.0003
-  joint_learning_rate: 0.00003
   weight_decay: 0.01
   gradient_clip_norm: 1.0
   warmup_fraction: 0.03
@@ -70,14 +52,11 @@ training:
   lambda_decode_categorical: 1.0
   lambda_missing: 0.5
   lambda_constraint: 0.0
-  lambda_flow: 1.0
-  association_rows: 2000
-  association_flow_steps: 128
-  association_refinement_rounds: 2
-  lambda_association: 0.0
-sampling:
-  flow_steps: 128
-  refinement_rounds: 2
+matching:
+  minimum_group_size: 12
+  neighbors: 12
+  max_extra_batches: 10
+  key_cache_mb: 256
 output:
   directory: null
   checkpoint_name: checkpoint.pt

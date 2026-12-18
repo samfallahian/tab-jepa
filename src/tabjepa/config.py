@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 from copy import deepcopy
 from pathlib import Path
@@ -55,15 +56,13 @@ def project_path(value: str | Path, config: dict[str, Any] | None = None) -> Pat
 def run_input_path(recorded: str | Path, run: Path) -> Path:
     """Rebase an archived repo-owned input when a benchmark moved machines."""
     path = Path(recorded).expanduser()
-    manifest = run / "run.env"
+    manifest = run / "run.json"
     if manifest.is_file() and path.is_absolute():
-        for line in manifest.read_text().splitlines():
-            if line.startswith("repo_root="):
-                root = Path(line.partition("=")[2])
-                if path.is_relative_to(root):
-                    local = Path.cwd() / path.relative_to(root)
-                    if local.is_file():
-                        return local
+        root = Path(json.loads(manifest.read_text())["repo_root"])
+        if path.is_relative_to(root):
+            local = Path(__file__).resolve().parents[2] / path.relative_to(root)
+            if local.is_file():
+                return local
     return path.resolve()
 
 
@@ -82,10 +81,13 @@ def dataset_config(
 
     metadata = load_metadata(metadata_path)
     name = re.sub(r"[^\w.-]+", "-", metadata.schema.name).strip(".-") or "dataset"
+    from tabjepa.matching import matching_blocks
+
+    config["matching"]["blocks"] = [list(b) for b in matching_blocks(metadata.schema)]
     config["data"]["csv_path"] = str(project_path(csv_path))
     config["data"]["metadata_path"] = str(metadata.source_path)
     if output_directory is None:
-        output_directory = Path("artifacts") / name
+        output_directory = Path("artifacts") / "models" / name
     config["output"]["directory"] = str(project_path(output_directory))
     return config, name
 
@@ -96,7 +98,8 @@ def main() -> None:
     parser.add_argument("--metadata-path", required=True, help="Path to the dataset metadata YAML")
     parser.add_argument("--output", help="Config file to create (default: configs/<dataset>.yaml)")
     parser.add_argument(
-        "--output-directory", help="Training artifact directory (default: artifacts/<dataset>)"
+        "--output-directory",
+        help="Training artifact directory (default: artifacts/models/<dataset>)",
     )
     args = parser.parse_args()
     try:

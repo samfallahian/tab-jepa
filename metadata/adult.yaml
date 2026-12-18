@@ -3,7 +3,7 @@ metadata_version: 1
 dataset:
   name: adult
   version: "1.0"
-  description: Census-income classification data used as the first TabJEPA-Flow example.
+  description: Census income records with a deterministic education code and a binary income target.
   source: https://archive.ics.uci.edu/dataset/2/adult
   license: CC BY 4.0
   citation: Becker, B. and Kohavi, R. (1996). Adult. UCI Machine Learning Repository.
@@ -77,8 +77,6 @@ columns:
       - Masters
       - Prof-school
       - Doctorate
-    # `employment` added 2026-08-16: education-num x occupation is one of the
-    # strongest real associations (0.590) and synthetic data retained only 0.272.
     relationship_groups: [education, employment]
 
   - name: education-num
@@ -113,8 +111,6 @@ columns:
     type: categorical
     nullable: false
     transform: vocabulary
-    # `demographics` added 2026-08-16: relationship x sex is the strongest real
-    # association in the table (0.650) and synthetic data retained only 0.427.
     relationship_groups: [household, demographics]
 
   - name: race
@@ -172,9 +168,6 @@ columns:
     missing_semantics: not_collected
     transform: vocabulary
     high_cardinality_threshold: 20000
-    # `demographics` added 2026-08-16: race x native-country was the single worst
-    # association collapse in the run, 0.409 real down to 0.015 synthetic -- the
-    # two columns were being generated almost independently.
     relationship_groups: [geography, demographics]
 
   - name: income

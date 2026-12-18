@@ -39,9 +39,22 @@ def canonical_key(value: object) -> str:
     dataset may legitimately separate.
     """
 
+    if isinstance(value, (bool, np.bool_)):
+        return str(value)
+    if isinstance(value, (int, float, np.integer, np.floating)) and pd.notna(value):
+        return str(int(value)) if float(value).is_integer() else repr(float(value))
     if value is None or value is pd.NA:
         return ""
-    number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
+    if isinstance(value, str):
+        text = value.strip()
+        if "_" in text:
+            return text
+        try:
+            number = float(text)
+        except ValueError:
+            return text
+    else:
+        number = pd.to_numeric(pd.Series([value]), errors="coerce").iloc[0]
     if pd.notna(number):
         as_float = float(number)
         return str(int(as_float)) if as_float.is_integer() else repr(as_float)
@@ -68,5 +81,5 @@ def values_equal(left: pd.Series, right: pd.Series) -> pd.Series:
     )
     left_text = left.map(canonical_key)
     right_text = right.map(canonical_key)
-    text_equal = ~both_numeric & (left_text == right_text)
+    text_equal = ~both_numeric & (left_text == right_text) & (left.isna() == right.isna())
     return numeric_equal | text_equal

@@ -15,16 +15,7 @@ dataset:
     (2019), Real-time prediction of online shoppers' purchasing intention using
     multilayer perceptron and LSTM recurrent neural networks, Neural Computing and
     Applications 31(10), 6893-6908.
-  notes: >-
-    No missing values anywhere in this table and no sentinel tokens, so every column
-    is non-nullable. What makes it a useful benchmark instead is the density of exact
-    zeros -- six columns are between 45% and 80% zero -- which is what the
-    zero-inflated head exists for, and the four anonymised integer code columns
-    (OperatingSystems, Browser, Region, TrafficType) that look numeric but are not.
-    The table also carries 125 exact duplicate sessions, which is 1.0% of rows and
-    right at the `tabjepa-evaluate --real` overlap guard; they are left in place
-    because duplicate sessions are plausible in clickstream data, unlike the
-    duplicated patients in heart_disease.
+  notes: The four anonymized technology, region and traffic codes are categorical. Inspect purchase utility and the PageValues association with Revenue alongside aggregate fidelity.
 
 csv:
   header: true
@@ -247,10 +238,26 @@ columns:
     # 15.5% positive, so this is a moderately imbalanced label.
     relationship_groups: [outcome]
 
-# The near-dependency worth knowing about is not declarable: a zero page count should
-# imply a zero duration, and the reverse implication holds exactly, but 135
-# Administrative / 226 Informational / 717 ProductRelated rows have a positive count
-# with a zero duration. The engine supports `derived_mapping` and
-# `conditional_missing` only, and neither expresses "both are zero together", so this
-# stays an evaluation check rather than a constraint.
-constraints: []
+# A positive count can have zero duration. Only enforce the forward implication.
+constraints:
+  - name: no_administrative_pages_zero_duration
+    type: derived_mapping
+    severity: hard
+    enforcement: repair
+    source: Administrative
+    target: Administrative_Duration
+    mapping: {0: 0}
+  - name: no_informational_pages_zero_duration
+    type: derived_mapping
+    severity: hard
+    enforcement: repair
+    source: Informational
+    target: Informational_Duration
+    mapping: {0: 0}
+  - name: no_productrelated_pages_zero_duration
+    type: derived_mapping
+    severity: hard
+    enforcement: repair
+    source: ProductRelated
+    target: ProductRelated_Duration
+    mapping: {0: 0}

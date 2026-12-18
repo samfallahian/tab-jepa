@@ -11,16 +11,7 @@ dataset:
   citation: >-
     Janosi, A., Steinbrunn, W., Pfisterer, M. and Detrano, R. (1989). Heart Disease.
     UCI Machine Learning Repository.
-  notes: >-
-    Points at data/heart_disease_cleveland.csv, the 302 distinct rows of the widely
-    redistributed 1,025-row Kaggle file. That file is an oversampled copy of Cleveland:
-    723 of its rows are exact duplicates, so a random split puts identical patients on
-    both sides of it and every held-out number -- detection AUC, privacy, utility --
-    becomes meaningless. `tabjepa-evaluate --real` refuses it outright at its 1%
-    train/test overlap guard. Deduplicating recovers the 302 rows that correspond to
-    the original 303-row Cleveland table (one of which is itself a duplicate pair).
-    At 302 rows this is by far the smallest table of the six and should be read as a
-    low-data stress test, not as a fidelity benchmark.
+  notes: The 302 distinct rows in heart_disease_cleveland.csv avoid repeated patient rows across splits. The test split has only 45 rows. Report its size alongside utility.
   snapshot_date: "2026-09-03"
 
 csv:

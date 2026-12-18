@@ -13,6 +13,7 @@ from tabjepa.schema import DatasetSchema, ValueState
 
 @dataclass(frozen=True)
 class MaskingConfig:
+    prefix_probability: float = 0.0
     all_mask_probability: float = 0.10
     single_target_probability: float = 0.15
     group_mask_probability: float = 0.15
@@ -27,11 +28,25 @@ class MaskSampler:
         schema: DatasetSchema,
         config: MaskingConfig,
         preprocessor: TabularPreprocessor | None = None,
+        blocks: list[list[str]] | None = None,
     ):
         self.schema = schema
         self.config = config
         column_count = len(schema.features)
         self.column_count = column_count
+        blocks = blocks or [[name] for name in schema.column_names]
+        order = {name: i for i, block in enumerate(blocks) for name in block}
+        self.block_index = torch.tensor([order[name] for name in schema.column_names])
+        self.block_count = len(blocks)
+        probabilities = [
+            config.prefix_probability,
+            config.all_mask_probability,
+            config.single_target_probability,
+            config.group_mask_probability,
+            config.rare_target_probability,
+        ]
+        if min(probabilities) < 0 or sum(probabilities) > 1.0000001:
+            raise ValueError("Mask probabilities must be nonnegative and sum to at most 1")
         groups: dict[str, list[int]] = {}
         for index, feature in enumerate(schema.features):
             for group in feature.relationship_groups:
@@ -70,8 +85,7 @@ class MaskSampler:
         if preprocessor is None or not self.discrete_indices:
             return torch.zeros((0, 0))
         widths = [
-            preprocessor.cardinality(schema.features[index].name)
-            for index in self.discrete_indices
+            preprocessor.cardinality(schema.features[index].name) for index in self.discrete_indices
         ]
         rarity = torch.zeros((len(self.discrete_indices), max(widths)))
         for row, index in enumerate(self.discrete_indices):
@@ -83,9 +97,7 @@ class MaskSampler:
                 rarity[row, offset + TabularPreprocessor.CATEGORY_OFFSET] = 1.0 - frequency
         return rarity
 
-    def _lookups(
-        self, device: torch.device
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    def _lookups(self, device: torch.device) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         cached = self._cache.get(device)
         if cached is None:
             cached = (
@@ -122,9 +134,7 @@ class MaskSampler:
             return torch.rand(*shape, device=device, generator=generator)
 
         def random_columns() -> torch.Tensor:
-            indices = torch.randint(
-                column_count, (batch_size,), device=device, generator=generator
-            )
+            indices = torch.randint(column_count, (batch_size,), device=device, generator=generator)
             return F.one_hot(indices, column_count).bool()
 
         config = self.config
@@ -171,26 +181,29 @@ class MaskSampler:
                 # No fitted frequencies available: fall back to id magnitude, which is
                 # rarity-ordered only for learned vocabularies.
                 score = candidate_values
-            # Ties are broken toward the lowest column index. ``argmax`` gives no
-            # tie-breaking guarantee on CUDA, and this branch is the one place a
-            # single ambiguous comparison changes the *mask*, and therefore every
-            # loss, gradient and selected epoch downstream. Ties are common here:
-            # missing and unknown ids all score zero, and two columns can easily
-            # share a category frequency. With one discrete column argmax is
-            # trivially deterministic, which is exactly why magic_gamma and
-            # california_housing reproduced bit-for-bit across two runs at seed 42
-            # while bank_marketing (10 discrete columns) moved 9.1 points of
-            # association retention. Subtracting a monotone penalty smaller than any
-            # frequency difference that matters makes the choice reproducible.
-            tiebreak = torch.arange(
-                score.shape[1], device=device, dtype=score.dtype
-            ) * torch.finfo(score.dtype).eps * 8.0
+            # Prefer lower column indices for ties between rare categories.
+            tiebreak = (
+                torch.arange(score.shape[1], device=device, dtype=score.dtype)
+                * torch.finfo(score.dtype).eps
+                * 8.0
+            )
             rarest = discrete_columns[(score - tiebreak).argmax(dim=1)]
             result = torch.where(
                 use_rare.unsqueeze(1), F.one_hot(rarest, column_count).bool(), result
             )
         result = result | use_all.unsqueeze(1)
 
+        if config.prefix_probability:
+            # Hide a whole suffix. A companion can never reveal the next block.
+            start = torch.randint(
+                min(1, self.block_count - 1),
+                self.block_count,
+                (batch_size, 1),
+                device=device,
+                generator=generator,
+            )
+            suffix = self.block_index.to(device)[None, :] >= start
+            result = torch.where((mode >= 1 - config.prefix_probability)[:, None], suffix, result)
         empty = ~result.any(dim=1)
         return torch.where(empty.unsqueeze(1), random_columns(), result)
 

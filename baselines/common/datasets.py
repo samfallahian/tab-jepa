@@ -1,27 +1,13 @@
-"""The dataset registry and the exact train/validation/test split TabJEPA-Flow uses.
-
-Every baseline must see the same rows as TabJEPA-Flow did, or nothing downstream is
-comparable. Two ways to achieve that were available: read the split back out of a
-trained checkpoint, or recompute it. Recomputing wins -- it removes the ordering
-dependency (you can prepare baseline inputs before TabJEPA has ever been run) and it
-cannot go stale. It is safe because the split is a pure function of the row count,
-the two fractions and the seed: ``np.random.default_rng(seed).permutation(rows)``.
-
-``split_indices`` below is a line-for-line reimplementation of
-``tabjepa.train._split_indices`` (src/tabjepa/train.py:38). ``verify_against_holdout``
-proves the reimplementation is right by comparing the recomputed test split with the
-``holdout.csv`` an actual training run wrote, and every runner calls it when that file
-is present. If TabJEPA's splitting ever changes, that check fails loudly instead of
-silently producing an unfair comparison.
-"""
+"""Share benchmark budgets, training positions and held-out rows with TabJEPA."""
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
-import numpy as np
 import pandas as pd
+import torch
 import yaml
 
 # The baselines import the project's own metadata loader so that the frame they train
@@ -32,22 +18,19 @@ from ._paths import BASELINES_ROOT, REPO_ROOT, ensure_tabjepa_importable  # noqa
 
 ensure_tabjepa_importable()
 
-from tabjepa.data.csv_loader import load_csv_dataset  # noqa: E402
-from tabjepa.data.metadata import DatasetMetadata, load_metadata  # noqa: E402
-from tabjepa.schema import DatasetSchema  # noqa: E402
+from tabjepa.benchmarks import ROWS
+from tabjepa.checkpoint import verified_source
+from tabjepa.config import run_input_path
+from tabjepa.data.csv_loader import load_csv_dataset
+from tabjepa.data.dates import numeric_values
+from tabjepa.data.metadata import DatasetMetadata, load_metadata
+from tabjepa.evaluate import read_modeled_csv
+from tabjepa.evaluation import _normalize_frame
+from tabjepa.schema import DatasetSchema
+from tabjepa.train import _limit
+from tabjepa.train import _split_indices as split_indices
 
-# name -> the TabJEPA config it mirrors, and how many rows to generate.
-#
-# Match the runner's generation budgets, including opt-in stress tests.
-DATASETS: dict[str, dict[str, object]] = {
-    "adult": {"config": "configs/adult.yaml", "rows": 5_000},
-    "california_housing": {"config": "configs/california_housing.yaml", "rows": 5_000},
-    "bank_marketing": {"config": "configs/bank_marketing.yaml", "rows": 5_000},
-    "heart_disease": {"config": "configs/heart_disease.yaml", "rows": 5_000},
-    "online_shoppers": {"config": "configs/online_shoppers.yaml", "rows": 5_000},
-    "magic_gamma": {"config": "configs/magic_gamma.yaml", "rows": 5_000},
-    "creditcard_fraud": {"config": "configs/creditcard_fraud.yaml", "rows": 50_000},
-}
+DATASETS = {name: {"config": f"configs/{name}.yaml", "rows": rows} for name, rows in ROWS.items()}
 
 
 @dataclass(frozen=True)
@@ -78,8 +61,13 @@ class Dataset:
 
     def splits(self) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
         """train, validation, test -- the same rows, in the same order, as training."""
-        frame = self.frame()
         config = _load_yaml(self.config_path)
+        if os.environ.get("TABJEPA_RUN"):
+            checkpoint = self.artifact_dir / config["output"]["checkpoint_name"]
+            split = torch.load(checkpoint, map_location="cpu", weights_only=True)["split"]
+            frame, indices = verified_source(split, self.csv_path, self.metadata)
+            return tuple(frame.iloc[part].reset_index(drop=True) for part in indices)
+        frame = self.frame()
         data = config["data"]
         validation_fraction = float(data["validation_fraction"])
         test_fraction = float(data.get("test_fraction", validation_fraction))
@@ -103,38 +91,11 @@ class Dataset:
         so a baseline that trained on them would have more data than TabJEPA had.
         Baselines needing their own validation data carve it out of this frame.
         """
-        return self.splits()[0]
-
-
-def split_indices(
-    rows: int,
-    validation_fraction: float,
-    test_fraction: float,
-    seed: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Reimplementation of ``tabjepa.train._split_indices`` (src/tabjepa/train.py:38).
-
-    Kept deliberately verbatim rather than tidied: the point is that a reader can diff
-    it against the original. The test block comes from the *front* of the permutation.
-    """
-
-    generator = np.random.default_rng(seed)
-    indices = generator.permutation(rows)
-    test_rows = max(1, int(rows * test_fraction))
-    validation_rows = max(1, int(rows * validation_fraction))
-    if test_rows + validation_rows >= rows:
-        raise ValueError(
-            f"validation_fraction + test_fraction leave no training rows for {rows} rows"
-        )
-    return (
-        indices[test_rows + validation_rows :],
-        indices[test_rows : test_rows + validation_rows],
-        indices[:test_rows],
-    )
-
-
-def _limit(indices: np.ndarray, maximum: object) -> np.ndarray:
-    return indices if maximum is None else indices[: int(maximum)]
+        frame = self.splits()[0]
+        for feature in self.schema.features:
+            if feature.is_date:
+                frame[feature.name] = numeric_values(frame[feature.name], feature)
+        return frame
 
 
 def _load_yaml(path: Path) -> dict:
@@ -147,90 +108,44 @@ def load_dataset(name: str) -> Dataset:
         raise KeyError(f"Unknown dataset {name!r}. Known: {', '.join(sorted(DATASETS))}")
     entry = DATASETS[name]
     config_path = REPO_ROOT / str(entry["config"])
+    run = os.environ.get("TABJEPA_RUN")
+    if run:
+        config_path = Path(run) / name / "config.yaml"
     if not config_path.is_file():
         raise FileNotFoundError(f"Config for {name!r} not found: {config_path}")
     config = _load_yaml(config_path)
     data = config["data"]
     output = config["output"]
     metadata_path = REPO_ROOT / str(data["metadata_path"])
+    csv_path = REPO_ROOT / data["csv_path"]
+    if run:
+        csv_path = run_input_path(csv_path, Path(run))
+        metadata_path = config_path.with_name("metadata.yaml")
     return Dataset(
         name=name,
         config_path=config_path,
-        csv_path=REPO_ROOT / str(data["csv_path"]),
+        csv_path=csv_path,
         metadata_path=metadata_path,
-        artifact_dir=REPO_ROOT / str(output["directory"]),
+        artifact_dir=config_path.parent if run else REPO_ROOT / str(output["directory"]),
         rows=int(entry["rows"]),
         seed=int(config.get("seed", 17)),
         metadata=load_metadata(metadata_path),
     )
 
 
-def read_reference_csv(path: Path, dataset: Dataset) -> pd.DataFrame:
-    """Read the standard, headered CSV written by training, independent of input dialect."""
-    options = dataset.metadata.csv
-    return pd.read_csv(
-        path,
-        na_values=list(set(options.null_values) | {""}),
-        keep_default_na=options.keep_default_na,
-    )
-
-
-def verify_against_holdout(dataset: Dataset, *, strict: bool = False) -> str:
-    """Check the recomputed test split against the holdout an actual run wrote.
-
-    Returns a human-readable status. Raises when ``strict`` and the two disagree --
-    that disagreement means the baselines and TabJEPA are not being scored on the same
-    rows, which invalidates every comparison, so it is worth failing over.
-    """
-
+def verify_against_holdout(dataset: Dataset) -> str:
+    """Require parity whenever a holdout is present."""
     path = dataset.holdout_path
-    if not path.is_file():
-        return (
-            f"holdout {path} not present yet -- split parity unverified "
-            "(train TabJEPA on this dataset first to enable the check)"
-        )
-    recomputed = dataset.splits()[2].reset_index(drop=True)
-    # Read holdout.csv with a plain parse, NOT load_csv_dataset. Training writes the
-    # already-loaded frame, so the file holds only the *modeled* columns -- and
-    # load_csv_dataset requires every declared input column, including ones with
-    # `role: ignore`. On creditcard_fraud, whose `Time` column is ignored, the strict
-    # loader rejects the very file training produced.
-    written = read_reference_csv(path, dataset).reset_index(drop=True)
-    schema_columns = list(dataset.schema.column_names)
-    absent = [c for c in schema_columns if c not in written.columns]
-    if absent:
-        message = f"split parity FAILED for {dataset.name}: {path.name} lacks columns {absent}"
-        if strict:
-            raise RuntimeError(message)
-        return message
-    written = written.loc[:, schema_columns]
-    recomputed = recomputed.loc[:, schema_columns]
-    if len(recomputed) != len(written):
-        message = (
-            f"split parity FAILED for {dataset.name}: recomputed test split has "
-            f"{len(recomputed)} rows, {path.name} has {len(written)}"
-        )
-        if strict:
-            raise RuntimeError(message)
-        return message
-    # Compare null-ness separately from values. A freshly loaded frame carries `pd.NA`
-    # in `string`-dtype columns while the same cell round-tripped through CSV comes
-    # back as `np.nan` in an object column, and `astype(str)` renders those as "<NA>"
-    # and "nan" -- which would flag every null-bearing row as a split mismatch. On
-    # Adult that was 221 of 3,256 rows (exactly its null-row count) and on
-    # bank_marketing 835 of 1,116 (exactly its 74.8% poutcome/pdays null rate).
-    left, right = recomputed.reset_index(drop=True), written.reset_index(drop=True)
-    left_na, right_na = left.isna(), right.isna()
-    differs = left_na != right_na
-    both_present = ~left_na & ~right_na
-    value_differs = both_present & (left.astype(str) != right.astype(str))
-    mismatches = int((differs | value_differs).any(axis=1).sum())
-    if mismatches:
-        message = (
-            f"split parity FAILED for {dataset.name}: {mismatches} of {len(left)} "
-            f"recomputed test rows differ from {path.name}"
-        )
-        if strict:
-            raise RuntimeError(message)
-        return message
-    return f"split parity OK for {dataset.name} ({len(left):,} test rows match {path.name})"
+    if not path.exists() and not os.environ.get("TABJEPA_RUN"):
+        return "Using configured split without archived holdout"
+    written = read_modeled_csv(str(path), dataset.metadata)
+    test = dataset.splits()[2]
+    pd.testing.assert_frame_equal(
+        _normalize_frame(test, dataset.schema, "test"),
+        _normalize_frame(written, dataset.schema, "holdout"),
+        check_dtype=False,
+        check_exact=False,
+        rtol=1e-14,
+        atol=1e-14,
+    )
+    return f"split parity OK for {dataset.name} ({len(test):,} test rows)"

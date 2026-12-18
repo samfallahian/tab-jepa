@@ -7,7 +7,7 @@ Run this after changing anything in `metadata/` or `configs/`:
 
 Everything it writes is derived from the TabJEPA metadata, so the column types,
 nullability, bounds and target of a baseline config can never disagree with what
-TabJEPA-Flow was trained on. Hand-editing the generated files is possible but will be
+TabJEPA was trained on. Hand-editing the generated files is possible but will be
 silently overwritten -- change `metadata/*.yaml` or the override table below instead.
 
 Outputs:
@@ -38,7 +38,7 @@ CTGAN_OVERRIDES: dict[str, dict] = {
     # 300 epochs is 300 steps. Smaller batches and far more epochs bring the step count
     # into the same range as the other datasets.
     "heart_disease": {"batch_size": 100, "epochs": 2000},
-    # 227,845 training rows is 455 steps/epoch at batch 500; 300 epochs would be 136k
+    # 227,847 training rows is 455 steps/epoch at batch 500; 300 epochs would be 136k
     # steps and days of wall clock. 1000/100 gives ~22.7k steps, comparable to Adult's
     # ~15.6k at the defaults.
     "creditcard_fraud": {"batch_size": 1000, "epochs": 100},

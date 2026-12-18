@@ -37,9 +37,7 @@ class MixtureLogisticHead(nn.Module):
     density cannot represent a point mass, while the encoded axis is full of them:
     the quantile transform maps every tied raw value to a single encoded point, so
     Adult's ``hours-per-week`` has 46.7% of its mass on one coordinate and
-    ``capital-gain`` has a top-coded spike at 99999. Every run reproduced only
-    ~27% of the 40-hour spike, invariant to training length and to the number of
-    flow steps.
+    ``capital-gain`` has a top-coded spike at 99999.
 
     The legacy objective integrates over a smoothing bin, PixelCNN++ style.
     That bin comes from the fitted quantile grid
@@ -84,28 +82,8 @@ class MixtureLogisticHead(nn.Module):
     ):
         """``boundary`` decides what happens to logistic mass outside ``[-1, 1]``.
 
-        ``truncate`` (the original behaviour) renormalizes the mixture inside the
-        range. That is the right thing to do for a *calibrated* component, but it is
-        one-sided when the component is *shifted*: a sharp component whose mean the
-        flow's per-cell error has pushed to 1.03 has essentially all of its truncated
-        mass within a scale or two of 1.0, whereas the shoulder value it came from was
-        at 0.97. Interior shifts are symmetric and average out; edge shifts pile up.
-        Run 20260917-193720 showed exactly this on every numeric column: 2-6x the real
-        mass in the outer 1/256 bins, 63-82% of the real mass in the shoulders, and a
-        gradient-boosted real-vs-synthetic detector at AUC 0.77-0.97 while the linear
-        one read ~0.53. A numpy replay of the mechanism -- uniform truth, component
-        mean = truth + N(0, sigma), sharp scale -- reproduces the measured ratios:
-        2.7x at sigma 0.04 (Adult's), 5.6x with shoulders at 0.77 at sigma 0.1
-        (creditcard's).
-
-        ``reflect`` folds the mass back instead: a component at 1.03 draws at ~0.97,
-        where it belongs. For a uniform marginal this is exact -- fold(U ⊛ noise) is U
-        again for any symmetric noise narrower than the range -- so the flow's per-cell
-        error cannot distort the encoded marginal at all, only its position. The
-        likelihood is changed to match (sum over the three preimages of a bin, divided by
-        the mass on ``[-3, 3]``), so training and sampling still agree exactly. A genuine
-        point mass at an edge (a top-coded maximum, a zero atom) is still representable:
-        a sharp component centred *on* the edge folds onto itself.
+        Truncation renormalizes inside the range. Reflection adds the probability
+        of both reflected bins and normalizes over the extended range.
         """
 
         super().__init__()
@@ -115,7 +93,9 @@ class MixtureLogisticHead(nn.Module):
         self.components = components
         self.zero_inflated = zero_inflated
         if zero_inflated_likelihood not in {"legacy", "mixture", "output_mixture"}:
-            raise ValueError("zero_inflated_likelihood must be 'legacy', 'mixture' or 'output_mixture'")
+            raise ValueError(
+                "zero_inflated_likelihood must be 'legacy', 'mixture' or 'output_mixture'"
+            )
         if zero_inflated and zero_inflated_likelihood == "output_mixture" and atom_interval is None:
             raise ValueError("output_mixture requires the fitted atom_interval")
         self.zero_inflated_likelihood = zero_inflated_likelihood
@@ -136,7 +116,8 @@ class MixtureLogisticHead(nn.Module):
         # ``bin_edges`` exactly as it was.
         run_lower, run_upper = (
             (torch.as_tensor(atom_runs[0]), torch.as_tensor(atom_runs[1]))
-            if atom_runs is not None else (torch.zeros(0), torch.zeros(0))
+            if atom_runs is not None
+            else (torch.zeros(0), torch.zeros(0))
         )
         self.register_buffer("atom_run_lower", run_lower.float().flatten(), persistent=False)
         self.register_buffer("atom_run_upper", run_upper.float().flatten(), persistent=False)
@@ -163,9 +144,9 @@ class MixtureLogisticHead(nn.Module):
         if self.output_bins is not None:
             return self.output_bins(target)
         knots = self.quantile_knots
-        upper_index = torch.searchsorted(
-            knots, target.detach().contiguous(), right=True
-        ).clamp(1, knots.numel() - 1)
+        upper_index = torch.searchsorted(knots, target.detach().contiguous(), right=True).clamp(
+            1, knots.numel() - 1
+        )
         # ``target`` sits in ``[knots[upper_index - 1], knots[upper_index])``. When it
         # sits exactly on the lower knot -- every tied value does -- the knot below it
         # is one further back.
@@ -208,7 +189,9 @@ class MixtureLogisticHead(nn.Module):
 
     @staticmethod
     def _log_sigmoid_difference(
-        upper: torch.Tensor, lower: torch.Tensor, gap: torch.Tensor | None = None,
+        upper: torch.Tensor,
+        lower: torch.Tensor,
+        gap: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``log(sigmoid(upper) - sigmoid(lower))`` for ``upper >= lower``, stably.
 
@@ -247,7 +230,8 @@ class MixtureLogisticHead(nn.Module):
         # cancellation in saturated logistic tails.
         gap = (
             (upper - lower).unsqueeze(-1) * inverse_scale
-            if self.output_bins is not None or exact_atom else None
+            if self.output_bins is not None or exact_atom
+            else None
         )
 
         def interval_log_mass(low: torch.Tensor, high: torch.Tensor) -> torch.Tensor:
@@ -314,11 +298,13 @@ class MixtureLogisticHead(nn.Module):
             empty = torch.isneginf(components).all(dim=-1)
             components = torch.where(empty.unsqueeze(-1), torch.zeros_like(components), components)
             binned_log_probability = torch.logsumexp(
-                F.log_softmax(logits, dim=-1) + components, dim=-1,
+                F.log_softmax(logits, dim=-1) + components,
+                dim=-1,
             ).masked_fill(empty, float("-inf"))
         else:
             binned_log_probability = torch.logsumexp(
-                F.log_softmax(logits, dim=-1) + components, dim=-1,
+                F.log_softmax(logits, dim=-1) + components,
+                dim=-1,
             )
         if not self.zero_inflated:
             return -binned_log_probability
@@ -406,9 +392,7 @@ class MixtureLogisticHead(nn.Module):
             result = torch.where(result > 1.0, 2.0 - result, result)
             result = torch.where(result < -1.0, -2.0 - result, result)
         if self.zero_inflated:
-            zero_noise = random_uniform(
-                tuple(result.shape), result.device, generator, result.dtype
-            )
+            zero_noise = random_uniform(tuple(result.shape), result.device, generator, result.dtype)
             choose_zero = zero_noise < torch.sigmoid(parameters[3])
             result = torch.where(
                 choose_zero,
@@ -420,35 +404,15 @@ class MixtureLogisticHead(nn.Module):
     def canonical(self, encoded: torch.Tensor) -> torch.Tensor:
         """Move a draw that fell inside an atom run to the run's centre.
 
-        Every point of a run decodes to the same tied value, so this changes no
-        output. What it changes is the *encoded* value, which is not only an
-        intermediate: refinement passes, conditional generation and imputation feed
-        sampled cells back to the tokenizer as context. Training only ever shows the
-        tokenizer a tied value at the centre of its run (``TabularPreprocessor.
-        _encode_base``), while a logistic draw lands anywhere in it -- and a run is as
-        wide as the tie is heavy. On Online Shoppers ``Informational`` is 79% zeros, so
-        its zero run spans ``[-1, 0.57]`` with centre ``-0.21``; under
-        ``zero_inflated_likelihood: output_mixture`` the logistic branch explains
-        almost all of those zeros and drew them at a mean of ``+0.16``, a position the
-        tokenizer has never seen for that column and that sits closer to the encoding
-        of ``1`` than to that of ``0``. Run 20261210-135219, sampled that way with two
-        refinement rounds, came out 10-20 points short of the real zero rate on the
-        coupled count/duration columns; a small-model replay shows the same direction
-        (MODEL_REVIEW.md), the full-size attribution was not yet confirmed when
-        this was written.
-
-        Snapping is ``encode(decode(x))`` restricted to tied values: the canonical
-        representative the training data uses. It also restores the meaning of the
-        encoded-axis diagnostics (``sample_std_ratio``, ``oracle_std_ratio``), which
-        compare draws against real values that sit at run centres.
+        This gives numeric likelihood checks the same encoding as the tokenizer.
         """
 
         lower, upper = self.atom_run_lower, self.atom_run_upper
         if not lower.numel():
             return encoded
-        run = (
-            torch.searchsorted(lower, encoded.detach().contiguous(), right=True) - 1
-        ).clamp_min(0)
+        run = (torch.searchsorted(lower, encoded.detach().contiguous(), right=True) - 1).clamp_min(
+            0
+        )
         # Closed interval: a run's own edges are knots that decode to the tie as well.
         inside = (encoded >= lower[run]) & (encoded <= upper[run])
         centre = 0.5 * (lower[run] + upper[run])
@@ -488,7 +452,9 @@ class HeterogeneousDecoder(nn.Module):
             raise ValueError("numeric_likelihood_bins must be 'quantile' or 'output_precision'")
         zero_likelihood = str(model_config.get("zero_inflated_likelihood", "legacy"))
         if zero_likelihood not in {"legacy", "mixture", "output_mixture"}:
-            raise ValueError("zero_inflated_likelihood must be 'legacy', 'mixture' or 'output_mixture'")
+            raise ValueError(
+                "zero_inflated_likelihood must be 'legacy', 'mixture' or 'output_mixture'"
+            )
         # ``truncate`` is the historical behaviour, so a checkpoint whose saved config
         # predates the option decodes exactly as it was trained to.
         boundary = str(model_config.get("numeric_boundary", "truncate"))
@@ -515,12 +481,14 @@ class HeterogeneousDecoder(nn.Module):
                         ),
                         atom_interval=(
                             preprocessor.numeric_atom_interval(feature.name)
-                            if zero_inflated and zero_likelihood == "output_mixture" else None
+                            if zero_inflated and zero_likelihood == "output_mixture"
+                            else None
                         ),
                         output_bins=(
                             NumericOutputBins(preprocessor, feature)
                             if numeric_bins == "output_precision"
-                            and feature.effective_decimal_places is not None else None
+                            and feature.effective_decimal_places is not None
+                            else None
                         ),
                     )
                 )
@@ -540,18 +508,7 @@ class HeterogeneousDecoder(nn.Module):
         schema: DatasetSchema,
         preprocessor: TabularPreprocessor,
     ) -> frozenset[int]:
-        """Columns rebuilt from another column after sampling, so never worth decoding.
-
-        A ``role: derived`` column with a fitted mapping is a deterministic function of
-        its source, and ``TabularPreprocessor.reconstruct_derived`` already overwrites
-        whatever the decoder produced. Training a head for it spends capacity learning a
-        lookup and then throws the answer away -- on Adult the model disagreed with the
-        mapping on 45% of sampled rows while the output was consistent regardless.
-
-        The exemption requires a **non-nullable source**. If the source can be missing
-        then reconstruction cannot cover every row, and the head has to stay trained to
-        serve the rows it cannot reach.
-        """
+        """Skip redundant reconstruction where a non-null source determines the value."""
 
         exempt: set[int] = set()
         for target, source in preprocessor.derived_columns().items():
@@ -687,80 +644,10 @@ class HeterogeneousDecoder(nn.Module):
                         continue
                     source_id = source_offset + TabularPreprocessor.CATEGORY_OFFSET
                     target_id = (
-                        target_categories.index(str(mapped))
-                        + TabularPreprocessor.CATEGORY_OFFSET
+                        target_categories.index(str(mapped)) + TabularPreprocessor.CATEGORY_OFFSET
                     )
                     valid_probability = valid_probability + (
                         source_probability[:, source_id] * target_probability[:, target_id]
                     )
                 penalties.append(weight * (1.0 - valid_probability).mean())
         return torch.stack(penalties).mean() if penalties else hidden.sum() * 0.0
-
-    @torch.no_grad()
-    def sample(
-        self,
-        hidden: torch.Tensor,
-        categorical_allowed: dict[int, torch.Tensor] | None = None,
-        generator: torch.Generator | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        batch_size, column_count, _ = hidden.shape
-        values = torch.zeros((batch_size, column_count), device=hidden.device)
-        states = torch.full(
-            (batch_size, column_count),
-            int(ValueState.OBSERVED),
-            dtype=torch.long,
-            device=hidden.device,
-        )
-        for index, feature in enumerate(self.schema.features):
-            if index in self.reconstructed:
-                # Rebuilt from its source immediately after decoding, and its head is
-                # untrained, so drawing here would be noise the caller discards. The
-                # placeholder is a valid encoded value: reconstruction overwrites every
-                # row, because the exemption is only granted for a non-nullable source.
-                continue
-            if feature.nullable:
-                missing_probability = torch.sigmoid(
-                    self.missing_heads[index](hidden[:, index]).squeeze(-1)
-                )
-                noise = random_uniform(
-                    tuple(missing_probability.shape),
-                    missing_probability.device,
-                    generator,
-                    missing_probability.dtype,
-                )
-                missing = noise < missing_probability
-                states[missing, index] = int(ValueState.NATURAL_MISSING)
-            head = self.value_heads[index]
-            if feature.is_numeric:
-                values[:, index] = head.sample(
-                    hidden[:, index], self.zero_values[index], generator=generator
-                )
-            else:
-                logits = head(hidden[:, index]).clone()
-                forbidden = _forbidden_logit(logits)
-                logits[:, : TabularPreprocessor.CATEGORY_OFFSET] = forbidden
-                if categorical_allowed is not None and index in categorical_allowed:
-                    allowed = categorical_allowed[index]
-                    if allowed.shape != logits.shape or allowed.dtype is not torch.bool:
-                        raise ValueError(
-                            f"categorical support for {feature.name!r} must be a boolean "
-                            f"tensor with shape {tuple(logits.shape)}"
-                        )
-                    if allowed.device != logits.device:
-                        raise ValueError(
-                            f"categorical support for {feature.name!r} must be on "
-                            f"device {logits.device}"
-                        )
-                    # Checked on the mask, not on the logits: with a finite fill value
-                    # an empty support is no longer detectable after masking.
-                    permitted = allowed.clone()
-                    permitted[:, : TabularPreprocessor.CATEGORY_OFFSET] = False
-                    if not bool(permitted.any(dim=1).all()):
-                        raise ValueError(
-                            f"categorical support for {feature.name!r} is empty for some rows"
-                        )
-                    logits.masked_fill_(~allowed, forbidden)
-                values[:, index] = random_categorical(
-                    torch.softmax(logits, dim=-1), generator
-                ).float()
-        return values, states

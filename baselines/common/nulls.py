@@ -58,7 +58,7 @@ class NullEncoding:
         return {"columns": list(self.columns), "fill_values": dict(self.fill_values)}
 
     @classmethod
-    def from_dict(cls, payload: dict) -> "NullEncoding":
+    def from_dict(cls, payload: dict) -> NullEncoding:
         return cls(
             columns=list(payload.get("columns") or []),
             fill_values={str(k): float(v) for k, v in (payload.get("fill_values") or {}).items()},

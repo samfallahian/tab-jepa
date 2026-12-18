@@ -1,7 +1,3 @@
-# Current benchmark recipe promoted from the September 13 quality experiments.
-# Trains representation then frozen-backbone flow; no source checkpoint required.
-# Dataset paths, split fractions, batch size and relationship_top_k stay dataset-specific.
-# Seeds: split/validation 17; training 42 (CLI --training-seed can override).
 seed: 17
 device: auto
 data:
@@ -10,30 +6,17 @@ data:
   validation_fraction: 0.1
   test_fraction: 0.1
   batch_size: 512
-  num_workers: 4
+  num_workers: 0
   relationship_top_k: 6
   numeric_atom_runs: true
 model:
   zero_inflated_likelihood: legacy
   numeric_likelihood_bins: quantile
-  # Fold logistic mass past the encoded range back inside instead of truncating it
-  # onto the edge; see MixtureLogisticHead.__init__ and CONFIG_INSTRUCTION.md.
   numeric_boundary: reflect
-  flow_normalize_residuals: true
-  flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
-  flow_solver: heun
   embedding_dim: 192
   context_layers: 6
   predictor_layers: 3
-  flow_layers: 6
-  # No dropout in the velocity network (benchmark configs since 2026-12-11; this config since
-  # 2026-12-12). Run 20261211-160559 against 20261211-001208 on MAGIC / California Housing:
-  # validation flow loss -19% / -21% at the stop, training loss level with validation instead
-  # of 17-22% above it, retention +1.9 / +2.5 points. At 227,847 training rows the flow is
-  # further from overfitting than on any benchmark table. Not yet run on this dataset.
-  # See MODEL_REVIEW.md.
-  flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4
   dropout: 0.1
@@ -43,43 +26,19 @@ model:
   separate_decoder_heads: false
   independent_transformer_init: true
 masking:
-  all_mask_probability: 0.3
-  single_target_probability: 0.1
+  all_mask_probability: 0.05
+  single_target_probability: 0.15
   group_mask_probability: 0.1
   rare_target_probability: 0.05
   minimum_random_mask_rate: 0.1
   maximum_random_mask_rate: 1.0
+  prefix_probability: 0.3
 training:
   seed: 42
-  flow_ema_decay: 0.999
-  flow_selection: sample_quality
-  flow_selection_candidates: ema
-  # Keep the flow the stage ends with -- the averaged weights at the last epoch -- not the
-  # evaluation with the lowest score (benchmark configs since 2026-12-12; this config since
-  # 2026-12-12). Runs 20261212-flowonly6, -flowonly8 and -flow700: on the six stages where the
-  # two snapshots differ the final weights scored higher on Overall (mean AUC) every time and
-  # retention moved -0.5 to +3.5 points, beyond the band on Online Shoppers and Bank. The
-  # selection score is dominated by the scatter of its detection term. The plateau trigger
-  # below is unchanged; the fixed 580+120 schedule stays specific to Online Shoppers and Bank.
-  # Not yet run on this dataset. See MODEL_REVIEW.md.
-  flow_checkpoint: final
-  flow_quality_interval: 10
-  # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's
-  # selection metric improves, then decays over *_anneal_epochs and stops -- so a stage
-  # neither ends at a high learning rate nor pays for epochs after convergence. Run
-  # 20260918 hit both old budgets: representation best epoch 58-60 of 60 on four datasets,
-  # flow quality still improving at 240 of 240 on four. Run 20260918-195538 then put the best
-  # flow epoch at the end of a 60-epoch anneal on all four datasets, the anneal alone removing
-  # 15-30% of the remaining quality score, so the anneals were lengthened.
   lr_schedule: plateau_anneal
   representation_epochs: 160
   representation_anneal_epochs: 30
-  flow_epochs: 800
-  flow_anneal_epochs: 120
-  flow_quality_patience: 6
-  joint_epochs: 0
   learning_rate: 0.0003
-  joint_learning_rate: 3.0e-05
   weight_decay: 0.01
   gradient_clip_norm: 1.0
   warmup_fraction: 0.03
@@ -93,14 +52,42 @@ training:
   lambda_decode_categorical: 1.0
   lambda_missing: 0.5
   lambda_constraint: 0.0
-  lambda_flow: 1.0
-  association_rows: 2000
-  association_flow_steps: 128
-  association_refinement_rounds: 2
-  lambda_association: 0.0
-sampling:
-  flow_steps: 128
-  refinement_rounds: 2
+matching:
+  minimum_group_size: 12
+  neighbors: 32
+  max_extra_batches: 10
+  key_cache_mb: 256
+  blocks:
+    - [V1]
+    - [V2]
+    - [V3]
+    - [V4]
+    - [V5]
+    - [V6]
+    - [V7]
+    - [V8]
+    - [V9]
+    - [V10]
+    - [V11]
+    - [V12]
+    - [V13]
+    - [V14]
+    - [V15]
+    - [V16]
+    - [V17]
+    - [V18]
+    - [V19]
+    - [V20]
+    - [V21]
+    - [V22]
+    - [V23]
+    - [V24]
+    - [V25]
+    - [V26]
+    - [V27]
+    - [V28]
+    - [Amount]
+    - [Class]
 output:
-  directory: artifacts/creditcard-fraud
+  directory: artifacts/models/creditcard_fraud
   checkpoint_name: checkpoint.pt

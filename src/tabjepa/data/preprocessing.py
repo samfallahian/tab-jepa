@@ -484,17 +484,7 @@ class TabularPreprocessor:
         The uniform grid puts its outermost knot at ``p = 1 - grid_step`` (``255/256``
         by default) and the next one at the sample maximum, so the whole top
         ``grid_step`` of the distribution is one *linear* segment. On a heavy-tailed
-        column that segment is enormous: for the credit-card ``Amount`` column it runs
-        from 1,641 to 25,691. Any encoded value that lands in the top bin -- and the
-        sampler puts 2-5x the real share there, because a mixture component whose
-        mean overshoots the edge is truncated back onto it -- decodes to a value
-        spread evenly across that range. Measured on run 20260917: 2.2% of generated
-        rows above the top knot against 0.4% real, mean 15,213 against 2,718, and a
-        standard-deviation ratio of 9.8. The same mechanism gave every V-column a
-        3-13x std ratio and left ``creditcard`` with 13% association retention while
-        its *rank* correlations retained 64%.
-
-        The fix is resolution where the quantile function is steep. Knots are added at
+        column that segment can distort interpolated values. Add knots at
         ranks ``1, 2, 4, 8, ...`` from each end -- dyadic in rank, so they thin out
         toward the interior exactly the way a heavy tail does on a log scale -- until
         they meet the uniform grid. The encoded axis is unchanged in the interior and
@@ -569,14 +559,7 @@ class TabularPreprocessor:
 
         Without this, ``np.unique`` keeps only the *first* knot of a tie: the value
         encodes at the left edge of its quantile run, and the inverse interpolates
-        linearly across the whole run toward the next distinct value. On Adult's
-        ``hours-per-week`` the 50-hour tie (9.1% of rows) owns the encoded interval
-        [0.609, 0.781], which decodes to 50 -> 52, so anything the decoder draws in
-        the upper three quarters of the tie's own bin comes out as 51 or 52. Measured
-        on run 20260923-171525: 50 h at 3.2% against a real 9.1%, while 51 h -- 0.09%
-        of real rows -- was the column's third most common value at 5.0%; 60 h 0.5%
-        vs 4.3%; capital-gain's 15024 (1.1% real) never generated at all. The 40-hour
-        spike survived only because the model happens to draw it very sharply.
+        linearly across the whole run toward the next distinct value.
 
         Here a value whose empirical mass is at least one grid step (so the uniform
         grid would collapse knots on it) and that occurs at least twice becomes an

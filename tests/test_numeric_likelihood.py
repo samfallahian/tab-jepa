@@ -8,7 +8,7 @@ import torch
 from tabjepa.checkpoint import load_checkpoint, save_checkpoint
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.models.decoders import HeterogeneousDecoder, MixtureLogisticHead
-from tabjepa.models.model import TabJEPAFlowModel
+from tabjepa.models.model import RepresentationModel
 from tabjepa.models.numeric_bins import NumericOutputBins
 from tabjepa.schema import DatasetSchema, FeatureKind, FeatureSpec
 
@@ -22,10 +22,15 @@ def _prep(feature, values):
 def _head(prep, *, inflated=False, mixture=True, precision=True, mode=None, boundary="truncate"):
     feature = prep.schema.features[0]
     head = MixtureLogisticHead(
-        1, 1, inflated, torch.from_numpy(prep.encoded_quantile_knots(feature.name)),
+        1,
+        1,
+        inflated,
+        torch.from_numpy(prep.encoded_quantile_knots(feature.name)),
         zero_inflated_likelihood=mode or ("mixture" if mixture else "legacy"),
         output_bins=NumericOutputBins(prep, feature) if precision else None,
-        atom_interval=prep.numeric_atom_interval(feature.name) if mode == "output_mixture" else None,
+        atom_interval=prep.numeric_atom_interval(feature.name)
+        if mode == "output_mixture"
+        else None,
         boundary=boundary,
     )
     with torch.no_grad():
@@ -36,7 +41,8 @@ def _head(prep, *, inflated=False, mixture=True, precision=True, mode=None, boun
 
 def _decode(prep, values):
     table = EncodedTable(
-        values.numpy()[:, None], np.zeros((len(values), 1), dtype=np.int64),
+        values.numpy()[:, None],
+        np.zeros((len(values), 1), dtype=np.int64),
         tuple(prep.schema.column_names),
     )
     return prep.inverse_transform(table).iloc[:, 0].to_numpy(dtype=float)
@@ -45,23 +51,25 @@ def _decode(prep, values):
 def test_zero_mixture_normalizes_and_matches_sampling():
     prep = _prep(FeatureSpec("n", FeatureKind.COUNT), [0, 1, 2])
     head = _head(prep, inflated=True, precision=False)
-    targets = torch.tensor([-1., 0., 1.])
+    targets = torch.tensor([-1.0, 0.0, 1.0])
     with torch.no_grad():
-        probabilities = head.negative_log_likelihood(torch.zeros(3, 1), targets, -1.).neg().exp()
-        draws = head.sample(torch.zeros(40000, 1), -1., torch.Generator().manual_seed(17))
-    assert probabilities.sum().item() == pytest.approx(1., abs=1e-6)
-    frequencies = torch.tensor([
-        (draws <= -.5).float().mean(),
-        ((draws > -.5) & (draws <= .5)).float().mean(),
-        (draws > .5).float().mean(),
-    ])
-    torch.testing.assert_close(probabilities, frequencies, atol=.008, rtol=0)
+        probabilities = head.negative_log_likelihood(torch.zeros(3, 1), targets, -1.0).neg().exp()
+        draws = head.sample(torch.zeros(40000, 1), -1.0, torch.Generator().manual_seed(17))
+    assert probabilities.sum().item() == pytest.approx(1.0, abs=1e-6)
+    frequencies = torch.tensor(
+        [
+            (draws <= -0.5).float().mean(),
+            ((draws > -0.5) & (draws <= 0.5)).float().mean(),
+            (draws > 0.5).float().mean(),
+        ]
+    )
+    torch.testing.assert_close(probabilities, frequencies, atol=0.008, rtol=0)
     # The old objective stays available, including its known zero-bin omission.
     legacy = _head(prep, inflated=True, mixture=False, precision=False)
-    legacy_probabilities = legacy.negative_log_likelihood(
-        torch.zeros(3, 1), targets, -1.
-    ).neg().exp()
-    assert legacy_probabilities.sum().item() == pytest.approx(.882498, abs=1e-6)
+    legacy_probabilities = (
+        legacy.negative_log_likelihood(torch.zeros(3, 1), targets, -1.0).neg().exp()
+    )
+    assert legacy_probabilities.sum().item() == pytest.approx(0.882498, abs=1e-6)
 
 
 @pytest.mark.parametrize("boundary", ["truncate", "reflect"])
@@ -72,31 +80,38 @@ def test_count_output_probabilities_normalize_and_match_decoded_samples(inflated
     head = _head(prep, inflated=inflated, mode=mode, boundary=boundary)
     targets = torch.tensor([prep.encoded_numeric_value("n", n) for n in range(21)])
     with torch.no_grad():
-        probabilities = head.negative_log_likelihood(torch.zeros(21, 1), targets, -1.).neg().exp()
-        draws = head.sample(torch.zeros(40000, 1), -1., torch.Generator().manual_seed(17))
-    assert probabilities.sum().item() == pytest.approx(1., abs=2e-6)
+        probabilities = head.negative_log_likelihood(torch.zeros(21, 1), targets, -1.0).neg().exp()
+        draws = head.sample(torch.zeros(40000, 1), -1.0, torch.Generator().manual_seed(17))
+    assert probabilities.sum().item() == pytest.approx(1.0, abs=2e-6)
     decoded = _decode(prep, draws)
     frequencies = torch.tensor([(decoded == n).mean() for n in range(21)]).float()
-    torch.testing.assert_close(probabilities, frequencies, atol=.008, rtol=0)
+    torch.testing.assert_close(probabilities, frequencies, atol=0.008, rtol=0)
     lower, upper = head.bin_edges(targets)
     torch.testing.assert_close(upper[:-1], lower[1:])
-    assert lower[10].item() == pytest.approx(-.05, abs=1e-6)
-    assert upper[10].item() == pytest.approx(.05, abs=1e-6)
+    assert lower[10].item() == pytest.approx(-0.05, abs=1e-6)
+    assert upper[10].item() == pytest.approx(0.05, abs=1e-6)
     if not inflated and boundary == "truncate":
-        assert probabilities[10].item() == pytest.approx(.0540876, abs=1e-5)
+        assert probabilities[10].item() == pytest.approx(0.0540876, abs=1e-5)
 
 
-@pytest.mark.parametrize("feature,raw", [
-    (FeatureSpec("n", FeatureKind.COUNT), [0, 10, 20, 20, 20]),
-    (FeatureSpec("n", FeatureKind.COUNT, transform="log1p_quantile"), [-20, 0, 10, 20]),
-    (FeatureSpec("n", FeatureKind.CONTINUOUS, decimal_places=1), [-2, 0, 1, 3]),
-    (FeatureSpec("n", FeatureKind.CONTINUOUS, decimal_places=2,
-                 transform="log1p_quantile"), [-2, 0, 1, 3]),
-    (FeatureSpec("n", FeatureKind.CONTINUOUS, decimal_places=1,
-                 lower=.23, upper=1.77), [0, .5, 1, 2]),
-    (FeatureSpec("n", FeatureKind.COUNT, lower=2, upper=17), [0, 5, 20]),
-    (FeatureSpec("n", FeatureKind.COUNT), [1000, 1000, 1000]),
-])
+@pytest.mark.parametrize(
+    "feature,raw",
+    [
+        (FeatureSpec("n", FeatureKind.COUNT), [0, 10, 20, 20, 20]),
+        (FeatureSpec("n", FeatureKind.COUNT, transform="log1p_quantile"), [-20, 0, 10, 20]),
+        (FeatureSpec("n", FeatureKind.CONTINUOUS, decimal_places=1), [-2, 0, 1, 3]),
+        (
+            FeatureSpec("n", FeatureKind.CONTINUOUS, decimal_places=2, transform="log1p_quantile"),
+            [-2, 0, 1, 3],
+        ),
+        (
+            FeatureSpec("n", FeatureKind.CONTINUOUS, decimal_places=1, lower=0.23, upper=1.77),
+            [0, 0.5, 1, 2],
+        ),
+        (FeatureSpec("n", FeatureKind.COUNT, lower=2, upper=17), [0, 5, 20]),
+        (FeatureSpec("n", FeatureKind.COUNT), [1000, 1000, 1000]),
+    ],
+)
 def test_precision_bins_agree_with_inverse_transform(feature, raw):
     prep = _prep(feature, raw)
     bins = NumericOutputBins(prep, feature)
@@ -113,15 +128,15 @@ def test_precision_bins_agree_with_inverse_transform(feature, raw):
         np.testing.assert_array_equal(inside[away], (decoded == value)[away])
 
 
-@pytest.mark.parametrize("zero_logit", [-100., 100.])
-@pytest.mark.parametrize("mean", [-2., 2.])
+@pytest.mark.parametrize("zero_logit", [-100.0, 100.0])
+@pytest.mark.parametrize("mean", [-2.0, 2.0])
 def test_corrected_likelihood_has_finite_tail_gradients(zero_logit, mean):
     prep = _prep(FeatureSpec("n", FeatureKind.COUNT), [0, 10, 20])
     head = _head(prep, inflated=True)
     with torch.no_grad():
-        head.projection.bias.copy_(torch.tensor([0., mean, -7., zero_logit]))
-    targets = torch.tensor([-1., 0., 1.])
-    loss = head.negative_log_likelihood(torch.ones(3, 1), targets, -1.)
+        head.projection.bias.copy_(torch.tensor([0.0, mean, -7.0, zero_logit]))
+    targets = torch.tensor([-1.0, 0.0, 1.0])
+    loss = head.negative_log_likelihood(torch.ones(3, 1), targets, -1.0)
     assert torch.isfinite(loss).all()
     assert (loss >= -1e-6).all()
     loss.mean().backward()
@@ -129,14 +144,14 @@ def test_corrected_likelihood_has_finite_tail_gradients(zero_logit, mean):
 
 
 def test_zero_atom_uses_clipped_output_and_not_encoded_tolerance():
-    feature = FeatureSpec("n", FeatureKind.CONTINUOUS, decimal_places=6, lower=.2)
-    prep = _prep(feature, [0, .2, 1])
+    feature = FeatureSpec("n", FeatureKind.CONTINUOUS, decimal_places=6, lower=0.2)
+    prep = _prep(feature, [0, 0.2, 1])
     head = _head(prep, inflated=True)
     with torch.no_grad():
-        head.projection.bias[-1] = 100.
-    targets = torch.tensor([prep.encoded_numeric_value("n", n) for n in [.2, .200001]])
-    losses = head.negative_log_likelihood(torch.zeros(2, 1), targets, -1.)
-    assert losses[0].item() == pytest.approx(0., abs=1e-6)
+        head.projection.bias[-1] = 100.0
+    targets = torch.tensor([prep.encoded_numeric_value("n", n) for n in [0.2, 0.200001]])
+    losses = head.negative_log_likelihood(torch.zeros(2, 1), targets, -1.0)
+    assert losses[0].item() == pytest.approx(0.0, abs=1e-6)
     assert losses[1] > 90  # The adjacent output must not inherit the zero atom.
 
 
@@ -144,120 +159,135 @@ def test_narrow_precision_bin_probability_stays_accurate_in_a_logistic_tail():
     prep = _prep(FeatureSpec("n", FeatureKind.CONTINUOUS, decimal_places=6), [0, 1])
     head = _head(prep)
     with torch.no_grad():
-        head.projection.bias.copy_(torch.tensor([0., 2., -7.]))
-    target = torch.tensor([1.])
+        head.projection.bias.copy_(torch.tensor([0.0, 2.0, -7.0]))
+    target = torch.tensor([1.0])
     lower, upper = head.bin_edges(target)
     # A float64 reference on the SAME edges isolates cancellation when scaling
     # narrow bins far from the mean, rather than float32 target quantization.
-    scale = torch.tensor(-7., dtype=torch.float64).exp()
-    log_mass = head._log_sigmoid_difference((upper.double() - 2) / scale,
-                                          (lower.double() - 2) / scale)
+    scale = torch.tensor(-7.0, dtype=torch.float64).exp()
+    log_mass = head._log_sigmoid_difference(
+        (upper.double() - 2) / scale, (lower.double() - 2) / scale
+    )
     log_normalizer = head._log_sigmoid_difference(-1 / scale, -3 / scale)
     expected = log_normalizer - log_mass
-    actual = head.negative_log_likelihood(torch.zeros(1, 1), target, -1.)
+    actual = head.negative_log_likelihood(torch.zeros(1, 1), target, -1.0)
     torch.testing.assert_close(actual.double(), expected, atol=2e-4, rtol=0)
 
 
 def _config(**options):
     return {
-        "embedding_dim": 8, "context_layers": 1, "predictor_layers": 1,
-        "flow_layers": 1, "attention_heads": 2, "feedforward_multiplier": 2,
-        "dropout": 0., "numerical_rbf_bins": 4, "continuous_mixture_components": 2,
+        "embedding_dim": 8,
+        "context_layers": 1,
+        "predictor_layers": 1,
+        "attention_heads": 2,
+        "feedforward_multiplier": 2,
+        "dropout": 0.0,
+        "numerical_rbf_bins": 4,
+        "continuous_mixture_components": 2,
         **options,
     }
 
 
 @pytest.mark.parametrize("separate", [False, True])
 @pytest.mark.parametrize("mode", ["mixture", "output_mixture"])
-def test_options_preserve_initialization_sampling_and_checkpoint_round_trip(tmp_path, separate, mode):
-    prep = _prep(FeatureSpec("n", FeatureKind.COUNT,
-                             decoder="zero_inflated_mixture_logistic"), [0, 10, 20])
+def test_options_preserve_initialization_sampling_and_checkpoint_round_trip(
+    tmp_path, separate, mode
+):
+    prep = _prep(
+        FeatureSpec("n", FeatureKind.COUNT, decoder="zero_inflated_mixture_logistic"), [0, 10, 20]
+    )
     relationship = torch.eye(1)
     torch.manual_seed(17)
-    legacy = TabJEPAFlowModel(
+    legacy = RepresentationModel(
         prep.schema, prep, relationship, _config(separate_decoder_heads=separate)
     ).eval()
-    config = _config(numeric_likelihood_bins="output_precision",
-                     zero_inflated_likelihood=mode, clean_reconstruction_weight=.25,
-                     separate_decoder_heads=separate)
+    config = _config(
+        numeric_likelihood_bins="output_precision",
+        zero_inflated_likelihood=mode,
+        clean_reconstruction_weight=0.25,
+        separate_decoder_heads=separate,
+    )
     torch.manual_seed(17)
-    corrected = TabJEPAFlowModel(prep.schema, prep, relationship, config).eval()
+    corrected = RepresentationModel(prep.schema, prep, relationship, config).eval()
     assert legacy.state_dict().keys() == corrected.state_dict().keys()
     for key, value in legacy.state_dict().items():
         assert torch.equal(value, corrected.state_dict()[key])
-    draws = []
-    for model in (legacy, corrected):
-        draws.append(model.sample_unconditional(
-            8, torch.device("cpu"), 2, generator=torch.Generator().manual_seed(41),
-            refinement_rounds=2,
-        ))
-    assert all(torch.equal(a, b) for a, b in zip(*draws, strict=True))
     # Exercise the new objective through shared predictor/EMA/clean heads.
-    values = torch.tensor([[-1.], [0.], [1.]])
+    values = torch.tensor([[-1.0], [0.0], [1.0]])
     states = torch.zeros_like(values, dtype=torch.long)
     losses = corrected.representation_losses(values, states, torch.ones_like(states).bool())
     sum(losses.values()).backward()
     assert all(torch.isfinite(p.grad).all() for p in corrected.parameters() if p.grad is not None)
-    path = save_checkpoint(tmp_path / "corrected.pt", corrected, prep,
-                           relationship.numpy(), {"model": config})
+    path = save_checkpoint(
+        tmp_path / "corrected.pt", corrected, prep, relationship.numpy(), {"model": config}
+    )
     restored, _, restored_config = load_checkpoint(path, torch.device("cpu"))
     assert restored_config["model"] == config
-    for model in (corrected, restored):
-        model.eval()
     torch.testing.assert_close(
-        corrected.decoder.loss(values[:, :, None].expand(-1, -1, 8), values, states).numeric,
-        restored.decoder.loss(values[:, :, None].expand(-1, -1, 8), values, states).numeric,
-        rtol=0, atol=0,
+        corrected.jepa.online_tokenizer.state_dict(), restored.online_tokenizer.state_dict()
+    )
+    torch.testing.assert_close(
+        corrected.jepa.predictor.state_dict(), restored.predictor.state_dict()
     )
     assert not any("output_bins" in key for key in restored.state_dict())
 
 
 def test_unspecified_precision_retains_quantile_bins_and_options_are_validated():
-    prep = _prep(FeatureSpec("n", FeatureKind.CONTINUOUS), [0., 1., 2.])
-    decoder = HeterogeneousDecoder(prep.schema, prep, _config(
-        numeric_likelihood_bins="output_precision", zero_inflated_likelihood="mixture",
-    ))
+    prep = _prep(FeatureSpec("n", FeatureKind.CONTINUOUS), [0.0, 1.0, 2.0])
+    decoder = HeterogeneousDecoder(
+        prep.schema,
+        prep,
+        _config(
+            numeric_likelihood_bins="output_precision",
+            zero_inflated_likelihood="mixture",
+        ),
+    )
     assert decoder.value_heads[0].output_bins is None
     for key in ("numeric_likelihood_bins", "zero_inflated_likelihood"):
         with pytest.raises(ValueError, match=key):
             HeterogeneousDecoder(prep.schema, prep, _config(**{key: "typo"}))
 
 
-@pytest.mark.parametrize("raw,transform,lower,upper", [
-    ([0., 1., 2.], "quantile", 0., None),
-    ([-2., 0., 1.], "log1p_quantile", None, None),
-    ([0., 1., 2.], "quantile", .25, None),
-    ([-2., -1., 0., 0., 0.], "quantile", None, None),
-    ([-2., -1., 0.], "quantile", None, -.25),
-    ([0., 0., 0.], "quantile", 0., None),
-    ([0., 0., 0.], "quantile", 0., 0.),
-])
+@pytest.mark.parametrize(
+    "raw,transform,lower,upper",
+    [
+        ([0.0, 1.0, 2.0], "quantile", 0.0, None),
+        ([-2.0, 0.0, 1.0], "log1p_quantile", None, None),
+        ([0.0, 1.0, 2.0], "quantile", 0.25, None),
+        ([-2.0, -1.0, 0.0, 0.0, 0.0], "quantile", None, None),
+        ([-2.0, -1.0, 0.0], "quantile", None, -0.25),
+        ([0.0, 0.0, 0.0], "quantile", 0.0, None),
+        ([0.0, 0.0, 0.0], "quantile", 0.0, 0.0),
+    ],
+)
 def test_output_mixture_matches_exact_continuous_atom(raw, transform, lower, upper):
-    feature = FeatureSpec("n", FeatureKind.CONTINUOUS, transform=transform,
-                          lower=lower, upper=upper)
+    feature = FeatureSpec(
+        "n", FeatureKind.CONTINUOUS, transform=transform, lower=lower, upper=upper
+    )
     prep = _prep(feature, raw)
     head = _head(prep, inflated=True, precision=False, mode="output_mixture")
-    zero = prep.encoded_numeric_value("n", 0.)
+    zero = prep.encoded_numeric_value("n", 0.0)
     target = torch.tensor([zero])
     probabilities = head.negative_log_likelihood(torch.zeros(1, 1), target, zero).neg().exp()
     draws = head.sample(torch.zeros(40000, 1), zero, torch.Generator().manual_seed(17))
     decoded = _decode(prep, draws.detach())
     atom_output = _decode(prep, target)[0]
-    assert probabilities.item() == pytest.approx((decoded == atom_output).mean(), abs=.008)
+    assert probabilities.item() == pytest.approx((decoded == atom_output).mean(), abs=0.008)
     (-probabilities.log()).backward()
     assert all(torch.isfinite(p.grad).all() for p in head.parameters())
 
 
-@pytest.mark.parametrize("zero_logit", [-100., 0., 100.])
+@pytest.mark.parametrize("zero_logit", [-100.0, 0.0, 100.0])
 def test_continuous_atom_preserves_small_positives_and_finite_gradients(zero_logit):
-    prep = _prep(FeatureSpec("n", FeatureKind.CONTINUOUS, lower=0.), [0., 1., 2.])
+    prep = _prep(FeatureSpec("n", FeatureKind.CONTINUOUS, lower=0.0), [0.0, 1.0, 2.0])
     head = _head(prep, inflated=True, precision=False, mode="output_mixture")
     with torch.no_grad():
         head.projection.bias[-1] = zero_logit
-    targets = torch.tensor([-1., -1. + 2e-7, 0.])
-    loss = head.negative_log_likelihood(torch.zeros(3, 1), targets, -1.)
-    assert loss[0].item() == pytest.approx(torch.nn.functional.softplus(
-        torch.tensor(-zero_logit)).item(), abs=1e-6)
+    targets = torch.tensor([-1.0, -1.0 + 2e-7, 0.0])
+    loss = head.negative_log_likelihood(torch.zeros(3, 1), targets, -1.0)
+    assert loss[0].item() == pytest.approx(
+        torch.nn.functional.softplus(torch.tensor(-zero_logit)).item(), abs=1e-6
+    )
     if zero_logit == 100:
         assert (loss[1:] > 90).all()
     loss.mean().backward()
@@ -267,8 +297,9 @@ def test_continuous_atom_preserves_small_positives_and_finite_gradients(zero_log
 
 def test_output_mixture_requires_fitted_atom_geometry():
     with pytest.raises(ValueError, match="atom_interval"):
-        MixtureLogisticHead(1, 1, True, torch.tensor([-1., 1.]),
-                            zero_inflated_likelihood="output_mixture")
+        MixtureLogisticHead(
+            1, 1, True, torch.tensor([-1.0, 1.0]), zero_inflated_likelihood="output_mixture"
+        )
 
 
 def _shifted_head(boundary, log_scale=-4.6):
@@ -279,7 +310,11 @@ def _shifted_head(boundary, log_scale=-4.6):
         list(np.linspace(-5.0, 5.0, 2000)),
     )
     head = MixtureLogisticHead(
-        1, 1, False, torch.from_numpy(prep.encoded_quantile_knots("x")), boundary=boundary,
+        1,
+        1,
+        False,
+        torch.from_numpy(prep.encoded_quantile_knots("x")),
+        boundary=boundary,
     )
     with torch.no_grad():
         head.projection.weight.copy_(torch.tensor([[0.0], [1.0], [0.0]]))
@@ -298,9 +333,7 @@ def test_boundary_likelihood_normalizes_and_matches_its_sampler(boundary, mean):
     centers = 0.5 * (edges[:-1] + edges[1:])
     with torch.no_grad():
         means = torch.full((40, 1), mean)
-        log_probability = head._component_log_probability(
-            centers, means, torch.full((40, 1), -3.0)
-        )
+        log_probability = head._component_log_probability(centers, means, torch.full((40, 1), -3.0))
         # Bins from the knot grid are tiny here; rebuild probabilities on the coarse
         # tiling by integrating the head's own interval mass, which is what the
         # sampler must reproduce.
@@ -320,9 +353,7 @@ def test_boundary_likelihood_normalizes_and_matches_its_sampler(boundary, mean):
         assert probabilities.sum().item() == pytest.approx(1.0, abs=1e-5)
         assert torch.isfinite(log_probability).all()
 
-        draws = head.sample(
-            torch.full((200_000, 1), mean), 0.0, torch.Generator().manual_seed(3)
-        )
+        draws = head.sample(torch.full((200_000, 1), mean), 0.0, torch.Generator().manual_seed(3))
     assert draws.min() >= -1.0 and draws.max() <= 1.0
     frequencies = torch.histc(draws, bins=40, min=-1.0, max=1.0) / draws.numel()
     torch.testing.assert_close(frequencies, probabilities, atol=0.004, rtol=0)
@@ -332,7 +363,7 @@ def test_reflecting_the_boundary_removes_the_edge_pile_truncation_creates():
     """The mechanism behind run 20260917's outer-bin pile, reproduced and fixed.
 
     Truth is uniform on the encoded axis; the decoder's component mean is the truth
-    plus the flow's per-cell error (sigma 0.05, between Adult's ~0.04 and creditcard's
+    plus per-cell perturbations (sigma 0.05, between Adult's ~0.04 and creditcard's
     ~0.1) with a sharp scale. Truncating a component pushed past an edge piles it on
     the edge: the outer 1/256 bins are overpopulated and the
     shoulders lose the same mass. Folding it back is exact for a uniform marginal --
@@ -367,13 +398,16 @@ def test_reflecting_the_boundary_removes_the_edge_pile_truncation_creates():
 
         def log_mass(low, high):
             lower, upper = (low - mu) / scale, (high - mu) / scale
-            return (torch.nn.functional.logsigmoid(upper)
-                    + torch.nn.functional.logsigmoid(-lower)
-                    + torch.log(-torch.expm1(lower - upper)))
+            return (
+                torch.nn.functional.logsigmoid(upper)
+                + torch.nn.functional.logsigmoid(-lower)
+                + torch.log(-torch.expm1(lower - upper))
+            )
 
-        support = log_mass(-1., 1.)
-        expected_outer = ((log_mass(-1., -outer) - support).exp()
-                          + (log_mass(outer, 1.) - support).exp()).mean() / real_outer
+        support = log_mass(-1.0, 1.0)
+        expected_outer = (
+            (log_mass(-1.0, -outer) - support).exp() + (log_mass(outer, 1.0) - support).exp()
+        ).mean() / real_outer
     assert truncate_outer == pytest.approx(float(expected_outer), rel=0.06)
     assert truncate_outer > 1.5 and truncate_shoulder < 0.99
     assert reflect_outer == pytest.approx(1.0, abs=0.08)
@@ -382,9 +416,15 @@ def test_reflecting_the_boundary_removes_the_edge_pile_truncation_creates():
 
 def test_numeric_boundary_is_read_from_the_model_config_and_defaults_to_truncate():
     schema = DatasetSchema(
-        "toy", (FeatureSpec("x", FeatureKind.CONTINUOUS), FeatureSpec("c", FeatureKind.CATEGORICAL, categories=("a", "b"))),
+        "toy",
+        (
+            FeatureSpec("x", FeatureKind.CONTINUOUS),
+            FeatureSpec("c", FeatureKind.CATEGORICAL, categories=("a", "b")),
+        ),
     )
-    prep = TabularPreprocessor(schema).fit(pd.DataFrame({"x": [0.0, 1.0, 2.0, 3.0], "c": list("abab")}))
+    prep = TabularPreprocessor(schema).fit(
+        pd.DataFrame({"x": [0.0, 1.0, 2.0, 3.0], "c": list("abab")})
+    )
     config = {"embedding_dim": 4, "continuous_mixture_components": 2}
     assert HeterogeneousDecoder(schema, prep, config).value_heads[0].boundary == "truncate"
     reflected = HeterogeneousDecoder(schema, prep, {**config, "numeric_boundary": "reflect"})
@@ -396,8 +436,17 @@ def test_numeric_boundary_is_read_from_the_model_config_and_defaults_to_truncate
 
 
 def _atom_prep(atom_runs=True):
-    values = np.concatenate([np.full(460, 40), np.full(90, 50), [51], np.full(3, 52),
-                             np.full(40, 60), np.arange(1, 100), np.arange(1, 100, 3)])
+    values = np.concatenate(
+        [
+            np.full(460, 40),
+            np.full(90, 50),
+            [51],
+            np.full(3, 52),
+            np.full(40, 60),
+            np.arange(1, 100),
+            np.arange(1, 100, 3),
+        ]
+    )
     feature = FeatureSpec("hours", FeatureKind.COUNT)
     return TabularPreprocessor(DatasetSchema("toy", (feature,)), atom_runs=atom_runs).fit(
         pd.DataFrame({"hours": values})
@@ -406,7 +455,10 @@ def _atom_prep(atom_runs=True):
 
 def _atom_head(prep, boundary, mean, log_scale, precision=False):
     head = MixtureLogisticHead(
-        1, 1, False, torch.from_numpy(prep.encoded_quantile_knots("hours")),
+        1,
+        1,
+        False,
+        torch.from_numpy(prep.encoded_quantile_knots("hours")),
         boundary=boundary,
         output_bins=NumericOutputBins(prep, prep.schema.features[0]) if precision else None,
         atom_runs=tuple(torch.from_numpy(edge) for edge in prep.encoded_atom_runs("hours")),
@@ -444,28 +496,34 @@ def test_atom_run_is_the_likelihood_bin_and_matches_decoded_samples(boundary, ti
             assert edges[0].item() == pytest.approx(lower[run], abs=1e-6)
             assert edges[1].item() == pytest.approx(upper[run], abs=1e-6)
         with torch.no_grad():
-            probability = head.negative_log_likelihood(torch.zeros(1, 1), target, -1.).neg().exp()
-            draws = head.sample(torch.zeros(40000, 1), -1., torch.Generator().manual_seed(17))
+            probability = head.negative_log_likelihood(torch.zeros(1, 1), target, -1.0).neg().exp()
+            draws = head.sample(torch.zeros(40000, 1), -1.0, torch.Generator().manual_seed(17))
         frequency = (_decode(prep, draws) == tie).mean()
         if precision:
-            assert probability.item() == pytest.approx(frequency, abs=.008)
+            assert probability.item() == pytest.approx(frequency, abs=0.008)
         else:
-            assert -.008 < frequency - probability.item() < .02
+            assert -0.008 < frequency - probability.item() < 0.02
 
     if tie != 40 or precision:
         return
     # The 40 tie's legacy run interpolates 40 -> 41 -> 42 (see the preprocessing test).
     legacy = _atom_prep(atom_runs=False)
     head = MixtureLogisticHead(
-        1, 1, False, torch.from_numpy(legacy.encoded_quantile_knots("hours")), boundary=boundary,
+        1,
+        1,
+        False,
+        torch.from_numpy(legacy.encoded_quantile_knots("hours")),
+        boundary=boundary,
     )
     legacy_target = torch.tensor([legacy.encoded_numeric_value("hours", tie)])
     with torch.no_grad():
         head.projection.weight.zero_()
         head.projection.bias.copy_(torch.tensor([0.0, legacy_target.item() + 0.05, -2.5]))
-        probability = head.negative_log_likelihood(torch.zeros(1, 1), legacy_target, -1.).neg().exp()
-        draws = head.sample(torch.zeros(40000, 1), -1., torch.Generator().manual_seed(17))
-    assert (_decode(legacy, draws) == tie).mean() < probability.item() - .05
+        probability = (
+            head.negative_log_likelihood(torch.zeros(1, 1), legacy_target, -1.0).neg().exp()
+        )
+        draws = head.sample(torch.zeros(40000, 1), -1.0, torch.Generator().manual_seed(17))
+    assert (_decode(legacy, draws) == tie).mean() < probability.item() - 0.05
 
 
 def test_decoder_heads_receive_atom_runs_and_legacy_heads_have_none():
@@ -502,18 +560,23 @@ def test_light_value_on_a_run_edge_does_not_claim_the_tie():
     Its smoothing bin must stay on its own side of the run."""
 
     generator = np.random.default_rng(0)
-    values = np.concatenate([np.full(2000, .3), [.1 + .2] * 3, generator.uniform(0, 1, 8000)])
+    values = np.concatenate([np.full(2000, 0.3), [0.1 + 0.2] * 3, generator.uniform(0, 1, 8000)])
     feature = FeatureSpec("x", FeatureKind.CONTINUOUS)
     prep = TabularPreprocessor(DatasetSchema("toy", (feature,)), atom_runs=True).fit(
         pd.DataFrame({"x": values})
     )
     head = MixtureLogisticHead(
-        1, 1, False, torch.from_numpy(prep.encoded_quantile_knots("x")),
+        1,
+        1,
+        False,
+        torch.from_numpy(prep.encoded_quantile_knots("x")),
         atom_runs=tuple(torch.from_numpy(edge) for edge in prep.encoded_atom_runs("x")),
     )
-    lower_runs, upper_runs = (torch.from_numpy(edge).float() for edge in prep.encoded_atom_runs("x"))
-    tie = torch.tensor([prep.encoded_numeric_value("x", .3)], dtype=torch.float32)
-    light = torch.tensor([prep.encoded_numeric_value("x", .1 + .2)], dtype=torch.float32)
+    lower_runs, upper_runs = (
+        torch.from_numpy(edge).float() for edge in prep.encoded_atom_runs("x")
+    )
+    tie = torch.tensor([prep.encoded_numeric_value("x", 0.3)], dtype=torch.float32)
+    light = torch.tensor([prep.encoded_numeric_value("x", 0.1 + 0.2)], dtype=torch.float32)
     assert light.item() >= upper_runs[0].item()
     tie_lower, tie_upper = head.bin_edges(tie)
     light_lower, light_upper = head.bin_edges(light)
@@ -539,12 +602,16 @@ def test_a_draw_inside_an_atom_run_is_returned_at_the_run_centre(boundary):
     centre40 = prep.encoded_numeric_value("hours", 40)
     head = _atom_head(prep, boundary, centre40 + 0.3, -1.5)
     raw_head = MixtureLogisticHead(
-        1, 1, False, torch.from_numpy(prep.encoded_quantile_knots("hours")), boundary=boundary,
+        1,
+        1,
+        False,
+        torch.from_numpy(prep.encoded_quantile_knots("hours")),
+        boundary=boundary,
     )
     raw_head.load_state_dict(head.state_dict())
     with torch.no_grad():
-        draws = head.sample(torch.zeros(20000, 1), -1., torch.Generator().manual_seed(3))
-        raw = raw_head.sample(torch.zeros(20000, 1), -1., torch.Generator().manual_seed(3))
+        draws = head.sample(torch.zeros(20000, 1), -1.0, torch.Generator().manual_seed(3))
+        raw = raw_head.sample(torch.zeros(20000, 1), -1.0, torch.Generator().manual_seed(3))
     decoded = _decode(prep, draws)
     np.testing.assert_array_equal(decoded, _decode(prep, raw))
 
@@ -565,15 +632,20 @@ def test_zero_inflated_logistic_zeros_share_the_atom_encoding():
     i.e. at ``zero_value`` -- the only encoding of zero the tokenizer is trained on."""
 
     values = np.concatenate([np.zeros(700), np.linspace(0.01, 5.0, 300)])
-    feature = FeatureSpec("x", FeatureKind.CONTINUOUS, lower=0.0,
-                          decoder="zero_inflated_mixture_logistic")
+    feature = FeatureSpec(
+        "x", FeatureKind.CONTINUOUS, lower=0.0, decoder="zero_inflated_mixture_logistic"
+    )
     prep = TabularPreprocessor(DatasetSchema("toy", (feature,)), atom_runs=True).fit(
         pd.DataFrame({"x": values})
     )
     zero_value = prep.encoded_numeric_value("x", 0.0)
     head = MixtureLogisticHead(
-        1, 1, True, torch.from_numpy(prep.encoded_quantile_knots("x")),
-        zero_inflated_likelihood="output_mixture", boundary="reflect",
+        1,
+        1,
+        True,
+        torch.from_numpy(prep.encoded_quantile_knots("x")),
+        zero_inflated_likelihood="output_mixture",
+        boundary="reflect",
         atom_interval=prep.numeric_atom_interval("x"),
         atom_runs=tuple(torch.from_numpy(edge) for edge in prep.encoded_atom_runs("x")),
     )

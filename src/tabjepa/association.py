@@ -1,4 +1,4 @@
-""" """
+"""Mixed-type association measures, strong-pair retention and optional bias correction."""
 
 from __future__ import annotations
 
@@ -108,7 +108,8 @@ def association_matrix(
     features = schema.features
     columns = {
         feature.name: numeric_values(frame[feature.name], feature)
-        if feature.is_date else frame[feature.name]
+        if feature.is_date
+        else frame[feature.name]
         for feature in features
     }
     count = len(features)
@@ -142,9 +143,7 @@ def structured_pairs(
     """
 
     size = real.shape[0]
-    return tuple(
-        (i, j) for i in range(size) for j in range(i + 1, size) if real[i, j] > threshold
-    )
+    return tuple((i, j) for i in range(size) for j in range(i + 1, size) if real[i, j] > threshold)
 
 
 def retention(
@@ -159,9 +158,7 @@ def retention(
 
     if not pairs:
         return float("nan")
-    return float(
-        np.mean([min(candidate[i, j], real[i, j]) / real[i, j] for i, j in pairs])
-    )
+    return float(np.mean([min(candidate[i, j], real[i, j]) / real[i, j] for i, j in pairs]))
 
 
 def mean_absolute_error(

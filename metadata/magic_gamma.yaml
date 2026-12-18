@@ -11,14 +11,7 @@ dataset:
   license: CC BY 4.0
   citation: >-
     Bock, R. (2004). MAGIC Gamma Telescope. UCI Machine Learning Repository.
-  notes: >-
-    The all-continuous member of the benchmark set: ten real-valued physical
-    measurements and one binary label, no missingness and no sentinel tokens. It is
-    the cleanest test of the numerical decoder in isolation, with none of the
-    categorical or missing-value machinery in play. Three of the ten columns are
-    signed and heavy-tailed on both sides, which is what the signed log1p transform is
-    for. 115 rows (0.6%) are exact duplicates, well inside the evaluation overlap
-    guard, and are left as-is.
+  notes: All ten measurements use four decimal places. Both ellipse dimensions and both concentration fractions have a physical ordering.
 
 csv:
   header: true
@@ -88,9 +81,7 @@ columns:
 
   - name: Fconc1
     role: feature
-    # Ratio of the highest pixel to Fsize. Fconc1 <= Fconc holds in every row of the
-    # real table, but the constraint engine implements no inequality rule, so this is
-    # an evaluation check rather than a declared constraint.
+    # Highest pixel fraction.
     type: continuous
     nullable: false
     transform: quantile
@@ -169,4 +160,15 @@ columns:
     categories: [g, h]
     relationship_groups: [outcome]
 
-constraints: []
+
+constraints:
+  - name: width_within_length
+    type: ordering
+    columns: [Fwidth, Flength]
+    severity: hard
+    enforcement: validate
+  - name: pixel_fraction_order
+    type: ordering
+    columns: [Fconc1, Fconc]
+    severity: hard
+    enforcement: validate

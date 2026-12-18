@@ -1,10 +1,11 @@
-"""Invariants for the experimental JEPA predictive matching decoder."""
+"""Invariants for the JEPA predictive matching decoder."""
 
 import numpy as np
 import pandas as pd
 import pytest
 import torch
 
+from tabjepa import synthesize
 from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.matching import PredictiveMatcher, _pair, _predictions, _smooth_continuous
 from tabjepa.models.jepa import TabJEPA
@@ -69,16 +70,15 @@ def test_pair_is_a_permutation_even_with_ties(size):
         np.testing.assert_array_equal(donor[indices], query)
 
 
-@pytest.mark.parametrize("raw", [True, False])
-def test_determinism_companions_states_and_batch_size(example, raw):
+def test_determinism_companions_states_and_batch_size(example):
     train, pre, jepa = example
     blocks = [("region", "code"), ("label",), ("amount",)]
-    matcher = PredictiveMatcher(None if raw else jepa, pre, train, blocks, minimum=4)
-    first = matcher.sample(40, 17)
-    repeat = matcher.sample(43, 17)
-    assert len(repeat) == 43
-    pd.testing.assert_frame_equal(first, repeat.iloc[:40])
-    assert not first.equals(matcher.sample(40, 42))
+    matcher = PredictiveMatcher(jepa, pre, train, blocks, minimum_group_size=4)
+    first, assignments = matcher._batch(np.random.default_rng(17))
+    repeat, _ = matcher._batch(np.random.default_rng(17))
+    pd.testing.assert_frame_equal(first, repeat)
+    for ids in assignments.values():
+        assert sorted(ids) == list(range(len(train)))
     assert first.code.eq(first.region.str[0]).all()
     assert first.label.isna().sum() == 10
     assert first.amount.eq(0).sum() == 8
@@ -130,45 +130,175 @@ def test_bounded_permutation_prefers_low_cost_swap():
     np.testing.assert_array_equal(order, [2, 1, 0])
 
 
-def test_count_bounds_receive_decoded_prefix_only():
-    schema = DatasetSchema(
-        "test",
-        (
-            FeatureSpec("limit", FeatureKind.COUNT),
-            FeatureSpec("count", FeatureKind.COUNT),
-        ),
-    )
-    frame = pd.DataFrame({"limit": [2, 1] * 15, "count": [2, 1] * 15})
-    pre = TabularPreprocessor(schema, atom_runs=True).fit(frame)
-
-    def upper(prefix):
-        assert list(prefix) == ["limit"]
-        return prefix["limit"]
-
-    matcher = PredictiveMatcher(
-        None, pre, frame, [("limit",), ("count",)], minimum=20, count_bounds={"count": upper}
-    )
-    sample = matcher.sample(len(frame), 17)
-    assert sample["count"].eq(sample["limit"]).all()
-    assert sample["count"].sum() == frame["count"].sum()
-
-
 def test_screened_matching_replenishes_partial_batches(example):
     train, pre, jepa = example
     matcher = PredictiveMatcher(jepa, pre, train, [("region", "code"), ("label",), ("amount",)])
-    frame, rejected = matcher.sample_screened(80, 17)
+    frame, report = synthesize(matcher, rows=80, seed=17)
     assert len(frame) == 80
     assert not pd.MultiIndex.from_frame(frame).isin(pd.MultiIndex.from_frame(train)).any()
-    assert rejected >= 0
-    pd.testing.assert_frame_equal(frame, matcher.sample_screened(80, 17)[0])
+    assert report.training_matches == 0
+    pd.testing.assert_frame_equal(frame, synthesize(matcher, rows=80, seed=17)[0])
 
 
-def test_screened_matching_fails_if_only_training_rows_possible():
-    schema = DatasetSchema("constant", (
-        FeatureSpec("x", FeatureKind.COUNT), FeatureSpec("y", FeatureKind.COUNT)
-    ))
+def test_screened_matching_fails_if_only_training_rows_possible(example):
+    schema = DatasetSchema(
+        "constant", (FeatureSpec("x", FeatureKind.COUNT), FeatureSpec("y", FeatureKind.COUNT))
+    )
     frame = pd.DataFrame({"x": [1] * 20, "y": [2] * 20})
     pre = TabularPreprocessor(schema).fit(frame)
-    matcher = PredictiveMatcher(None, pre, frame, [("x",), ("y",)])
-    with pytest.raises(RuntimeError, match="non-copy"):
-        matcher.sample_screened(3, 17, max_extra_batches=1)
+    predictor = TabJEPA(
+        schema,
+        pre,
+        torch.eye(2),
+        {
+            "embedding_dim": 16,
+            "context_layers": 1,
+            "predictor_layers": 1,
+            "feedforward_multiplier": 2,
+            "attention_heads": 2,
+            "dropout": 0.1,
+            "numerical_rbf_bins": 8,
+        },
+    ).eval()
+    matcher = PredictiveMatcher(predictor, pre, frame, max_extra_batches=1)
+    with pytest.raises(RuntimeError, match="exact copies"):
+        synthesize(matcher, rows=3)
+
+
+def test_fixed_companion_explicit_null_and_late_condition(example):
+    frame, pre, jepa = example
+    matcher = PredictiveMatcher(
+        jepa, pre, frame, [["region", "code"], ["label"], ["amount"]], key_cache_mb=0
+    )
+    conditions = pd.DataFrame(
+        {"code": ["a", "b"], "label": [None, "high"], "amount": [123.456789, 0.12345]}
+    )
+    result, report = synthesize(matcher, conditions=conditions)
+    assert result.region.tolist() == ["alpha", "beta"]
+    assert result.label.isna().tolist() == [True, False]
+    assert result.amount.tolist() == conditions.amount.tolist()
+    assert report.mode == "conditional" and not matcher.cache
+    with pytest.raises(RuntimeError, match="exact copies"):
+        synthesize(matcher, conditions=frame.iloc[:1])
+
+
+def test_multiple_masks_completions_and_source_exclusion(example):
+    from tabjepa import complete_rows, impute
+
+    frame, pre, jepa = example
+    matcher = PredictiveMatcher(
+        jepa, pre, frame, [["region", "code"], ["label"], ["amount"]], neighbors=40
+    )
+    partial = frame.iloc[[20, 21]].copy()
+    partial.index = [100, 200]
+    targets = pd.DataFrame({"amount": [True, False], "label": [False, True]}, index=partial.index)
+    # Explicitly hidden values are never inputs, even if placeholders are invalid.
+    partial.loc[100, "amount"] = 999
+    partial.loc[200, "label"] = "unknown"
+    args = {"targets": targets, "seed": 47, "source_ids": [20, 21]}
+    single, report = impute(matcher, partial, **args)
+    assert report.eligibility["amount"] == {
+        "minimum_eligible": 39,
+        "below_neighbors": 1,
+        "requests": 1,
+    }
+    assert single.index.tolist() == [100, 200] and report.source_exclusions == 2
+    assert single.at[200, "amount"] == partial.at[200, "amount"]
+    result = complete_rows(matcher, partial, completions_per_row=50, **args)
+    assert result.samples.index.names == ["source_row", "completion"]
+    assert not result.samples.loc[100, "amount"].eq(frame.at[20, "amount"]).any()
+    assert result.samples.loc[100, "amount"].nunique() > 1
+    assert result.samples.loc[200, "label"].notna().all()
+    assert result.uncertainty["column"].tolist() == ["amount", "label"]
+    assert result.uncertainty.at[0, "p05"] <= result.uncertainty.at[0, "p95"]
+    assert result.uncertainty.at[1, "probabilities"]
+    pd.testing.assert_frame_equal(
+        result.samples, complete_rows(matcher, partial, completions_per_row=50, **args).samples
+    )
+
+
+def test_copy_screen_before_truncation_with_rejections(example, monkeypatch):
+    frame, pre, jepa = example
+    matcher = PredictiveMatcher(jepa, pre, frame)
+    proposal = frame.copy()
+    proposal.loc[3:, "amount"] = 42.75
+    monkeypatch.setattr(matcher, "_batch", lambda rng: (proposal, {}))
+    result, report = synthesize(matcher, rows=4)
+    assert result.index.tolist() == list(range(4))
+    assert result.amount.eq(42.75).all() and report.rejected_copies == 3
+
+
+def test_prefix_masks_hide_whole_blocks(example):
+    from tabjepa.masking import MaskingConfig, MaskSampler
+
+    frame, pre, _ = example
+    config = MaskingConfig(
+        prefix_probability=1,
+        all_mask_probability=0,
+        single_target_probability=0,
+        group_mask_probability=0,
+        rare_target_probability=0,
+    )
+    sampler = MaskSampler(pre.schema, config, pre, [["region", "code"], ["label"], ["amount"]])
+    masks = sampler.sample(torch.from_numpy(pre.transform(frame).values))
+    assert not masks[:, :2].any() and masks[:, 3].all()
+    assert masks[:, 2].any() and not masks[:, 2].all()
+
+
+def test_structural_absence_and_reverse_condition():
+    from tabjepa import impute
+    from tabjepa.schema import ConstraintSpec
+
+    schema = DatasetSchema(
+        "history",
+        (
+            FeatureSpec("previous", FeatureKind.COUNT),
+            FeatureSpec("days", FeatureKind.COUNT, nullable=True),
+            FeatureSpec("sale", FeatureKind.BOOLEAN, categories=("False", "True")),
+        ),
+        (
+            ConstraintSpec(
+                "no_history",
+                "conditional_missing",
+                {"if": {"column": "previous", "equals": 0}, "target": "days", "exclusive": True},
+            ),
+        ),
+    )
+    train = pd.DataFrame(
+        {
+            "previous": [0, 1, 0, 2] * 5,
+            "days": [None, 10, None, 5] * 5,
+            "sale": [True, False, True, False] * 5,
+        }
+    )
+    pre = TabularPreprocessor(schema).fit(train)
+    predictor = TabJEPA(
+        schema,
+        pre,
+        torch.eye(3),
+        {
+            "embedding_dim": 16,
+            "context_layers": 1,
+            "predictor_layers": 1,
+            "feedforward_multiplier": 2,
+            "attention_heads": 2,
+            "dropout": 0.1,
+            "numerical_rbf_bins": 8,
+        },
+    ).eval()
+    matcher = PredictiveMatcher(predictor, pre, train)
+    output, _ = synthesize(matcher, conditions={"days": None, "sale": False}, rows=3)
+    assert output.previous.eq(0).all() and output.days.isna().all()
+    filled, _ = impute(matcher, pd.DataFrame({"previous": [0, 1]}))
+    assert pd.isna(filled.days[0]) and pd.notna(filled.days[1])
+    with pytest.raises(ValueError, match="no_history"):
+        synthesize(matcher, conditions={"days": None, "previous": 1})
+
+
+def test_locked_companions_must_agree(example):
+    frame, pre, jepa = example
+    matcher = PredictiveMatcher(jepa, pre, frame, [["region", "code"], ["label"], ["amount"]])
+    with pytest.raises(ValueError, match="companion"):
+        synthesize(matcher, rows=1, conditions={"region": "alpha", "code": "b"})
+
+

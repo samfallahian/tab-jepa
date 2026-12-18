@@ -225,7 +225,9 @@ def _parse_feature(payload: dict[str, Any], role: str, csv_date_format: str) -> 
         )
     date_format = csv_date_format
     if kind is FeatureKind.DATE:
-        date_format = _parse_date_format(payload.get("format", csv_date_format), f"columns[{name}].format")
+        date_format = _parse_date_format(
+            payload.get("format", csv_date_format), f"columns[{name}].format"
+        )
         if categories:
             raise MetadataError(f"Date column {name!r} cannot declare categories")
         try:
@@ -365,27 +367,40 @@ def _validate_constraints(
         elif constraint.kind == "year_sum_limit":
             terms = parameters.get("columns")
             date = parameters.get("date")
-            if (constraint.enforcement != "validate" or constraint.severity != "soft"
-                    or not isinstance(date, str) or date not in columns or not features[date].is_date
-                    or not isinstance(terms, list) or not terms
-                    or any(not isinstance(c, str) or c not in columns
-                           or features[c].kind != FeatureKind.COUNT for c in terms)
-                    or len(set(terms)) != len(terms)):
+            if (
+                constraint.enforcement != "validate"
+                or not isinstance(date, str)
+                or date not in columns
+                or not features[date].is_date
+                or not isinstance(terms, list)
+                or not terms
+                or any(
+                    not isinstance(c, str)
+                    or c not in columns
+                    or features[c].kind != FeatureKind.COUNT
+                    for c in terms
+                )
+                or len(set(terms)) != len(terms)
+            ):
                 raise MetadataError(
-                    f"Constraint {constraint.name!r} year_sum_limit requires soft validation, "
+                    f"Constraint {constraint.name!r} year_sum_limit requires validation, "
                     "distinct count columns and a date"
                 )
         elif constraint.kind == "ordering":
             ordered = parameters.get("columns")
-            if not isinstance(ordered, list) or len(ordered) < 2 or any(
-                not isinstance(name, str) or name not in columns for name in ordered
-            ) or len(set(ordered)) != len(ordered):
+            if (
+                not isinstance(ordered, list)
+                or len(ordered) < 2
+                or any(not isinstance(name, str) or name not in columns for name in ordered)
+                or len(set(ordered)) != len(ordered)
+            ):
                 raise MetadataError(
                     f"Constraint {constraint.name!r} ordering requires at least two distinct modeled columns"
                 )
-            if not all(features[name].is_numeric for name in ordered) or len(
-                {features[name].is_date for name in ordered}
-            ) != 1:
+            if (
+                not all(features[name].is_numeric for name in ordered)
+                or len({features[name].is_date for name in ordered}) != 1
+            ):
                 raise MetadataError(
                     f"Constraint {constraint.name!r} ordering columns must all be dates or all numeric"
                 )

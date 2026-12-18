@@ -105,7 +105,7 @@ class JEPAPredictor(nn.Module):
         return self.normalization(output)
 
 
-class TabJEPA(nn.Module):
+class PredictiveEncoder(nn.Module):
     def __init__(
         self,
         schema: DatasetSchema,
@@ -137,8 +137,6 @@ class TabJEPA(nn.Module):
             ),
         }
         self.online_encoder = SetEncoder(**encoder_arguments)
-        self.target_tokenizer = copy.deepcopy(self.online_tokenizer)
-        self.target_encoder = copy.deepcopy(self.online_encoder)
         self.predictor = JEPAPredictor(
             embedding_dim=embedding_dim,
             layers=int(model_config["predictor_layers"]),
@@ -147,6 +145,32 @@ class TabJEPA(nn.Module):
             dropout=float(model_config["dropout"]),
             independent_init=bool(model_config.get("independent_transformer_init", False)),
         )
+
+    def encode_online(
+        self,
+        values: torch.Tensor,
+        states: torch.Tensor,
+        hidden_features: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        tokens = self.online_tokenizer(values, states)
+        return self.online_encoder(tokens, hidden_features)
+
+    def predict_targets(
+        self,
+        memory: torch.Tensor,
+        memory_padding: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        queries = self.online_tokenizer.query_tokens(memory.shape[0], memory.device)
+        return self.predictor(queries, memory, memory_padding), queries
+
+
+class TabJEPA(PredictiveEncoder):
+    """Training adds a frozen teacher updated by exponential moving average."""
+
+    def __init__(self, schema, preprocessor, relationship_matrix, model_config):
+        super().__init__(schema, preprocessor, relationship_matrix, model_config)
+        self.target_tokenizer = copy.deepcopy(self.online_tokenizer)
+        self.target_encoder = copy.deepcopy(self.online_encoder)
         self._freeze_target()
 
     def train(self, mode: bool = True) -> TabJEPA:
@@ -161,28 +185,11 @@ class TabJEPA(nn.Module):
             module.requires_grad_(False)
             module.eval()
 
-    def encode_online(
-        self,
-        values: torch.Tensor,
-        states: torch.Tensor,
-        hidden_features: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        tokens = self.online_tokenizer(values, states)
-        return self.online_encoder(tokens, hidden_features)
-
     @torch.no_grad()
     def encode_target(self, values: torch.Tensor, states: torch.Tensor) -> torch.Tensor:
         tokens = self.target_tokenizer(values, states)
         encoded, _ = self.target_encoder(tokens, hidden_features=None)
         return encoded[:, 1:]
-
-    def predict_targets(
-        self,
-        memory: torch.Tensor,
-        memory_padding: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
-        queries = self.online_tokenizer.query_tokens(memory.shape[0], memory.device)
-        return self.predictor(queries, memory, memory_padding), queries
 
     @staticmethod
     def jepa_loss(

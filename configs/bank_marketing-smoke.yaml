@@ -1,7 +1,3 @@
-# Retain legacy likelihoods: the paired correction reduced Bank utility at both seeds.
-# Small pipeline check using the current model features and quality selection.
-# Reduced capacity, row limits and one-epoch stages; not a quality benchmark.
-# Seeds: split/validation 17; training 42 (CLI --training-seed can override).
 seed: 17
 device: auto
 data:
@@ -15,20 +11,15 @@ data:
   numeric_atom_runs: true
   max_train_rows: 512
   max_validation_rows: 128
+  max_test_rows: 256
 model:
   zero_inflated_likelihood: legacy
   numeric_likelihood_bins: quantile
-  # Fold logistic mass past the encoded range back inside instead of truncating it
-  # onto the edge; see MixtureLogisticHead.__init__ and CONFIG_INSTRUCTION.md.
   numeric_boundary: reflect
-  flow_normalize_residuals: true
-  flow_residual_scale_floor: 0.05
   clean_reconstruction_weight: 0.25
-  flow_solver: heun
   embedding_dim: 64
   context_layers: 2
   predictor_layers: 1
-  flow_layers: 2
   attention_heads: 4
   feedforward_multiplier: 2
   dropout: 0.05
@@ -38,22 +29,17 @@ model:
   separate_decoder_heads: false
   independent_transformer_init: true
 masking:
-  all_mask_probability: 0.3
-  single_target_probability: 0.1
+  all_mask_probability: 0.05
+  single_target_probability: 0.15
   group_mask_probability: 0.1
   rare_target_probability: 0.05
   minimum_random_mask_rate: 0.1
   maximum_random_mask_rate: 1.0
+  prefix_probability: 0.3
 training:
   seed: 42
-  flow_ema_decay: 0.99
-  flow_selection: sample_quality
-  flow_quality_interval: 1
   representation_epochs: 1
-  flow_epochs: 1
-  joint_epochs: 0
   learning_rate: 0.0003
-  joint_learning_rate: 3.0e-05
   weight_decay: 0.01
   gradient_clip_norm: 1.0
   warmup_fraction: 0.03
@@ -67,14 +53,29 @@ training:
   lambda_decode_categorical: 1.0
   lambda_missing: 0.5
   lambda_constraint: 0.0
-  lambda_flow: 1.0
-  association_rows: 64
-  association_flow_steps: 4
-  association_refinement_rounds: 1
-  lambda_association: 0.0
-sampling:
-  flow_steps: 4
-  refinement_rounds: 1
+matching:
+  minimum_group_size: 12
+  neighbors: 12
+  max_extra_batches: 10
+  key_cache_mb: 256
+  blocks:
+    - [age]
+    - [job]
+    - [marital]
+    - [education]
+    - [default]
+    - [balance]
+    - [housing]
+    - [loan]
+    - [previous]
+    - [pdays]
+    - [poutcome]
+    - [contact]
+    - [month]
+    - [day]
+    - [campaign]
+    - [duration]
+    - [deposit]
 output:
-  directory: artifacts/bank-marketing-reviewed-smoke
+  directory: artifacts/smoke/bank_marketing
   checkpoint_name: checkpoint.pt

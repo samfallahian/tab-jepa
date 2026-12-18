@@ -12,15 +12,7 @@ dataset:
     Dal Pozzolo, A., Caelen, O., Johnson, R. A. and Bontempi, G. (2015). Calibrating
     Probability with Undersampling for Unbalanced Classification. IEEE Symposium
     Series on Computational Intelligence.
-  notes: >-
-    The largest and most extreme table of the six: 284,807 rows, 30 modeled columns,
-    and a 0.172% positive rate (492 frauds). It is included as a class-imbalance and
-    scale test, not a fidelity test -- expect the minority class to be the thing that
-    breaks first, and check the generated fraud rate before reading any aggregate.
-    Twenty-eight of the columns are unnamed PCA components released in place of the
-    original transaction fields, so there is no domain knowledge to encode: no bounds,
-    no categories, and deliberately no relationship groups (see below). No missing
-    values and no sentinel tokens anywhere. 1,081 rows (0.38%) are exact duplicates.
+  notes: Time is an input-only ordering field. The 28 anonymized components have no declared domain groups. Check the number of fraud cases in each split and in the generated data.
 
 csv:
   header: true

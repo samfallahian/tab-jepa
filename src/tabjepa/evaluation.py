@@ -145,15 +145,23 @@ def evaluate_data(
         warnings.append(str(detection["reason"]))
     elif detection_repeats > 1:
         detection["resampled"] = _resample_detection(
-            real, candidate, schema, seed=seed, max_rows=max_detection_rows,
-            repeats=detection_repeats, first=float(detection["roc_auc"]),
+            real,
+            candidate,
+            schema,
+            seed=seed,
+            max_rows=max_detection_rows,
+            repeats=detection_repeats,
+            first=float(detection["roc_auc"]),
         )
 
     utility = None
     if selected_target is not None:
         if incomplete is not None:
-            utility = {"status": "skipped", "target": selected_target,
-                       "reason": "Imputations share rows with the test set."}
+            utility = {
+                "status": "skipped",
+                "target": selected_target,
+                "reason": "Imputations share rows with the test set.",
+            }
         else:
             utility = _evaluate_utility(real, candidate, schema, selected_target, seed, train)
             if train is None:
@@ -162,11 +170,11 @@ def evaluate_data(
             warnings.append(str(utility["reason"]))
 
     if constraints["rows_with_any_violation"]:
-        warnings.append(f"{constraints['rows_with_any_violation']} candidate rows violate metadata.")
-    if privacy["exact_match_rate"] > 0:
         warnings.append(
-            "Some candidate rows exactly match reference rows."
+            f"{constraints['rows_with_any_violation']} candidate rows violate metadata."
         )
+    if privacy["exact_match_rate"] > 0:
+        warnings.append("Some candidate rows exactly match reference rows.")
 
     imputation = None
     if incomplete is not None:
@@ -195,8 +203,10 @@ def evaluate_data(
         steadier = [
             float(resampled["quality_score"]) if key == "detection_quality" else float(value)
             for key, value in aggregate.items()
-            if key != "overall_quality" and value is not None
-            and isinstance(value, (int, float)) and np.isfinite(value)
+            if key != "overall_quality"
+            and value is not None
+            and isinstance(value, (int, float))
+            and np.isfinite(value)
         ]
         aggregate["overall_quality_resampled"] = float(np.mean(steadier))
 
@@ -293,17 +303,14 @@ def _evaluate_column(real: pd.Series, candidate: pd.Series, feature: FeatureSpec
                 # Exact zeros use ALL rows as the denominator, matching missing
                 # rates. Near-zero positive values do not count as point mass.
                 "real_zero_rate": float(np.count_nonzero(real_values == 0) / len(real)),
-                "candidate_zero_rate": float(np.count_nonzero(candidate_values == 0) / len(candidate)),
-                "real_p99": float(np.quantile(real_values, .99)) if len(real_values) else None,
-                "candidate_p99": float(np.quantile(candidate_values, .99)) if len(candidate_values) else None,
-                # The KS statistic is a quantile-space measure and cannot see a tail
-                # that is 10x too long: on run 20260917 creditcard scored 0.964
-                # univariate fidelity with a 12.8x std ratio on V28. These two read
-                # the damage directly. ``outer_bin_mass_ratio`` is the share of
-                # candidate values beyond the real 1/256 and 255/256 quantiles -- the
-                # preprocessor's outermost quantile bins -- relative to the real share,
-                # so 1.0 is faithful and 3.0 means the generator piles three times the
-                # real mass onto the extremes.
+                "candidate_zero_rate": float(
+                    np.count_nonzero(candidate_values == 0) / len(candidate)
+                ),
+                "real_p99": float(np.quantile(real_values, 0.99)) if len(real_values) else None,
+                "candidate_p99": float(np.quantile(candidate_values, 0.99))
+                if len(candidate_values)
+                else None,
+                # KS alone can hide large changes in tail magnitudes.
                 "std_ratio": _std_ratio(real_values, candidate_values),
                 "outer_bin_mass_ratio": _outer_bin_mass_ratio(real_values, candidate_values),
             }
@@ -432,7 +439,8 @@ def _evaluate_associations(
         "bias_corrected": _structured_report(
             association_matrix(real_sample, schema, bias_corrected=True),
             association_matrix(candidate_sample, schema, bias_corrected=True),
-            schema, threshold,
+            schema,
+            threshold,
         ),
         "quality_score": 1.0 - mean_error,
         "mean_absolute_error": mean_error,
@@ -534,15 +542,8 @@ def _evaluate_detection(
 ) -> dict[str, Any]:
     """Cross-validated real-vs-synthetic classification.
 
-    The headline ``roc_auc`` comes from logistic regression on standardized numerics
-    and one-hot categoricals, and every baseline has been scored with it, so it stays
-    as it is. It is, however, a *linear* detector: it cannot see a lost interaction
-    between two columns, and it barely reacts to a tail that is ten times too long.
-    On run 20260917 california_housing read 0.5045 while ``population`` carried a
-    1.62x standard deviation and its strongest correlations retained ~40%. With
-    ``boosted`` a gradient-boosted classifier is fitted on the same folds and its AUC
-    is reported alongside as ``roc_auc_boosted``; it does not enter any aggregate or
-    selection score, it is there to be read.
+    Logistic regression contributes to the aggregate. The optional boosted
+    model probes nonlinear interactions on the same folds.
     """
 
     rows_per_class = min(len(real), len(candidate), max_rows // 2)
@@ -599,7 +600,12 @@ def _evaluate_detection(
             ]
         )
         boosted_probabilities = cross_val_predict(
-            boosted_pipeline, features, labels, cv=splitter, method="predict_proba", n_jobs=1,
+            boosted_pipeline,
+            features,
+            labels,
+            cv=splitter,
+            method="predict_proba",
+            n_jobs=1,
         )[:, 1]
         report["roc_auc_boosted"] = float(roc_auc_score(labels, boosted_probabilities))
         report["boosted_model"] = "cross_validated_hist_gradient_boosting"
@@ -618,30 +624,19 @@ def _resample_detection(
 ) -> dict[str, Any]:
     """Mean and spread of the linear detector's AUC over repeated candidate draws.
 
-    The headline AUC is one draw: ``min(real, candidate)`` candidate rows sampled once,
-    one fold assignment. With 20,000 generated rows and a 1,100-3,300 row holdout that
-    uses 6-16% of the candidate, and the draw matters. Over 30 draws the AUC's standard
-    deviation was 0.006-0.016 on the five benchmark datasets (runs 20260923-171525 to
-    20261212-154708 and the TabSyn outputs), which is 0.006-0.016 of
-    ``overall_quality`` at two standard deviations -- the size of most differences
-    that table has been read for. On run 20261212-154708 the single draw read 0.4963
-    where the 30-draw mean is 0.530; on 20261212-021114, same dataset, 0.5593 against
-    0.544. Their ``overall_quality`` differed by 0.028 on the single draws and by 0.008
-    on the means.
-
-    ``first`` is the headline draw and counts as one of the ``repeats``; the others use
-    ``seed + 1 ...``. The real rows are the same in every draw (all of them, when the
-    reference is the smaller side), so a difference between two candidates scored
-    against one reference is a difference between candidates. The quality score is
-    taken from the mean AUC, not averaged over draws: ``1 - |2 AUC - 1|`` folds noise
-    around 0.5 into a penalty, so the mean of the scores is biased low for a good
-    candidate.
+    Include the first draw, then increment the seed for each subsequent draw.
+    Compute quality from mean AUC to avoid penalizing random variation around 0.5.
     """
 
     values = [first]
     for offset in range(1, repeats):
         report = _evaluate_detection(
-            real, candidate, schema, seed=seed + offset, max_rows=max_rows, boosted=False,
+            real,
+            candidate,
+            schema,
+            seed=seed + offset,
+            max_rows=max_rows,
+            boosted=False,
         )
         values.append(float(report["roc_auc"]))
     aucs = np.asarray(values, dtype=np.float64)
@@ -653,31 +648,6 @@ def _resample_detection(
         "roc_auc_min": float(aucs.min()),
         "roc_auc_max": float(aucs.max()),
         "quality_score": 1.0 - abs(2.0 * mean - 1.0),
-    }
-
-
-def sample_fidelity_metrics(
-    real: pd.DataFrame, candidate: pd.DataFrame, schema: DatasetSchema, *, seed: int,
-) -> dict[str, float]:
-    """Validation-only marginal and detection errors using the report's metrics.
-
-    No downstream utility fit or test rows are needed for checkpoint selection.
-    Association error is computed separately on the validation reference's pairs.
-    """
-    real = _normalize_frame(real, schema, "validation")
-    candidate = _normalize_frame(candidate, schema, "sample")
-    _convert_date_columns(real, schema)
-    _convert_date_columns(candidate, schema)
-    columns = [_evaluate_column(real[f.name], candidate[f.name], f) for f in schema.features]
-    detection = _evaluate_detection(
-        real, candidate, schema, seed=seed, max_rows=2 * min(len(real), len(candidate)),
-    )
-    if detection["status"] != "ok":
-        raise ValueError("sample-quality selection requires at least two validation/sample rows")
-    return {
-        "sample_marginal_error": 1.0 - float(np.mean([c["quality_score"] for c in columns])),
-        "sample_detection_error": float(detection["distinguishability"]),
-        "sample_detection_auc": float(detection["roc_auc"]),
     }
 
 

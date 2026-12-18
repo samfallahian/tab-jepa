@@ -1,4 +1,4 @@
-"""Train CTGAN on a TabJEPA-Flow benchmark dataset and generate synthetic rows.
+"""Train CTGAN on a TabJEPA benchmark dataset and generate synthetic rows.
 
     python -m baselines.ctgan.run_ctgan --dataset bank_marketing
     python -m baselines.ctgan.run_ctgan --dataset bank_marketing --stage evaluate
@@ -6,10 +6,10 @@
 Reads `baselines/ctgan/configs/<dataset>.json`, which is generated from the TabJEPA
 metadata by `python -m baselines.make_inputs`. Writes:
 
-    baselines/output/ctgan/<dataset>.csv        synthetic rows
-    baselines/output/ctgan/<dataset>.model.pkl  fitted synthesizer
-    baselines/output/ctgan/<dataset>.run.json   what was actually run
-    baselines/output/ctgan/<dataset>.eval.json  scores (with --stage all/evaluate)
+    artifacts/baselines/ctgan/<dataset>.csv        synthetic rows
+    artifacts/baselines/ctgan/<dataset>.model.pkl  fitted synthesizer
+    artifacts/baselines/ctgan/<dataset>.run.json   what was actually run
+    artifacts/baselines/ctgan/<dataset>.eval.json  scores (with --stage all/evaluate)
 
 Verified against CTGAN v0.12.1 (sdv-dev/CTGAN). Behaviours this file works around,
 each read from that tag's source:
@@ -46,18 +46,17 @@ import numpy as np
 import pandas as pd
 
 from baselines.common import nulls, postprocess
-from baselines.common.datasets import BASELINES_ROOT, load_dataset, verify_against_holdout
+from baselines.common._paths import OUTPUT_ROOT
+from baselines.common.datasets import load_dataset, verify_against_holdout
 
 CONFIG_DIR = Path(__file__).resolve().parent / "configs"
-OUTPUT_DIR = BASELINES_ROOT / "output" / "ctgan"
+OUTPUT_DIR = OUTPUT_ROOT / "ctgan"
 
 
 def load_config(name: str) -> dict:
     path = CONFIG_DIR / f"{name}.json"
     if not path.is_file():
-        raise SystemExit(
-            f"No config at {path}. Generate it with: python -m baselines.make_inputs"
-        )
+        raise SystemExit(f"No config at {path}. Generate it with: python -m baselines.make_inputs")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -89,6 +88,10 @@ def train(dataset_name: str, device: str | None) -> None:
     prepared = nulls.encode(frame, encoding)
 
     discrete = list(config["discrete_columns"])
+    for name in discrete:
+        # RDT expects numpy nulls rather than nullable pandas strings.
+        if isinstance(prepared[name].dtype, pd.StringDtype):
+            prepared[name] = prepared[name].astype(object).where(prepared[name].notna(), np.nan)
     unknown = [c for c in discrete if c not in prepared.columns]
     if unknown:
         raise SystemExit(f"Config lists discrete columns not in the frame: {unknown}")
@@ -137,7 +140,7 @@ def train(dataset_name: str, device: str | None) -> None:
     run = {
         "dataset": dataset_name,
         "stage": "train",
-        "train_rows": int(len(prepared)),
+        "train_rows": len(prepared),
         "columns": list(prepared.columns),
         "discrete_columns": discrete,
         "null_encoding": encoding.to_dict(),
@@ -188,16 +191,14 @@ def sample(dataset_name: str, rows: int | None, device: str | None) -> Path:
 
     decoded = nulls.decode(raw, encoding)
     decoded = nulls.strip_indicators(decoded)
-    final, report = postprocess.finalize(
-        decoded, dataset.schema, reference=dataset.train_frame()
-    )
+    final, report = postprocess.finalize(decoded, dataset.schema, reference=dataset.train_frame())
     output = OUTPUT_DIR / f"{dataset_name}.csv"
     postprocess.write_csv(final, output)
 
     run.update(
         {
             "stage": "sample",
-            "generated_rows": int(len(final)),
+            "generated_rows": len(final),
             "sample_seconds": round(elapsed, 1),
             "postprocess": report,
             "output_csv": str(output),
@@ -234,9 +235,7 @@ def evaluate(dataset_name: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dataset", required=True)
-    parser.add_argument(
-        "--stage", default="all", choices=("all", "train", "sample", "evaluate")
-    )
+    parser.add_argument("--stage", default="all", choices=("all", "train", "sample", "evaluate"))
     parser.add_argument("--rows", type=int, help="Override rows_to_generate")
     parser.add_argument(
         "--device",

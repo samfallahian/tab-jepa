@@ -9,15 +9,16 @@ from typing import Any
 import numpy as np
 import torch
 
+from tabjepa.config import run_input_path
+from tabjepa.data.csv_loader import load_csv_dataset
+from tabjepa.data.metadata import load_metadata
 from tabjepa.data.preprocessing import TabularPreprocessor
-from tabjepa.models.model import TabJEPAFlowModel
+from tabjepa.device import configure_matmul_precision, resolve_device
+from tabjepa.matching import PredictiveMatcher
+from tabjepa.models.jepa import PredictiveEncoder
+from tabjepa.models.model import RepresentationModel
 
-# Format 3 adds the tokenizer's learned mask embedding (a new parameter, so earlier
-# weights cannot be loaded at all) and records the test split alongside train and
-# validation. Refusing 1 and 2 explicitly beats letting ``load_state_dict`` fail with
-# a bare missing-key error.
-CURRENT_FORMAT = 3
-SUPPORTED_FORMATS = (3,)
+CURRENT_FORMAT = 4
 
 
 def source_sha256(path: Path) -> str:
@@ -31,7 +32,7 @@ def source_sha256(path: Path) -> str:
 
 def save_checkpoint(
     path: str | Path,
-    model: TabJEPAFlowModel,
+    model: RepresentationModel,
     preprocessor: TabularPreprocessor,
     relationship_matrix: np.ndarray,
     config: dict[str, Any],
@@ -51,7 +52,10 @@ def save_checkpoint(
     clean_config = {key: value for key, value in config.items() if not key.startswith("_")}
     payload: dict[str, Any] = {
         "format_version": CURRENT_FORMAT,
-        "model_state": model.state_dict(),
+        "architecture": "predictive_matching",
+        "predictor_state": {
+            k: v for k, v in model.jepa.state_dict().items() if not k.startswith("target_")
+        },
         "preprocessor": preprocessor.to_state_dict(),
         "relationship_matrix": relationship_matrix.tolist(),
         "config": clean_config,
@@ -62,42 +66,101 @@ def save_checkpoint(
     return checkpoint_path
 
 
-def load_split(path: str | Path) -> dict[str, Any] | None:
-    """Return the persisted train/validation split, or ``None`` if absent.
-
-    Version 1 checkpoints predate split persistence and always return ``None``.
-    """
-
-    payload = torch.load(
-        Path(path).expanduser().resolve(), map_location="cpu", weights_only=False
-    )
-    split = payload.get("split")
-    return dict(split) if split is not None else None
-
-
-def load_checkpoint(
-    path: str | Path,
-    device: torch.device,
-) -> tuple[TabJEPAFlowModel, TabularPreprocessor, dict[str, Any]]:
-    checkpoint_path = Path(path).expanduser().resolve()
-    payload = torch.load(checkpoint_path, map_location=device, weights_only=False)
-    version = payload.get("format_version")
-    if version not in SUPPORTED_FORMATS:
+def _read(path):
+    payload = torch.load(Path(path).expanduser().resolve(), map_location="cpu", weights_only=True)
+    if (
+        payload.get("format_version") != CURRENT_FORMAT
+        or payload.get("architecture") != "predictive_matching"
+    ):
         raise ValueError(
-            f"Unsupported checkpoint format: {version}. Formats 1 and 2 predate the "
-            "tokenizer's learned mask embedding, so their weights no longer fit the "
-            "model; retrain to produce a format "
-            f"{CURRENT_FORMAT} checkpoint."
+            f"Unsupported checkpoint format. Retrain for matching format {CURRENT_FORMAT}."
         )
+    return payload
+
+
+def _restore(payload, device):
     preprocessor = TabularPreprocessor.from_state_dict(payload["preprocessor"])
     relationship = torch.as_tensor(payload["relationship_matrix"], dtype=torch.float32)
     config = payload["config"]
-    model = TabJEPAFlowModel(
-        preprocessor.schema,
-        preprocessor,
-        relationship,
-        config["model"],
-    ).to(device)
-    model.load_state_dict(payload["model_state"])
-    model.eval()
-    return model, preprocessor, config
+    model = PredictiveEncoder(preprocessor.schema, preprocessor, relationship, config["model"])
+    model.load_state_dict(payload["predictor_state"], strict=True)
+    return model.to(device).eval().requires_grad_(False), preprocessor, config
+
+
+def load_checkpoint(path, device):
+    """Restore only the frozen predictor. Use load_matcher for synthesis."""
+    return _restore(_read(path), device)
+
+
+def verified_indices(split, rows):
+    if rows != split.get("source_rows"):
+        raise ValueError("Source CSV row count differs from the checkpoint")
+    indices = []
+    for name in ("train_indices", "validation_indices", "test_indices"):
+        part = np.asarray(split.get(name, []))
+        if (
+            part.ndim != 1
+            or not part.size
+            or part.dtype.kind not in "iu"
+            or part.min() < 0
+            or part.max() >= rows
+        ):
+            raise ValueError(f"Invalid checkpoint {name}")
+        indices.append(part)
+    combined = np.concatenate(indices)
+    if len(np.unique(combined)) != len(combined):
+        raise ValueError("Checkpoint split indices must be unique and disjoint")
+    return indices
+
+
+def verified_source(split, source_path, metadata):
+    if source_sha256(source_path) != split.get("source_sha256"):
+        raise ValueError("Source CSV fingerprint differs from the checkpoint")
+    if source_sha256(metadata.source_path) != split.get("metadata_sha256"):
+        raise ValueError("Metadata fingerprint differs from the checkpoint")
+    source = load_csv_dataset(source_path, metadata)
+    return source, verified_indices(split, len(source))
+
+
+def load_matcher(path, device="auto", *, source_csv=None, metadata=None):
+    """Build the private donor store from verified training positions only."""
+    path = Path(path).expanduser().resolve()
+    payload = _read(path)
+    split = payload["split"]
+    data = payload["config"]["data"]
+    run = path.parent.parent
+    source = (
+        Path(source_csv).expanduser().resolve()
+        if source_csv
+        else run_input_path(split["source_csv"], run)
+    )
+    snapshot = path.with_name("metadata.yaml")
+    meta = load_metadata(
+        metadata or (snapshot if snapshot.is_file() else run_input_path(data["metadata_path"], run))
+    )
+    frame, (indices, _, _) = verified_source(split, source, meta)
+    model, pre, config = _restore(payload, resolve_device(str(device)))
+    configure_matmul_precision(config.get("float32_matmul_precision"))
+    if (
+        pre.schema.features != meta.schema.features
+        or pre.schema.constraints != meta.schema.constraints
+        or pre.schema.name != meta.schema.name
+    ):
+        raise ValueError("Metadata does not match the checkpoint schema")
+    matcher = PredictiveMatcher(
+        model,
+        pre,
+        frame.iloc[indices],
+        source_ids=indices,
+        provenance={
+            "checkpoint_sha256": source_sha256(path),
+            "source_sha256": split["source_sha256"],
+            "metadata_sha256": split["metadata_sha256"],
+            "split_seed": split["seed"],
+            "device": str(next(model.parameters()).device),
+        },
+        **config["matching"],
+    )
+    matcher.source_path = source
+    matcher.metadata_path = meta.source_path
+    return matcher

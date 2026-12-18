@@ -28,12 +28,14 @@ def test_training_without_config_uses_defaults(tmp_path, dataset, monkeypatch):
     [settings] = received
     assert settings["data"]["csv_path"] == str(tmp_path / "data.csv")
     assert settings["data"]["metadata_path"] == str(tmp_path / "metadata.yaml")
-    assert settings["output"]["directory"] == str(tmp_path / "artifacts/Demo-dataset")
-    assert settings["training"]["flow_selection"] == "auto"
+    assert settings["output"]["directory"] == str(tmp_path / "artifacts/models/Demo-dataset")
+    assert settings["matching"]["blocks"] == [["value"]]
     assert settings["training"]["learning_rate"] == 0.0003
 
 
-@pytest.mark.parametrize("flags", [[], ["--csv-path", "data.csv"], ["--metadata-path", "meta.yaml"]])
+@pytest.mark.parametrize(
+    "flags", [[], ["--csv-path", "data.csv"], ["--metadata-path", "meta.yaml"]]
+)
 def test_training_without_config_requires_both_data_paths(flags, monkeypatch, capsys):
     monkeypatch.setattr(sys, "argv", ["tabjepa-train", *flags])
     with pytest.raises(SystemExit) as error:
@@ -63,23 +65,22 @@ def test_generated_config_runs_with_only_config_flag(tmp_path, dataset, monkeypa
     [settings] = received
     assert settings["data"]["csv_path"] == str(tmp_path / "data.csv")
     assert settings["data"]["metadata_path"] == str(tmp_path / "metadata.yaml")
-    assert settings["output"]["directory"] == str(tmp_path / "artifacts/Demo-dataset")
+    assert settings["output"]["directory"] == str(tmp_path / "artifacts/models/Demo-dataset")
 
 
 def test_generator_accepts_config_and_artifact_destinations(tmp_path, dataset, monkeypatch):
-    monkeypatch.setattr(sys, "argv", [
-        "tabjepa-generate-config", *dataset,
-        "--output", "nested/configs/custom.yaml", "--output-directory", "results/demo",
-    ])
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "tabjepa-generate-config",
+            *dataset,
+            "--output",
+            "nested/configs/custom.yaml",
+            "--output-directory",
+            "results/demo",
+        ],
+    )
     config.main()
     settings = config.load_config(tmp_path / "nested/configs/custom.yaml")
     assert settings["output"]["directory"] == str(tmp_path / "results/demo")
-
-
-@pytest.mark.parametrize("rows, expected", [(45, "loss"), (100, "sample_quality")])
-def test_auto_flow_selection_uses_actual_validation_size(rows, expected):
-    settings = {"flow_selection": "auto", "association_rows": 2000}
-    resolved = train._resolve_training_config(settings, rows)
-    assert resolved["flow_selection"] == expected
-    assert resolved["association_rows"] == (2000 if expected == "sample_quality" else 0)
-    assert settings["flow_selection"] == "auto"
