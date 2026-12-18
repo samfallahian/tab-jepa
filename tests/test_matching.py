@@ -151,3 +151,24 @@ def test_count_bounds_receive_decoded_prefix_only():
     sample = matcher.sample(len(frame), 17)
     assert sample["count"].eq(sample["limit"]).all()
     assert sample["count"].sum() == frame["count"].sum()
+
+
+def test_screened_matching_replenishes_partial_batches(example):
+    train, pre, jepa = example
+    matcher = PredictiveMatcher(jepa, pre, train, [("region", "code"), ("label",), ("amount",)])
+    frame, rejected = matcher.sample_screened(80, 17)
+    assert len(frame) == 80
+    assert not pd.MultiIndex.from_frame(frame).isin(pd.MultiIndex.from_frame(train)).any()
+    assert rejected >= 0
+    pd.testing.assert_frame_equal(frame, matcher.sample_screened(80, 17)[0])
+
+
+def test_screened_matching_fails_if_only_training_rows_possible():
+    schema = DatasetSchema("constant", (
+        FeatureSpec("x", FeatureKind.COUNT), FeatureSpec("y", FeatureKind.COUNT)
+    ))
+    frame = pd.DataFrame({"x": [1] * 20, "y": [2] * 20})
+    pre = TabularPreprocessor(schema).fit(frame)
+    matcher = PredictiveMatcher(None, pre, frame, [("x",), ("y",)])
+    with pytest.raises(RuntimeError, match="non-copy"):
+        matcher.sample_screened(3, 17, max_extra_batches=1)

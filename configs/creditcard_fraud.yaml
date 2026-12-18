@@ -17,7 +17,7 @@ model:
   zero_inflated_likelihood: legacy
   numeric_likelihood_bins: quantile
   # Fold logistic mass past the encoded range back inside instead of truncating it
-  # onto the edge; see MixtureLogisticHead.__init__ and MODEL_REVIEW_20260917.md 2c.
+  # onto the edge; see MixtureLogisticHead.__init__ and CONFIG_INSTRUCTION.md.
   numeric_boundary: reflect
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
@@ -32,7 +32,7 @@ model:
   # validation flow loss -19% / -21% at the stop, training loss level with validation instead
   # of 17-22% above it, retention +1.9 / +2.5 points. At 227,847 training rows the flow is
   # further from overfitting than on any benchmark table. Not yet run on this dataset.
-  # See RUN_REVIEW_20261210.md.
+  # See MODEL_REVIEW.md.
   flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4
@@ -61,7 +61,7 @@ training:
   # retention moved -0.5 to +3.5 points, beyond the band on Online Shoppers and Bank. The
   # selection score is dominated by the scatter of its detection term. The plateau trigger
   # below is unchanged; the fixed 580+120 schedule stays specific to Online Shoppers and Bank.
-  # Not yet run on this dataset. See RUN_REVIEW_20261212_ROUND2.md.
+  # Not yet run on this dataset. See MODEL_REVIEW.md.
   flow_checkpoint: final
   flow_quality_interval: 10
   # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's

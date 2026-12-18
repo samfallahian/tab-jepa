@@ -1,6 +1,6 @@
 {
   "dataset": "adult",
-  "rows_to_generate": 20000,
+  "rows_to_generate": 5000,
   "seed": 17,
   "null_encoded_columns": [],
   "generator_config": {

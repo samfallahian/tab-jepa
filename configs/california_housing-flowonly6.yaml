@@ -1,6 +1,6 @@
 # EXPERIMENT (2026-12-12): flow depth on a FROZEN representation, depth 6 arm.
 # RESULT (run 20261212-flowonly6): retention 86.0% selected / 85.5% final; the depth-8 arm 86.2%
-# / 87.4%. Depth not credited (RUN_REVIEW_20261212_ROUND2.md).
+# / 87.4%. Depth not credited (MODEL_REVIEW.md).
 # SPENT: the standard config has changed since this ran, so the comparison described below is
 # no longer one variable. Kept as the record of what ran; rebase it before any rerun.
 # Run 20261212-142754 (flow8) was not a one-variable comparison: the flow is built before the
@@ -12,7 +12,7 @@
 # flow stage on the representation of 20261212-142754, which measures how far one flow stage
 # sits from another.
 # Differs from configs/california_housing.yaml by flow_source_checkpoint, flow_checkpoint and the
-# output directory. See RUN_REVIEW_20261212.md.
+# output directory. See MODEL_REVIEW.md.
 # Run: scripts/run_benchmarks.sh --datasets california_housing --config-suffix flowonly6 --isolate-checkpoints
 # Current benchmark recipe promoted from the September 13 quality experiments.
 # Trains representation then frozen-backbone flow; no source checkpoint required.
@@ -34,7 +34,7 @@ model:
   zero_inflated_likelihood: legacy
   numeric_likelihood_bins: quantile
   # Fold logistic mass past the encoded range back inside instead of truncating it
-  # onto the edge; see MixtureLogisticHead.__init__ and MODEL_REVIEW_20260917.md 2c.
+  # onto the edge; see MixtureLogisticHead.__init__ and CONFIG_INSTRUCTION.md.
   numeric_boundary: reflect
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
@@ -47,7 +47,7 @@ model:
   # No dropout in the velocity network (promoted 2026-12-11). Run 20261211-160559 against
   # 20261211-001208 on MAGIC / California Housing: validation flow loss -7% at epoch 250 and
   # -19% / -21% at the stop (the stage also ran 110 / 130 epochs longer), training loss level
-  # with validation, retention +1.9 / +2.5 points. See RUN_REVIEW_20261210.md.
+  # with validation, retention +1.9 / +2.5 points. See MODEL_REVIEW.md.
   flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4

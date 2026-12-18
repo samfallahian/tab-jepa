@@ -434,7 +434,7 @@ class MixtureLogisticHead(nn.Module):
         of ``1`` than to that of ``0``. Run 20261210-135219, sampled that way with two
         refinement rounds, came out 10-20 points short of the real zero rate on the
         coupled count/duration columns; a small-model replay shows the same direction
-        (RUN_REVIEW_20261210.md), the full-size attribution was not yet confirmed when
+        (MODEL_REVIEW.md), the full-size attribution was not yet confirmed when
         this was written.
 
         Snapping is ``encode(decode(x))`` restricted to tied values: the canonical

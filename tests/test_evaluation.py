@@ -117,7 +117,7 @@ def test_tail_diagnostics_see_what_the_ks_statistic_cannot(
     # The boosted detector is a report field only; aggregates are unchanged in form.
     assert set(report.aggregate) == {
         "univariate_fidelity", "association_fidelity", "detection_quality",
-        "constraint_validity", "overall_quality",
+        "constraint_validity", "overall_quality", "overall_quality_resampled",
     }
 
     identical = evaluate_data(real, real.copy(), evaluation_schema)
@@ -277,7 +277,7 @@ def test_detection_repeats_add_a_mean_and_spread_without_moving_the_headline(
     candidate = pd.concat([evaluation_frame] * 4, ignore_index=True)
     candidate["value"] = candidate["value"] + rng.normal(scale=0.5, size=len(candidate))
 
-    single = evaluate_data(real, candidate, evaluation_schema)
+    single = evaluate_data(real, candidate, evaluation_schema, detection_repeats=1)
     repeated = evaluate_data(real, candidate, evaluation_schema, detection_repeats=6)
 
     assert "resampled" not in single.detection
@@ -302,3 +302,63 @@ def test_detection_repeats_add_a_mean_and_spread_without_moving_the_headline(
 
     with pytest.raises(ValueError, match="detection_repeats"):
         evaluate_data(real, candidate, evaluation_schema, detection_repeats=0)
+
+
+def test_full_test_utility_uses_only_separate_training_data(evaluation_frame, evaluation_schema):
+    test = evaluation_frame.iloc[:40].copy()
+    test.loc[0, "outcome"] = None
+    train = evaluation_frame.iloc[40:].copy()
+    candidate = train.copy()
+    candidate["outcome"] = candidate.outcome.map({"yes": "no", "no": "yes"})
+    report = evaluate_data(test, candidate, evaluation_schema, train=train)
+    assert report.detection["resampled"]["repeats"] == 20
+    assert report.utility["test_rows"] == 39
+    assert report.utility["candidate_train_rows"] == report.utility["real_train_rows"] == 120
+    assert report.utility["real_train_score"] > report.utility["candidate_train_score"]
+    assert report.privacy["training"]["candidate_matches"] == 0
+    assert report.privacy["training"]["predictors"]["candidate_rate"] == 1
+    assert report.overview["real_rows"] == 40
+    alone = evaluate_data(test, candidate, evaluation_schema, detection_repeats=1)
+    assert alone.utility["candidate_train_score"] == report.utility["candidate_train_score"]
+    assert alone.utility["real_train_score"] is alone.utility["relative_score"] is None
+    assert alone.utility["test_rows"] == 39
+    assert "training" not in alone.privacy
+
+
+def test_regression_full_test_no_refit_and_canonical_matches():
+    schema = DatasetSchema("toy", (
+        FeatureSpec("group", FeatureKind.CATEGORICAL, nullable=True),
+        FeatureSpec("x", FeatureKind.COUNT),
+        FeatureSpec("y", FeatureKind.CONTINUOUS, role=FeatureRole.TARGET),
+    ))
+    train = pd.DataFrame({"group": [1, 2] * 10, "x": range(20), "y": range(20)})
+    candidate = train.astype(float)
+    test = candidate.iloc[:10].copy()
+    test["y"] += 100
+    result = evaluate_data(test, candidate, schema, train=train, detection_repeats=1)
+    assert result.utility["test_rows"] == 10
+    assert result.utility["real_train_score"] > 99
+    assert result.utility["relative_score"] == pytest.approx(1)
+    assert result.privacy["training"]["candidate_unique_rate"] == 1
+    assert result.privacy["training"]["reference_matches"] == 0
+    assert result.privacy["training"]["predictors"]["reference_rate"] == 1
+    assert result.associations["structured"]["pairs"] > 0
+    assert result.associations["bias_corrected"]["retention"] is not None
+
+
+def test_imputation_cannot_train_on_its_own_test_rows(evaluation_frame, evaluation_schema):
+    result = evaluate_data(evaluation_frame, evaluation_frame, evaluation_schema,
+                           incomplete=evaluation_frame, detection_repeats=1)
+    assert result.utility["status"] == "skipped"
+
+
+def test_boolean_labels_retain_their_declared_support():
+    schema = DatasetSchema("flags", (
+        FeatureSpec("flag", FeatureKind.BOOLEAN, categories=("False", "True")),
+        FeatureSpec("number", FeatureKind.COUNT),
+    ))
+    frame = pd.DataFrame({"flag": [False, True] * 8, "number": range(16)})
+    report = evaluate_data(frame, frame.astype({"flag": str}), schema, detection_repeats=1)
+    assert report.aggregate["constraint_validity"] == 1
+    assert report.columns[0]["unknown_category_rate"] == 0
+    assert report.privacy["exact_match_rate"] == 1

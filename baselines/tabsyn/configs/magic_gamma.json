@@ -1,6 +1,6 @@
 {
   "dataset": "magic_gamma",
-  "rows_to_generate": 20000,
+  "rows_to_generate": 5000,
   "seed": 17,
   "target": "Class",
   "task_type": "binclass",

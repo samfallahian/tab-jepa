@@ -8,6 +8,7 @@ separate.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
@@ -25,11 +26,17 @@ from sklearn.metrics import (
     r2_score,
     roc_auc_score,
 )
-from sklearn.model_selection import StratifiedKFold, cross_val_predict, train_test_split
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
-from tabjepa.association import association_matrix
+from tabjepa.association import (
+    STRUCTURE_THRESHOLD,
+    association_matrix,
+    mean_absolute_error,
+    retention,
+    structured_pairs,
+)
 from tabjepa.canonical import canonical_key
 from tabjepa.constraints import ConstraintEngine
 from tabjepa.data.dates import date_strings, numeric_values
@@ -66,10 +73,14 @@ def evaluate_data(
     incomplete: pd.DataFrame | None = None,
     seed: int = 17,
     max_detection_rows: int = 20_000,
-    detection_repeats: int = 1,
+    detection_repeats: int = 20,
+    train: pd.DataFrame | None = None,
+    association_threshold: float = STRUCTURE_THRESHOLD,
 ) -> EvaluationReport:
     """Compare generated or imputed data with real reference data.
 
+    ``real`` is the full test set. Supply separate real training rows in ``train``
+    for a utility baseline and training overlap screens. Never fit on test rows.
     ``incomplete`` is optional.  When supplied, its null cells define the cells
     that were imputed and all three frames must be row-aligned.
 
@@ -91,15 +102,29 @@ def evaluate_data(
     if real.empty or candidate.empty:
         raise ValueError("real and candidate data must each contain at least one row")
 
+    if train is not None:
+        train = _normalize_frame(train, schema, "train")
+        if train.empty:
+            raise ValueError("train data must contain at least one row")
     warnings: list[str] = []
     if len(real) < 100 or len(candidate) < 100:
         warnings.append(
             "Fewer than 100 rows were supplied in at least one dataset; estimates may be noisy."
         )
 
-    associations = _evaluate_associations(real, candidate, schema, seed=seed)
+    selected_target = target or _default_target(schema)
+    if selected_target is not None and selected_target not in schema.column_names:
+        raise ValueError(f"Unknown target column: {selected_target!r}")
+    associations = _evaluate_associations(
+        real, candidate, schema, seed=seed, threshold=association_threshold
+    )
     constraints = _evaluate_constraints(candidate, candidate_source, schema)
     privacy = _evaluate_exact_matches(real, candidate)
+    if train is not None:
+        privacy["training"] = _training_matches(train, real, candidate, selected_target)
+        if privacy["training"]["candidate_matches"]:
+            warnings.append("Some candidate rows exactly match training rows.")
+        _convert_date_columns(train, schema)
     _convert_date_columns(real, schema)
     _convert_date_columns(candidate, schema)
     column_metrics = [
@@ -124,19 +149,23 @@ def evaluate_data(
             repeats=detection_repeats, first=float(detection["roc_auc"]),
         )
 
-    selected_target = target or _default_target(schema)
     utility = None
     if selected_target is not None:
-        if selected_target not in schema.column_names:
-            raise ValueError(f"Unknown target column: {selected_target!r}")
-        utility = _evaluate_utility(real, candidate, schema, selected_target, seed)
+        if incomplete is not None:
+            utility = {"status": "skipped", "target": selected_target,
+                       "reason": "Imputations share rows with the test set."}
+        else:
+            utility = _evaluate_utility(real, candidate, schema, selected_target, seed, train)
+            if train is None:
+                warnings.append("No real training split supplied. Utility has no real baseline.")
         if utility.get("status") != "ok":
             warnings.append(str(utility["reason"]))
 
+    if constraints["rows_with_any_violation"]:
+        warnings.append(f"{constraints['rows_with_any_violation']} candidate rows violate metadata.")
     if privacy["exact_match_rate"] > 0:
         warnings.append(
-            "Some candidate rows exactly match real rows. This is a screening signal, not a "
-            "formal privacy or membership-inference assessment."
+            "Some candidate rows exactly match reference rows."
         )
 
     imputation = None
@@ -175,6 +204,7 @@ def evaluate_data(
         overview={
             "dataset": schema.name,
             "real_rows": len(real),
+            "train_rows": len(train) if train is not None else None,
             "candidate_rows": len(candidate),
             "columns": len(schema.features),
             "target": selected_target,
@@ -207,14 +237,19 @@ def _normalize_frame(frame: pd.DataFrame, schema: DatasetSchema, label: str) -> 
                 numeric_values(normalized[feature.name], feature), feature.date_format
             )
         elif feature.is_numeric:
-            normalized[feature.name] = pd.to_numeric(normalized[feature.name], errors="coerce")
+            numeric = pd.to_numeric(normalized[feature.name], errors="coerce")
+            normalized[feature.name] = numeric.where(np.isfinite(numeric))
         else:
             values = normalized[feature.name]
-            normalized[feature.name] = pd.Series(
-                np.where(values.isna(), np.nan, values.astype(str)),
-                index=normalized.index,
-                dtype=object,
-            )
+            # Preserve boolean labels and exact spellings when the vocabulary
+            # distinguishes numeric-looking strings (such as "1" and "1.0").
+            keys = [canonical_key(v) for v in feature.categories]
+            ambiguous = {k for k, count in Counter(keys).items() if count > 1}
+            lookup = {}
+            for value in pd.unique(values.dropna()):
+                key = canonical_key(str(value))
+                lookup[value] = str(value) if key in ambiguous else key
+            normalized[feature.name] = values.map(lookup).astype(object)
     return normalized
 
 
@@ -276,8 +311,9 @@ def _evaluate_column(real: pd.Series, candidate: pd.Series, feature: FeatureSpec
     else:
         tv, js = _categorical_distances(real, candidate)
         distribution_quality = 1.0 - tv
-        declared = set(feature.categories)
+        declared = {canonical_key(v) for v in feature.categories}
         observed = candidate.dropna().astype(str)
+        declared.update(feature.categories)
         unknown_rate = (
             float((~observed.isin(declared)).mean()) if declared and len(observed) else 0.0
         )
@@ -374,7 +410,10 @@ def _evaluate_associations(
     *,
     seed: int,
     max_rows: int = 20_000,
+    threshold: float = STRUCTURE_THRESHOLD,
 ) -> dict[str, Any]:
+    if not 0 <= threshold <= 1:
+        raise ValueError("association_threshold must be between zero and one")
     real_sample = real.sample(min(len(real), max_rows), random_state=seed)
     candidate_sample = candidate.sample(min(len(candidate), max_rows), random_state=seed)
     real_matrix = association_matrix(real_sample, schema)
@@ -389,6 +428,12 @@ def _evaluate_associations(
         maximum_error = float(np.max(differences))
     return {
         "metric": "mixed_type_association_difference",
+        "structured": _structured_report(real_matrix, candidate_matrix, schema, threshold),
+        "bias_corrected": _structured_report(
+            association_matrix(real_sample, schema, bias_corrected=True),
+            association_matrix(candidate_sample, schema, bias_corrected=True),
+            schema, threshold,
+        ),
         "quality_score": 1.0 - mean_error,
         "mean_absolute_error": mean_error,
         "maximum_absolute_error": maximum_error,
@@ -397,6 +442,26 @@ def _evaluate_associations(
         "column_order": schema.column_names,
         "real_matrix": real_matrix.tolist(),
         "candidate_matrix": candidate_matrix.tolist(),
+    }
+
+
+def _structured_report(real, candidate, schema, threshold):
+    pairs = structured_pairs(real, threshold)
+    weakest = sorted(pairs, key=lambda pair: candidate[pair] / real[pair])[:8]
+    return {
+        "threshold": threshold,
+        "pairs": len(pairs),
+        "retention": retention(real, candidate, pairs) if pairs else None,
+        "assoc_error": mean_absolute_error(real, candidate, pairs) if pairs else None,
+        "weakest_pairs": [
+            {
+                "columns": [schema.column_names[i], schema.column_names[j]],
+                "real": float(real[i, j]),
+                "synthetic": float(candidate[i, j]),
+                "kept": min(1.0, float(candidate[i, j] / real[i, j])),
+            }
+            for i, j in weakest
+        ],
     }
 
 
@@ -636,142 +701,147 @@ def _evaluate_utility(
     schema: DatasetSchema,
     target: str,
     seed: int,
+    train: pd.DataFrame | None = None,
 ) -> dict[str, Any]:
     feature = schema.feature(target)
-    real_valid = real.loc[real[target].notna()].copy()
-    candidate_valid = candidate.loc[candidate[target].notna()].copy()
-    if len(real_valid) < 10 or len(candidate_valid) < 5:
+    test_real = real.dropna(subset=[target])
+    candidate_valid = candidate.dropna(subset=[target])
+    train_real = train.dropna(subset=[target]) if train is not None else None
+    info = {
+        "target": target,
+        "protocol": "train_vs_candidate" if train is not None else "candidate_only",
+        "test_rows": len(test_real),
+        "real_train_rows": len(train_real) if train_real is not None else None,
+        "candidate_train_rows": len(candidate_valid),
+    }
+    predictors = [name for name in schema.column_names if name != target]
+    if not predictors or len(test_real) < 2 or len(candidate_valid) < 2:
         return {
+            **info,
             "status": "skipped",
-            "target": target,
-            "reason": "Utility requires at least 10 labeled real rows and 5 candidate rows.",
+            "reason": "Utility requires predictors and at least two labeled test and candidate rows.",
         }
-    predictor_columns = [name for name in schema.column_names if name != target]
-    if not predictor_columns:
-        return {
-            "status": "skipped",
-            "target": target,
-            "reason": "Utility requires at least one predictor column.",
-        }
-    stratify = real_valid[target] if not feature.is_numeric else None
-    if stratify is not None and stratify.value_counts().min() < 2:
-        return {
-            "status": "skipped",
-            "target": target,
-            "reason": "Every real target class needs at least two rows for utility evaluation.",
-        }
-    test_size: float | int = 0.25
-    if stratify is not None:
-        test_size = max(int(np.ceil(len(real_valid) * 0.25)), stratify.nunique())
-    train_real, test_real = train_test_split(
-        real_valid,
-        test_size=test_size,
-        random_state=seed,
-        stratify=stratify,
-    )
-    transformer = _feature_transformer(schema, excluded={target})
-    if feature.is_numeric:
-        baseline = Pipeline([("preprocess", transformer), ("model", Ridge(alpha=1.0))])
-        synthetic = Pipeline(
-            [("preprocess", _feature_transformer(schema, {target})), ("model", Ridge(alpha=1.0))]
+
+    def predict(data):
+        model = (
+            Ridge(alpha=1.0)
+            if feature.is_numeric
+            else LogisticRegression(max_iter=1_000, class_weight="balanced", random_state=seed)
         )
-        baseline.fit(train_real[predictor_columns], train_real[target].astype(float))
-        synthetic.fit(candidate_valid[predictor_columns], candidate_valid[target].astype(float))
+        pipeline = Pipeline(
+            [("preprocess", _feature_transformer(schema, {target})), ("model", model)]
+        )
+        pipeline.fit(data[predictors], data[target].astype(float if feature.is_numeric else str))
+        return pipeline.predict(test_real[predictors])
+
+    if feature.is_numeric:
+        if train_real is not None and len(train_real) < 2:
+            return {**info, "status": "skipped", "reason": "Too few labeled training rows."}
         truth = test_real[target].astype(float)
-        baseline_prediction = baseline.predict(test_real[predictor_columns])
-        candidate_prediction = synthetic.predict(test_real[predictor_columns])
-        baseline_rmse = float(np.sqrt(mean_squared_error(truth, baseline_prediction)))
-        candidate_rmse = float(np.sqrt(mean_squared_error(truth, candidate_prediction)))
+        predicted = predict(candidate_valid)
+        rmse = float(np.sqrt(mean_squared_error(truth, predicted)))
+        baseline = predict(train_real) if train_real is not None else None
+        base_rmse = (
+            float(np.sqrt(mean_squared_error(truth, baseline))) if baseline is not None else None
+        )
         return {
+            **info,
             "status": "ok",
             "task": "regression",
-            "target": target,
-            "test_rows": len(test_real),
             "metric": "rmse",
-            "real_train_score": baseline_rmse,
-            "candidate_train_score": candidate_rmse,
-            "relative_score": baseline_rmse / max(candidate_rmse, 1e-12),
-            "real_train_r2": float(r2_score(truth, baseline_prediction)),
-            "candidate_train_r2": float(r2_score(truth, candidate_prediction)),
+            "real_train_score": base_rmse,
+            "candidate_train_score": rmse,
+            "relative_score": base_rmse / rmse if base_rmse is not None and rmse else None,
+            "real_train_r2": float(r2_score(truth, baseline)) if baseline is not None else None,
+            "candidate_train_r2": float(r2_score(truth, predicted)),
         }
 
     target_counts = {
-        "real_target_counts": {str(k): int(v) for k, v in real_valid[target].astype(str).value_counts().items()},
-        "candidate_target_counts": {str(k): int(v) for k, v in candidate_valid[target].astype(str).value_counts().items()},
+        "real_target_counts": {
+            str(k): int(v) for k, v in test_real[target].astype(str).value_counts().items()
+        },
+        "candidate_target_counts": {
+            str(k): int(v) for k, v in candidate_valid[target].astype(str).value_counts().items()
+        },
     }
-    real_classes = set(real_valid[target].astype(str))
+    real_classes = set(test_real[target].astype(str))
     candidate_classes = set(candidate_valid[target].astype(str))
     # Absolute marginal error can hide a missing rare class. Compare rates,
     # rather than counts, because real and synthetic table sizes often differ.
     target_counts["target_prevalence"] = {}
     for label in sorted(real_classes | candidate_classes):
-        real_rate = target_counts["real_target_counts"].get(label, 0) / len(real_valid)
-        candidate_rate = target_counts["candidate_target_counts"].get(label, 0) / len(candidate_valid)
+        real_rate = target_counts["real_target_counts"].get(label, 0) / len(test_real)
+        candidate_rate = target_counts["candidate_target_counts"].get(label, 0) / len(
+            candidate_valid
+        )
         target_counts["target_prevalence"][label] = {
             "real_rate": real_rate,
             "candidate_rate": candidate_rate,
             "candidate_to_real_ratio": candidate_rate / real_rate if real_rate else None,
         }
-    if len(real_classes) < 2 or len(candidate_classes) < 2:
+    if (
+        len(real_classes) < 2
+        or len(candidate_classes) < 2
+        or (train_real is not None and train_real[target].nunique() < 2)
+    ):
         return {
             "status": "skipped",
-            "target": target,
+            **info,
             "reason": "Classification utility requires at least two target classes in each dataset.",
             **target_counts,
         }
-    baseline = Pipeline(
-        [
-            ("preprocess", transformer),
-            (
-                "model",
-                LogisticRegression(max_iter=1_000, class_weight="balanced", random_state=seed),
-            ),
-        ]
-    )
-    synthetic = Pipeline(
-        [
-            ("preprocess", _feature_transformer(schema, {target})),
-            (
-                "model",
-                LogisticRegression(max_iter=1_000, class_weight="balanced", random_state=seed),
-            ),
-        ]
-    )
-    baseline.fit(train_real[predictor_columns], train_real[target].astype(str))
-    synthetic.fit(candidate_valid[predictor_columns], candidate_valid[target].astype(str))
     truth = test_real[target].astype(str)
-    baseline_prediction = baseline.predict(test_real[predictor_columns])
-    candidate_prediction = synthetic.predict(test_real[predictor_columns])
-    baseline_balanced = float(balanced_accuracy_score(truth, baseline_prediction))
+    baseline_prediction = predict(train_real) if train_real is not None else None
+    candidate_prediction = predict(candidate_valid)
+    baseline_balanced = (
+        float(balanced_accuracy_score(truth, baseline_prediction))
+        if baseline_prediction is not None
+        else None
+    )
     candidate_balanced = float(balanced_accuracy_score(truth, candidate_prediction))
     labels = sorted(real_classes | candidate_classes)
     precision, recall, f1, support = precision_recall_fscore_support(
-        truth, candidate_prediction, labels=labels, zero_division=0,
+        truth,
+        candidate_prediction,
+        labels=labels,
+        average=None,
+        zero_division=0,
     )
-    _, baseline_recall, _, _ = precision_recall_fscore_support(
-        truth, baseline_prediction, labels=labels, zero_division=0,
-    )
-    per_class = {label: {"test_support": int(support[i]),
-                         "candidate_precision": float(precision[i]),
-                         "candidate_recall": float(recall[i]),
-                         "candidate_f1": float(f1[i]),
-                         "real_train_recall": float(baseline_recall[i])}
-                 for i, label in enumerate(labels)}
+    baseline_recall = None
+    if baseline_prediction is not None:
+        _, baseline_recall, _, _ = precision_recall_fscore_support(
+            truth,
+            baseline_prediction,
+            labels=labels,
+            average=None,
+            zero_division=0,
+        )
+    per_class = {
+        label: {
+            "test_support": int(support[i]),
+            "candidate_precision": float(precision[i]),
+            "candidate_recall": float(recall[i]),
+            "candidate_f1": float(f1[i]),
+            "real_train_recall": float(baseline_recall[i]) if baseline_recall is not None else None,
+        }
+        for i, label in enumerate(labels)
+    }
 
     return {
         "status": "ok",
         "task": "classification",
         **target_counts,
         "per_class": per_class,
-        "target": target,
-        "test_rows": len(test_real),
+        **info,
         "metric": "balanced_accuracy",
         "real_train_score": baseline_balanced,
         "candidate_train_score": candidate_balanced,
-        "relative_score": candidate_balanced / max(baseline_balanced, 1e-12),
+        "relative_score": candidate_balanced / baseline_balanced if baseline_balanced else None,
         "real_train_macro_f1": float(
             f1_score(truth, baseline_prediction, average="macro", zero_division=0)
-        ),
+        )
+        if baseline_prediction is not None
+        else None,
         "candidate_train_macro_f1": float(
             f1_score(truth, candidate_prediction, average="macro", zero_division=0)
         ),
@@ -789,7 +859,9 @@ def _evaluate_constraints(
         if feature.is_numeric:
             parsed = numeric_values(source[feature.name], feature)
             kind = "date" if feature.is_date else "numeric"
-            masks[f"{feature.name}_{kind}_parse"] = source[feature.name].notna() & parsed.isna()
+            masks[f"{feature.name}_{kind}_parse"] = source[feature.name].notna() & (
+                parsed.isna() | ~np.isfinite(parsed)
+            )
     row_violation = pd.Series(False, index=candidate.index)
     counts: dict[str, int] = {}
     rates: dict[str, float] = {}
@@ -806,10 +878,32 @@ def _evaluate_constraints(
     }
 
 
+def _match_keys(frame: pd.DataFrame) -> pd.MultiIndex:
+    # Compare values, including nulls, independent of pandas integer/float inference.
+    return pd.MultiIndex.from_frame(frame)
+
+
+def _training_matches(train, real, candidate, target):
+    def screen(columns):
+        keys = _match_keys(train[columns])
+        unique = keys[~keys.duplicated(keep=False)]
+        result = {}
+        for name, frame in (("candidate", candidate), ("reference", real)):
+            rows = _match_keys(frame[columns])
+            matches = rows.isin(keys)
+            result[f"{name}_matches"] = int(matches.sum())
+            result[f"{name}_rate"] = float(matches.mean())
+            result[f"{name}_unique_rate"] = float(rows.isin(unique).mean())
+        return result
+
+    result = screen(list(train.columns))
+    if target and len(train.columns) > 1:
+        result["predictors"] = screen([c for c in train.columns if c != target])
+    return result
+
+
 def _evaluate_exact_matches(real: pd.DataFrame, candidate: pd.DataFrame) -> dict[str, Any]:
-    real_hashes = set(pd.util.hash_pandas_object(real, index=False).astype("uint64"))
-    candidate_hashes = pd.util.hash_pandas_object(candidate, index=False).astype("uint64")
-    matches = candidate_hashes.isin(real_hashes)
+    matches = _match_keys(candidate).isin(_match_keys(real))
     duplicate_rate = float(candidate.duplicated(keep=False).mean())
     return {
         "exact_real_matches": int(matches.sum()),

@@ -25,7 +25,7 @@ from tabjepa.association import (
     retention,
     structured_pairs,
 )
-from tabjepa.checkpoint import load_checkpoint, save_checkpoint
+from tabjepa.checkpoint import load_checkpoint, save_checkpoint, source_sha256
 from tabjepa.config import dataset_config, load_config, project_path
 from tabjepa.data.csv_loader import load_csv_dataset
 from tabjepa.data.dataset import TabularTensorDataset
@@ -877,7 +877,7 @@ def _validate_flow_options(config: dict) -> None:
                      if key.startswith('flow_sample_') or key == 'flow_save_final_candidates')
     if retired:
         raise ValueError('Retired experimental flow options: ' + ', '.join(retired)
-                         + '. Use the final dataset configs; see configs/README.md.')
+                         + '. Use the final dataset configs; see CONFIG_INSTRUCTION.md.')
     keep = str(config.get("flow_checkpoint", "best"))
     if keep not in _FLOW_CHECKPOINTS:
         raise ValueError("flow_checkpoint must be 'best', 'final' or 'both'")
@@ -946,12 +946,12 @@ def train_flow(
     # term scattered by 0.001-0.002, and the four stages that did not select one of
     # their last three evaluations each selected one whose detection term was below
     # both neighbouring evaluations (0.0009 against 0.016 on California Housing
-    # ``flow8``, which saved epoch 240 of 310). See RUN_REVIEW_20261212.md.
+    # ``flow8``, which saved epoch 240 of 310). See MODEL_REVIEW.md.
     # The measurement (runs 20261212-flowonly6, -flowonly8, -flow700; both snapshots of
     # six stages scored on the holdout): the final weights were higher on the 20-draw
     # overall score in all six, and on retention moved -0.5 to +3.5 points, beyond the
     # sampling band on Online Shoppers and Bank. The five benchmark configs therefore set
-    # ``final``; the code default stays ``best``. See RUN_REVIEW_20261212_ROUND2.md.
+    # ``final``; the code default stays ``best``. See MODEL_REVIEW.md.
     # Anneal trigger, scores and logs are unaffected by the choice.
     keep = str(config.get("flow_checkpoint", "best"))
     if keep != "best" and preserve_flow:
@@ -1630,6 +1630,7 @@ def _run(config: dict, started: float) -> Path:
     console.note("loading data and fitting the preprocessor...")
     metadata_path = project_path(data_config["metadata_path"], config)
     dataset_metadata = load_metadata(metadata_path)
+    source_hash = source_sha256(csv_path)
     frame = load_csv_dataset(csv_path, dataset_metadata)
     validation_fraction = float(data_config["validation_fraction"])
     # A config written before the three-way split gets a test set the same size as
@@ -1758,6 +1759,7 @@ def _run(config: dict, started: float) -> Path:
         "holdout_csv": str(holdout_path),
         "source_csv": str(csv_path),
         "source_rows": len(frame),
+        "source_sha256": source_hash,
     }
     save_checkpoint(checkpoint_path, model, preprocessor, relationship_matrix, config, split=split)
     final_path = None
@@ -1895,6 +1897,9 @@ def _run_flow_from_checkpoint(config: dict, checkpoint: str | Path, started: flo
             f"(checkpoint was fitted with {preprocessor.atom_runs})"
         )
     csv_path = project_path(data["csv_path"], config)
+    source_hash = source_sha256(csv_path)
+    if split.get("source_sha256", source_hash) != source_hash:
+        raise ValueError("source CSV fingerprint differs from the checkpoint")
     frame = load_csv_dataset(csv_path, metadata)
     if len(frame) != split.get("source_rows"):
         raise ValueError("source CSV row count differs from the checkpoint")
@@ -1954,7 +1959,8 @@ def _run_flow_from_checkpoint(config: dict, checkpoint: str | Path, started: flo
                    initialization=initialization, train_rows=len(train_frame),
                    validation_rows=len(validation_frame), device=str(device),
                    flow_epochs=int(training["flow_epochs"]))
-    updated_split = {**split, "holdout_csv": str(holdout_path), "source_csv": str(csv_path)}
+    updated_split = {**split, "holdout_csv": str(holdout_path), "source_csv": str(csv_path),
+                     "source_sha256": source_hash}
     final_flow = train_flow(model, train_loader, mask_sampler, device, training, validation,
                             preserve_flow=preserve_flow)
     save_checkpoint(destination, model, preprocessor, relationship, output_config, updated_split)

@@ -40,6 +40,8 @@ from tabjepa.association import (
     structured_pairs,
 )
 from tabjepa.data.metadata import load_metadata
+from tabjepa.evaluate import read_modeled_csv
+from tabjepa.evaluation import _normalize_frame
 
 EVALUATION_ROWS = 20_000
 
@@ -81,9 +83,10 @@ def main() -> None:
     if arguments.verify and corrected:
         parser.error("--verify compares against the report, which is uncorrected")
 
-    schema = load_metadata(arguments.metadata).schema
-    real = pd.read_csv(arguments.real)
-    generated = pd.read_csv(arguments.generated)
+    metadata = load_metadata(arguments.metadata)
+    schema = metadata.schema
+    real = _normalize_frame(read_modeled_csv(arguments.real, metadata), schema, "real")
+    generated = _normalize_frame(read_modeled_csv(arguments.generated, metadata), schema, "candidate")
     real_matrix = association_matrix(sampled(real, arguments.seed), schema, corrected)
     candidate_matrix = association_matrix(sampled(generated, arguments.seed), schema, corrected)
 
@@ -91,6 +94,8 @@ def main() -> None:
         report = json.loads(Path(arguments.verify).read_text())
         expected_real = np.array(report["associations"]["real_matrix"])
         expected_candidate = np.array(report["associations"]["candidate_matrix"])
+        np.testing.assert_allclose(real_matrix, expected_real, atol=1e-12, rtol=0)
+        np.testing.assert_allclose(candidate_matrix, expected_candidate, atol=1e-12, rtol=0)
         print(
             "verify: max|difference| real "
             f"{np.abs(real_matrix - expected_real).max():.2e} candidate "
@@ -105,11 +110,6 @@ def main() -> None:
         f"real association above {arguments.threshold}"
         + (" (bias-corrected measures)" if corrected else "")
     )
-    print(
-        "assoc_error is the quantity training reports per epoch and can select on; it is "
-        "computed here on the same pairs, so the two are directly comparable."
-    )
-
     names = schema.column_names
     ranked = sorted(pairs, key=lambda pair: min(candidate_matrix[pair], real_matrix[pair]) / real_matrix[pair])
     print("\nweakest pairs:")
@@ -120,7 +120,7 @@ def main() -> None:
             f"synthetic={candidate_matrix[i, j]:.3f} -> {kept:.0%}"
         )
 
-    if arguments.bootstrap > 0:
+    if arguments.bootstrap > 0 and pairs:
         generator = np.random.default_rng(arguments.seed)
         draws = []
         for _ in range(arguments.bootstrap):
@@ -138,8 +138,8 @@ def main() -> None:
             f"mean {np.mean(draws):.1%}, sd {spread:.2%}, 95% band ±{1.96 * spread:.2%}"
         )
         print(
-            "A difference between two runs smaller than that band is sampling noise. The "
-            "real matrix is shared by both runs, so its own error does not enter here."
+            "This band assumes independent generated rows and a fixed reference. "
+            "Use independent seeds for matching batches."
         )
 
 

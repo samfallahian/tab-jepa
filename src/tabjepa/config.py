@@ -52,6 +52,21 @@ def project_path(value: str | Path, config: dict[str, Any] | None = None) -> Pat
     return invocation if invocation.exists() else candidate
 
 
+def run_input_path(recorded: str | Path, run: Path) -> Path:
+    """Rebase an archived repo-owned input when a benchmark moved machines."""
+    path = Path(recorded).expanduser()
+    manifest = run / "run.env"
+    if manifest.is_file() and path.is_absolute():
+        for line in manifest.read_text().splitlines():
+            if line.startswith("repo_root="):
+                root = Path(line.partition("=")[2])
+                if path.is_relative_to(root):
+                    local = Path.cwd() / path.relative_to(root)
+                    if local.is_file():
+                        return local
+    return path.resolve()
+
+
 def dataset_config(
     csv_path: str | Path,
     metadata_path: str | Path,

@@ -366,6 +366,12 @@ class ConstraintEngine:
                 masks[constraint.name] = conditional_missing_violation(
                     constraint.parameters, frame[str(condition["column"])], frame[target]
                 )
+            elif constraint.kind == "year_sum_limit":
+                date = constraint.parameters["date"]
+                days = numeric_values(frame[date], self.schema.feature(date))
+                year = pd.to_datetime(days, unit="D", errors="coerce").dt.year
+                terms = frame[constraint.parameters["columns"]].apply(pd.to_numeric, errors="coerce")
+                masks[constraint.name] = terms.sum(axis=1, skipna=False).gt(year).fillna(False)
             elif constraint.kind == "ordering":
                 masks[constraint.name] = ordering_violation(
                     constraint.parameters["columns"], frame, self.schema

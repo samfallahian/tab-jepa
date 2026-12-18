@@ -38,18 +38,14 @@ from tabjepa.schema import DatasetSchema  # noqa: E402
 
 # name -> the TabJEPA config it mirrors, and how many rows to generate.
 #
-# Row counts match scripts/run_benchmarks.sh exactly. 20,000 is the project's
-# established figure (it puts association-retention sampling noise at 95% +/-1.1%);
-# Credit Card Fraud gets 50,000 because at a 0.172% positive rate a 20,000-row sample
-# holds only ~34 frauds. Changing these here without changing them there makes the
-# baseline and TabJEPA numbers incomparable.
+# Match the runner's generation budgets, including opt-in stress tests.
 DATASETS: dict[str, dict[str, object]] = {
-    "adult": {"config": "configs/adult.yaml", "rows": 20_000},
-    "california_housing": {"config": "configs/california_housing.yaml", "rows": 20_000},
-    "bank_marketing": {"config": "configs/bank_marketing.yaml", "rows": 20_000},
-    "heart_disease": {"config": "configs/heart_disease.yaml", "rows": 20_000},
-    "online_shoppers": {"config": "configs/online_shoppers.yaml", "rows": 20_000},
-    "magic_gamma": {"config": "configs/magic_gamma.yaml", "rows": 20_000},
+    "adult": {"config": "configs/adult.yaml", "rows": 5_000},
+    "california_housing": {"config": "configs/california_housing.yaml", "rows": 5_000},
+    "bank_marketing": {"config": "configs/bank_marketing.yaml", "rows": 5_000},
+    "heart_disease": {"config": "configs/heart_disease.yaml", "rows": 5_000},
+    "online_shoppers": {"config": "configs/online_shoppers.yaml", "rows": 5_000},
+    "magic_gamma": {"config": "configs/magic_gamma.yaml", "rows": 5_000},
     "creditcard_fraud": {"config": "configs/creditcard_fraud.yaml", "rows": 50_000},
 }
 
@@ -170,28 +166,12 @@ def load_dataset(name: str) -> Dataset:
 
 
 def read_reference_csv(path: Path, dataset: Dataset) -> pd.DataFrame:
-    """Parse a written CSV (holdout or generated) the way the evaluator parses it.
-
-    Mirrors `tabjepa.evaluate._read_csv`: the metadata's physical CSV conventions, but
-    no schema validation, so a file containing only the modeled columns is fine.
-    """
-
+    """Read the standard, headered CSV written by training, independent of input dialect."""
     options = dataset.metadata.csv
     return pd.read_csv(
         path,
-        sep=options.delimiter,
-        encoding=options.encoding,
-        header=0 if options.header else None,
-        quotechar=options.quotechar,
-        escapechar=options.escapechar,
-        comment=options.comment,
-        skiprows=options.skiprows,
-        skipinitialspace=options.skipinitialspace,
-        na_values=list(options.null_values),
+        na_values=list(set(options.null_values) | {""}),
         keep_default_na=options.keep_default_na,
-        decimal=options.decimal,
-        thousands=options.thousands,
-        on_bad_lines="error",
     )
 
 

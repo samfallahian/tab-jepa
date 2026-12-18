@@ -7,13 +7,18 @@ import json
 import time
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
+import torch
 
 from tabjepa import console
-from tabjepa.checkpoint import load_split
+from tabjepa.checkpoint import source_sha256
+from tabjepa.config import run_input_path
+from tabjepa.data.csv_loader import load_csv_dataset
 from tabjepa.data.dates import date_csv_dtypes
-from tabjepa.data.metadata import CsvOptions, load_metadata
-from tabjepa.evaluation import evaluate_data
+from tabjepa.data.metadata import CsvOptions, DatasetMetadata, load_metadata
+from tabjepa.data.preprocessing import TabularPreprocessor
+from tabjepa.evaluation import _match_keys, _normalize_frame, evaluate_data
 
 # Row-level overlap below this is duplicate records, not leakage. Real datasets repeat
 # themselves: 47 of Adult's 32,561 rows share their exact values with another row
@@ -24,7 +29,7 @@ from tabjepa.evaluation import evaluate_data
 OVERLAP_TOLERANCE = 0.01
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--real", required=True, help="Real reference CSV")
     parser.add_argument(
@@ -50,6 +55,7 @@ def main() -> None:
         "--target",
         help="Target for train-on-generated/test-on-real utility (defaults to metadata target)",
     )
+    parser.add_argument("--sampler", help="Optional generation method recorded in the report")
     parser.add_argument("--output", default="outputs/evaluation.json")
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
@@ -58,6 +64,10 @@ def main() -> None:
             "Checkpoint whose recorded split validates --real. Defaults to "
             "checkpoint.pt beside the reference file when one exists."
         ),
+    )
+    parser.add_argument(
+        "--source-csv",
+        help="Original source for a moved checkpoint. Requires its exact test split.",
     )
     parser.add_argument(
         "--allow-training-overlap",
@@ -73,14 +83,14 @@ def main() -> None:
     parser.add_argument(
         "--detection-repeats",
         type=int,
-        default=1,
+        default=20,
         help=(
             "Repeat the linear distinguishability test on this many draws of candidate "
-            "rows and report the mean and spread beside the single-draw headline "
-            "(default 1: headline only)"
+            "rows and report the mean, spread and first draw "
+            "(default 20, use 1 for a single draw)"
         ),
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     if args.detection_repeats < 1:
         parser.error("--detection-repeats must be at least 1")
 
@@ -88,33 +98,49 @@ def main() -> None:
     console.header("TabJEPA-Flow evaluation", Path(args.generated).name)
     metadata = load_metadata(args.metadata)
     date_dtypes = date_csv_dtypes(metadata.schema)
-    real = _read_csv(args.real, metadata.csv, date_dtypes)
-    _guard_reference(
+    real = read_modeled_csv(args.real, metadata)
+    train, reference = _guard_reference(
         real,
         Path(args.real).expanduser().resolve(),
         args.checkpoint,
         allow_overlap=args.allow_training_overlap,
         options=metadata.csv,
         date_dtypes=date_dtypes,
+        metadata=metadata,
+        source_csv=args.source_csv,
     )
-    generated = _read_csv(args.generated, metadata.csv, date_dtypes)
-    incomplete = _read_csv(args.incomplete, metadata.csv, date_dtypes) if args.incomplete else None
-    console.fields([
-        ("real", f"{Path(args.real).expanduser().resolve()}  ({len(real):,} rows)"),
-        ("candidate", f"{Path(args.generated).expanduser().resolve()}  ({len(generated):,} rows)"),
-        ("incomplete", Path(args.incomplete).expanduser().resolve() if args.incomplete else None),
-    ])
+    generated = read_modeled_csv(args.generated, metadata)
+    incomplete = read_modeled_csv(args.incomplete, metadata) if args.incomplete else None
+    console.fields(
+        [
+            ("real", f"{Path(args.real).expanduser().resolve()}  ({len(real):,} rows)"),
+            (
+                "candidate",
+                f"{Path(args.generated).expanduser().resolve()}  ({len(generated):,} rows)",
+            ),
+            (
+                "incomplete",
+                Path(args.incomplete).expanduser().resolve() if args.incomplete else None,
+            ),
+        ]
+    )
     console.note("computing fidelity, association, detection and utility metrics...")
     report = evaluate_data(
         real,
         generated,
         metadata.schema,
         target=args.target,
+        train=train,
         incomplete=incomplete,
         seed=args.seed,
         max_detection_rows=args.max_detection_rows,
         detection_repeats=args.detection_repeats,
     )
+    report.overview["reference"] = reference
+    if args.sampler:
+        report.overview["sampler"] = args.sampler
+    if reference["status"] != "checkpoint_test":
+        report.warnings.append(f"Reference status: {reference['status']}")
     output_path = Path(args.output).expanduser().resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(
@@ -124,19 +150,46 @@ def main() -> None:
     aggregate = report.aggregate
     utility = report.utility or {}
     console.header("Evaluation complete", console.duration(time.monotonic() - started))
-    console.fields([
-        ("overall quality", console.paint(_format(aggregate.get("overall_quality")), "bold")),
-        ("univariate", _format(aggregate.get("univariate_fidelity"))),
-        ("associations", _format(aggregate.get("association_fidelity"))),
-        ("detection", _format(aggregate.get("detection_quality"))),
-        ("detection AUC", _detection_line(report.detection)),
-        ("overall (mean AUC)", _format(aggregate.get("overall_quality_resampled"))
-                               if "overall_quality_resampled" in aggregate else None),
-        ("utility (relative)", _format(utility.get("relative_score"))),
-        ("constraint validity", _format(aggregate.get("constraint_validity"))),
-        ("report", console.paint(str(output_path), "bold")),
-    ])
-    console.note("scores are in [0, 1], higher is better; details are in the JSON report")
+    console.fields(
+        [
+            (
+                "overall",
+                console.paint(
+                    _format(
+                        aggregate.get("overall_quality_resampled", aggregate.get("overall_quality"))
+                    ),
+                    "bold",
+                ),
+            ),
+            ("univariate", _format(aggregate.get("univariate_fidelity"))),
+            ("associations", _format(aggregate.get("association_fidelity"))),
+            (
+                "detection",
+                _format(report.detection.get("resampled", {}).get(
+                    "quality_score", aggregate.get("detection_quality")
+                )),
+            ),
+            ("detection AUC", _detection_line(report.detection)),
+            (
+                "overall (one draw)",
+                _format(aggregate.get("overall_quality"))
+                if "overall_quality_resampled" in aggregate
+                else None,
+            ),
+            ("retention", _format(report.associations["structured"]["retention"])),
+            ("retention (adjusted)", _format(report.associations["bias_corrected"]["retention"])),
+            ("boosted AUC", _format(report.detection.get("roc_auc_boosted"))),
+            ("utility metric", utility.get("metric")),
+            ("utility test rows", utility.get("test_rows")),
+            ("real train", _format(utility.get("real_train_score"))),
+            ("candidate train", _format(utility.get("candidate_train_score"))),
+            ("utility (relative)", _format(utility.get("relative_score"))),
+            ("constraint validity", _format(aggregate.get("constraint_validity"))),
+            ("report", console.paint(str(output_path), "bold")),
+        ]
+    )
+    for warning in report.warnings:
+        console.warning(warning)
 
 
 def _guard_reference(
@@ -146,99 +199,162 @@ def _guard_reference(
     allow_overlap: bool,
     options: CsvOptions,
     date_dtypes: dict[str, str] | None = None,
-) -> None:
-    """Refuse a reference file that provably contains rows the model trained on.
+    *,
+    metadata: DatasetMetadata | None = None,
+    source_csv: str | None = None,
+) -> tuple[pd.DataFrame | None, dict]:
+    """Reconstruct a trusted checkpoint's split without trusting a holdout filename."""
+    path = (
+        Path(checkpoint).expanduser().resolve()
+        if checkpoint
+        else real_path.parent / "checkpoint.pt"
+    )
+    if not path.is_file():
+        if checkpoint or source_csv:
+            raise FileNotFoundError(f"Checkpoint not found: {path}")
+        console.note("No checkpoint. The reference is unverified.")
+        return None, {"status": "unverified"}
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    split = payload.get("split")
+    if not split:
+        if source_csv:
+            raise ValueError("A checkpoint with a recorded split is required for --source-csv")
+        console.note(f"{path} records no split. The reference is unverified.")
+        return None, {"status": "unverified"}
 
-    This is the failure the 2026-08-16 review found first and the one that is hardest
-    to notice afterwards: `README.md` said to evaluate against the full source CSV,
-    90% of which was training data, and every fidelity number in the report was
-    inflated with nothing in the output hinting at it. Nothing structural stopped a
-    repeat, so the check is now on by default and fails closed.
+    source_path = (
+        Path(source_csv).expanduser()
+        if source_csv
+        else run_input_path(split.get("source_csv") or "", path.parent.parent.parent)
+    )
+    if not source_path.is_file():
+        raise FileNotFoundError(
+            f"Cannot verify the checkpoint split. Pass --source-csv pointing to the original "
+            f"source file ({source_path})."
+        )
+    digest = source_sha256(source_path)
+    if split.get("source_sha256", digest) != digest:
+        raise ValueError("Source CSV fingerprint differs from the checkpoint")
+    if metadata is None:
+        source = _read_csv(str(source_path), options, date_dtypes)
+    else:
+        source = load_csv_dataset(source_path, metadata)
+    if len(source) != split.get("source_rows"):
+        raise ValueError("Source CSV row count differs from the checkpoint")
+    indices = []
+    for name in ("train_indices", "validation_indices", "test_indices"):
+        part = np.asarray(split.get(name, []))
+        if (
+            part.ndim != 1
+            or not part.size
+            or part.dtype.kind not in "iu"
+            or part.min() < 0
+            or part.max() >= len(source)
+        ):
+            raise ValueError(f"Invalid checkpoint {name}")
+        indices.append(part)
+    combined = np.concatenate(indices)
+    if len(np.unique(combined)) != len(combined):
+        raise ValueError("Checkpoint split indices must be unique and disjoint")
+    # Smoke and capped runs can leave unused source rows.
+    train, validation, test = [source.iloc[i].reset_index(drop=True) for i in indices]
+    verification = "sha256" if split.get("source_sha256") else "indices"
+    if metadata is not None and "preprocessor" in payload:
+        pre = TabularPreprocessor.from_state_dict(payload["preprocessor"])
+        schema = metadata.schema
 
-    The evidence comes from the split recorded in the checkpoint. When the source CSV
-    it names is still on disk the check is exact: the training rows are reconstructed
-    from their indices and matched against the reference. Otherwise it falls back to
-    row counts, which still catch the two mistakes people actually make -- passing the
-    whole source CSV, or passing the training split.
+        # New validation-only checks may be applied to previously generated samples.
+        def model_rules(schema):
+            return [
+                c for c in schema.constraints if c.enforcement == "repair" or c.severity == "hard"
+            ]
 
-    Deliberately *not* flagged: a reference file whose rows are simply absent from the
-    holdout. Evaluating against an unrelated real dataset is a legitimate thing to do,
-    and treating "not the holdout" as "overlaps training" would block it.
+        if (
+            pre.schema.name != schema.name
+            or pre.schema.features != schema.features
+            or model_rules(pre.schema) != model_rules(schema)
+        ):
+            raise ValueError("Metadata does not match the checkpoint schema")
+        if not split.get("source_sha256"):
+            fitted = TabularPreprocessor(
+                pre.schema, pre.quantile_knots, pre.tail_knots, pre.atom_runs
+            ).fit(train)
+            if fitted.to_state_dict() != pre.to_state_dict():
+                raise ValueError("Source training rows do not reproduce checkpoint preprocessing")
+            verification = "legacy_preprocessor"
+
+    def normalized(frame):
+        if metadata is not None:
+            return _normalize_frame(frame, metadata.schema, "reference")
+        return frame.reset_index(drop=True)
+
+    reference = normalized(real)
+    info = {
+        "checkpoint": str(path),
+        "source_sha256": digest,
+        "verification": verification,
+        "split_seed": split.get("seed"),
+        "status": "checkpoint_test",
+    }
+    try:
+        pd.testing.assert_frame_equal(
+            reference,
+            normalized(test),
+            check_dtype=False,
+            check_exact=False,
+            rtol=1e-14,
+            atol=1e-14,
+        )
+    except AssertionError:
+        # External references are allowed, but a substituted holdout or a reference
+        # containing training or model-selection rows must never silently pass.
+        info["status"] = "external"
+        known_paths = {path.with_name("holdout.csv")}
+        if split.get("holdout_csv"):
+            known_paths.add(Path(split["holdout_csv"]).expanduser().resolve())
+        seen = pd.concat([normalized(train), normalized(validation)], ignore_index=True)
+        rate = float(_match_keys(reference).isin(_match_keys(seen)).mean())
+        if real_path in known_paths or rate > OVERLAP_TOLERANCE or source_csv:
+            message = (
+                f"--real differs from the saved test split ({rate:.1%} match training or "
+                f"validation). Check the source and use {path.with_name('holdout.csv')}."
+            )
+            if not allow_overlap:
+                raise SystemExit(f"error: {message}")
+            info["status"] = "overlap_override"
+            console.warning(message)
+    return train, info
+
+
+def read_modeled_csv(path: str, metadata: DatasetMetadata) -> pd.DataFrame:
+    """Training and sampling write comma-separated, headered modeled columns.
+
+    Accept external files in the input dialect as well. Source-only options
+    (e.g. skiprows and a custom decimal separator) must not distort our outputs.
     """
-
-    checkpoint_path = Path(checkpoint).expanduser().resolve() if checkpoint else None
-    if checkpoint_path is None:
-        candidate = real_path.parent / "checkpoint.pt"
-        checkpoint_path = candidate if candidate.is_file() else None
-    if checkpoint_path is None:
-        console.note(
-            "--real was not verified against a training split. Pass --checkpoint "
-            "to confirm the reference file is unseen data."
-        )
-        return
-    if not checkpoint_path.is_file():
-        raise FileNotFoundError(f"Checkpoint not found: {checkpoint_path}")
-    split = load_split(checkpoint_path)
-    if split is None:
-        console.note(f"{checkpoint_path} records no split; --real could not be verified.")
-        return
-
-    holdout_csv = split.get("holdout_csv")
-    if holdout_csv and Path(holdout_csv).expanduser().resolve() == real_path:
-        return
-    problems: list[str] = []
-    train_indices = list(split.get("train_indices") or ())
-    train_rows = len(train_indices)
-    total_rows = int(split.get("source_rows") or 0) or sum(
-        len(split.get(key) or ())
-        for key in ("train_indices", "validation_indices", "test_indices")
+    options = metadata.csv
+    dates = date_csv_dtypes(metadata.schema)
+    standard = CsvOptions(
+        keep_default_na=options.keep_default_na,
+        null_values=tuple(set(options.null_values) | {""}),
+        strip_whitespace=options.strip_whitespace,
     )
-    if len(real) == total_rows and total_rows:
-        problems.append(
-            f"{real_path.name} has {len(real):,} rows, the size of the full source "
-            f"dataset; {train_rows:,} of those rows are training data"
-        )
-    elif len(real) == train_rows and train_rows:
-        problems.append(f"{real_path.name} is the size of the training split ({train_rows:,} rows)")
-
-    source_csv = split.get("source_csv")
-    if source_csv and Path(source_csv).is_file() and train_indices:
-        source = _read_csv(str(source_csv), options, date_dtypes)
-        shared = [column for column in real.columns if column in source.columns]
-        if shared and max(train_indices) < len(source):
-            trained = set(_row_keys(source.iloc[train_indices][shared]))
-            overlap = sum(1 for row in _row_keys(real[shared]) if row in trained)
-            rate = overlap / max(1, len(real))
-            if rate > OVERLAP_TOLERANCE:
-                problems.append(
-                    f"{overlap:,} of {len(real):,} reference rows ({rate:.1%}) appear in "
-                    f"the training split of {Path(source_csv).name}"
-                )
-    elif not problems:
-        console.note(
-            f"{Path(source_csv).name if source_csv else 'the source CSV'} is no longer "
-            "on disk, so --real was checked by row count only."
-        )
-    if not problems:
-        return
-    message = (
-        "--real overlaps data the model was trained on: "
-        + "; ".join(problems)
-        + f". Evaluate against {holdout_csv or 'the holdout written by training'} instead, "
-        "or pass --allow-training-overlap to proceed knowing the metrics are inflated."
-    )
-    if not allow_overlap:
-        raise SystemExit(f"error: {message}")
-    console.warning(message)
+    try:
+        frame = _read_csv(path, standard, dates)
+        if set(metadata.schema.column_names) <= set(frame.columns):
+            return frame
+    except (UnicodeDecodeError, pd.errors.ParserError):
+        pass
+    return _read_csv(path, options, dates, names=metadata.schema.column_names)
 
 
-def _row_keys(frame: pd.DataFrame) -> list[tuple[str, ...]]:
-    """Hashable, dtype-insensitive row keys for membership tests."""
-
-    return list(map(tuple, frame.astype("string").fillna("").to_numpy()))
-
-
-def _read_csv(path: str, options: CsvOptions, date_dtypes: dict[str, str] | None = None) -> pd.DataFrame:
+def _read_csv(
+    path: str,
+    options: CsvOptions,
+    date_dtypes: dict[str, str] | None = None,
+    *,
+    names: list[str] | None = None,
+) -> pd.DataFrame:
     """Use the metadata's physical CSV conventions without rejecting bad candidates."""
 
     csv_path = Path(path).expanduser().resolve()
@@ -249,6 +365,7 @@ def _read_csv(path: str, options: CsvOptions, date_dtypes: dict[str, str] | None
         sep=options.delimiter,
         encoding=options.encoding,
         header=0 if options.header else None,
+        names=None if options.header else names,
         dtype=date_dtypes,
         quotechar=options.quotechar,
         escapechar=options.escapechar,
@@ -269,7 +386,7 @@ def _read_csv(path: str, options: CsvOptions, date_dtypes: dict[str, str] | None
 
 
 def _detection_line(detection: dict) -> str | None:
-    """The single-draw AUC, and the mean and spread of the repeated draws if any."""
+    """Show the same AUC used for the displayed overall score first."""
 
     auc = detection.get("roc_auc")
     if auc is None:
@@ -277,8 +394,10 @@ def _detection_line(detection: dict) -> str | None:
     line = f"{float(auc):.4f}"
     resampled = detection.get("resampled")
     if isinstance(resampled, dict):
-        line += (f"  (mean {resampled['roc_auc_mean']:.4f}, sd {resampled['roc_auc_sd']:.4f} "
-                 f"over {resampled['repeats']} draws)")
+        return (
+            f"{resampled['roc_auc_mean']:.4f}  (sd {resampled['roc_auc_sd']:.4f} "
+            f"over {resampled['repeats']} draws, first {line})"
+        )
     return line
 
 

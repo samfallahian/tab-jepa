@@ -30,7 +30,7 @@ model:
   zero_inflated_likelihood: legacy
   numeric_likelihood_bins: quantile
   # Fold logistic mass past the encoded range back inside instead of truncating it
-  # onto the edge; see MixtureLogisticHead.__init__ and MODEL_REVIEW_20260917.md 2c.
+  # onto the edge; see MixtureLogisticHead.__init__ and CONFIG_INSTRUCTION.md.
   numeric_boundary: reflect
   flow_normalize_residuals: true
   flow_residual_scale_floor: 0.05
@@ -43,7 +43,7 @@ model:
   # No dropout in the velocity network (promoted 2026-12-11). Run 20261211-160559 against
   # 20261211-001208 on MAGIC / California Housing: validation flow loss -7% at epoch 250 and
   # -19% / -21% at the stop (the stage also ran 110 / 130 epochs longer), training loss level
-  # with validation, retention +1.9 / +2.5 points. See RUN_REVIEW_20261210.md.
+  # with validation, retention +1.9 / +2.5 points. See MODEL_REVIEW.md.
   flow_dropout: 0.0
   attention_heads: 6
   feedforward_multiplier: 4
@@ -72,7 +72,7 @@ training:
   # beyond the sampling band on Online Shoppers (+2.6) and Bank (+3.5), inside it on the
   # other four. The score that picks a snapshot is dominated by the scatter of its detection
   # term. Scores, the anneal trigger and the logs are unchanged; `best epoch` in the log is
-  # still reported. See RUN_REVIEW_20261212_ROUND2.md.
+  # still reported. See MODEL_REVIEW.md.
   flow_checkpoint: final
   flow_quality_interval: 10
   # Budgets are maxima. lr_schedule: plateau_anneal holds the peak rate while the stage's

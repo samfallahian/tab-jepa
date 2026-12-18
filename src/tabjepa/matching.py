@@ -17,7 +17,16 @@ from tabjepa.constraints import ConstraintEngine
 from tabjepa.data.preprocessing import EncodedTable, TabularPreprocessor
 from tabjepa.masking import corrupt_for_context
 from tabjepa.models.jepa import TabJEPA
-from tabjepa.schema import FeatureKind, ValueState
+from tabjepa.schema import FeatureKind, FeatureRole, ValueState
+
+def matching_blocks(schema):
+    companions = {}
+    for feature in schema.features:
+        if feature.role == FeatureRole.DERIVED and feature.derived_from:
+            companions.setdefault(feature.derived_from, []).append(feature.name)
+    derived = {c for block in companions.values() for c in block}
+    ordered = sorted(schema.features, key=lambda f: f.role == FeatureRole.TARGET)
+    return tuple((f.name, *companions.get(f.name, [])) for f in ordered if f.name not in derived)
 
 
 def _pair(
@@ -182,6 +191,7 @@ class PredictiveMatcher:
         self.preprocessor = preprocessor
         self.minimum = minimum
         self.train = preprocessor.transform(train)
+        self._source = train.loc[:, schema.column_names].copy()
         self.bounds = dict(count_bounds or {})
         for name in self.bounds:
             if (
@@ -245,3 +255,29 @@ class PredictiveMatcher:
         engine = ConstraintEngine(self.preprocessor.schema, self.preprocessor)
         frame, _ = engine.validate_and_repair(frame, reject_unresolved=True)
         return frame
+
+    def sample_screened(self, rows: int, seed: int, max_extra_batches: int = 10):
+        """Filter unresolved hard violations and exact training copies after repairs."""
+        from tabjepa.evaluation import _match_keys, _normalize_frame
+
+        if rows < 1 or max_extra_batches < 0:
+            raise ValueError("Expected positive rows and a nonnegative retry budget")
+        rng = np.random.default_rng(seed)
+        schema = self.preprocessor.schema
+        engine = ConstraintEngine(schema, self.preprocessor)
+        known = _match_keys(_normalize_frame(self._source, schema, "train"))
+        selected = []
+        remaining = rows
+        size = len(self._source)
+        batches = (rows + size - 1) // size
+        for index in range(batches + max_extra_batches):
+            batch, _ = engine.validate_and_repair(self._batch(rng), reject_unresolved=False)
+            invalid = engine.hard_violation_rows(engine.violation_masks(batch), size)
+            keys = _match_keys(_normalize_frame(batch, schema, "proposal"))
+            keep = np.flatnonzero(~invalid & ~keys.isin(known))[:remaining]
+            selected.append(batch.iloc[keep])
+            remaining -= len(keep)
+            if not remaining:
+                rejected = int(index * size + keep[-1] + 1 - rows)
+                return pd.concat(selected, ignore_index=True), rejected
+        raise RuntimeError("Too few valid non-copy proposals within the matching retry budget")

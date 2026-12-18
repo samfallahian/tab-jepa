@@ -29,7 +29,7 @@ SUPPORTED_TRANSFORMS = {
     "categorical": {"vocabulary"},
     "boolean": {"vocabulary"},
 }
-SUPPORTED_CONSTRAINTS = {"derived_mapping", "conditional_missing", "ordering"}
+SUPPORTED_CONSTRAINTS = {"derived_mapping", "conditional_missing", "ordering", "year_sum_limit"}
 
 
 @dataclass(frozen=True)
@@ -361,6 +361,19 @@ def _validate_constraints(
             ):
                 raise MetadataError(
                     f"Constraint {constraint.name!r} if.equals is outside the source categories"
+                )
+        elif constraint.kind == "year_sum_limit":
+            terms = parameters.get("columns")
+            date = parameters.get("date")
+            if (constraint.enforcement != "validate" or constraint.severity != "soft"
+                    or not isinstance(date, str) or date not in columns or not features[date].is_date
+                    or not isinstance(terms, list) or not terms
+                    or any(not isinstance(c, str) or c not in columns
+                           or features[c].kind != FeatureKind.COUNT for c in terms)
+                    or len(set(terms)) != len(terms)):
+                raise MetadataError(
+                    f"Constraint {constraint.name!r} year_sum_limit requires soft validation, "
+                    "distinct count columns and a date"
                 )
         elif constraint.kind == "ordering":
             ordered = parameters.get("columns")

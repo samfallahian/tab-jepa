@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
 from typing import Any
 
@@ -11,13 +12,21 @@ import torch
 from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.models.model import TabJEPAFlowModel
 
-
 # Format 3 adds the tokenizer's learned mask embedding (a new parameter, so earlier
 # weights cannot be loaded at all) and records the test split alongside train and
 # validation. Refusing 1 and 2 explicitly beats letting ``load_state_dict`` fail with
 # a bare missing-key error.
 CURRENT_FORMAT = 3
 SUPPORTED_FORMATS = (3,)
+
+
+def source_sha256(path: Path) -> str:
+    """Fingerprint the source bytes, including row order, for split reconstruction."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def save_checkpoint(

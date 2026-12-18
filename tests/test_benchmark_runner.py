@@ -373,7 +373,8 @@ def test_detection_repeats_reach_the_evaluator_and_the_summary(runner):
     plain = root / 'plain'
     result = run('--out', str(plain), '--detection-repeats', '1')
     assert result.returncode == 0, result.stdout + result.stderr
-    assert all('--detection-repeats' not in args for _, args in calls(root))
+    assert [args[args.index('--detection-repeats') + 1]
+            for name, args in calls(root) if name == 'tabjepa-evaluate'] == ['1', '1']
     # Without repeated draws the table is the one every earlier run has.
     assert old_header in (plain / 'summary.md').read_text()
     assert 'AUC mean' not in (plain / 'summary.md').read_text()
@@ -393,7 +394,7 @@ def test_detection_repeats_reach_the_evaluator_and_the_summary(runner):
         rows = list(csv.DictReader(handle))
         columns = rows[0].keys()
     # New columns are appended; the old ones keep their positions.
-    assert list(columns)[-4:] == ['roc_auc_mean', 'roc_auc_sd', 'detection_repeats',
+    assert list(columns)[21:25] == ['roc_auc_mean', 'roc_auc_sd', 'detection_repeats',
                                   'overall_resampled']
     assert list(columns)[:3] == ['dataset', 'train_status', 'train_seconds']
     assert [(r['roc_auc'], r['roc_auc_mean'], r['overall_resampled']) for r in rows] == [
@@ -427,3 +428,37 @@ def test_from_run_reaches_parallel_workers(runner):
     assert _tree(source) == before
     with (target / 'summary.csv').open() as handle:
         assert [row['evaluate_status'] for row in csv.DictReader(handle)] == ['ok', 'ok']
+
+
+@pytest.mark.parametrize("sampler", ["flow", "matching"])
+def test_rescore_relocated_run_without_sampling_or_mutating_source(runner, sampler):
+    root, run = runner
+    source, target = root / "trained", root / "rescored"
+    assert run("--isolate-checkpoints", "--sampler", sampler, "--out", str(source)).returncode == 0
+    for path in [source / "run.env", *source.glob("configs/*.yaml")]:
+        path.write_text(path.read_text().replace(str(root), "/old/linux/repo"))
+    before = _tree(source)
+    (root / "calls.jsonl").unlink()
+    result = run("--stage", "evaluate", "--from-run", str(source), "--out", str(target))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert _tree(source) == before
+    assert [name for name, _ in calls(root)] == ["tabjepa-evaluate"] * 2
+    if sampler == "matching":
+        assert "bootstrap=0" in (target / "run.env").read_text()
+    for _, args in calls(root):
+        assert args[args.index("--sampler") + 1] == sampler
+        assert args[args.index("--source-csv") + 1] == str(root / "data.csv")
+        assert Path(args[args.index("--generated") + 1]).parent == target / "synthetic"
+    assert _tree(target / "synthetic") == _tree(source / "synthetic")
+
+
+def test_matching_forwards_verified_inputs_and_rejects_flow_options(runner):
+    root, run = runner
+    result = run("--sampler", "matching", "--out", str(root / "matching"))
+    assert result.returncode == 0, result.stdout + result.stderr
+    for name, args in calls(root):
+        if name != "tabjepa-train":
+            assert args[args.index("--sampler") + 1] == "matching"
+            assert args[args.index("--source-csv") + 1] == str(root / "data.csv")
+            assert args[args.index("--metadata") + 1] == str(root / "meta.yaml")
+    assert run("--sampler", "matching", "--flow-steps", "4").returncode == 2
