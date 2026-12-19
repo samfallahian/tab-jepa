@@ -120,6 +120,23 @@ def test_fresh_run_rescore_and_fingerprint_checks(benchmark, tmp_path):
         load_matcher(checkpoint, "cpu")
 
 
+def test_baseline_postprocess_preserves_boolean_labels():
+    import pandas as pd
+
+    from baselines.common.postprocess import finalize
+    from tabjepa.schema import DatasetSchema, FeatureKind, FeatureSpec
+
+    schema = DatasetSchema("demo", (FeatureSpec("label", FeatureKind.BOOLEAN),))
+    reference = pd.DataFrame({"label": [True, False]})
+    generated = pd.DataFrame({"label": pd.Series(["True", "False", "_RARE_", None], dtype="string")})
+
+    final, report = finalize(generated, schema, reference=reference)
+
+    assert final["label"].iloc[:3].tolist() == ["True", "False", "_RARE_"]
+    assert pd.isna(final["label"].iloc[3])
+    assert report["missing_rate"] == {"label": 0.25}
+
+
 def test_imputation_benchmark_scores_only_hidden_holdout_cells(benchmark, tmp_path, monkeypatch):
     from scripts import evaluate_imputation
 

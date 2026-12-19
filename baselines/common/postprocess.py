@@ -100,7 +100,10 @@ def finalize(
         # Discrete. Match the reference dtype so the evaluator's astype(str) agrees.
         if reference is not None and name in reference.columns:
             target_dtype = reference[name].dtype
-            if pd.api.types.is_numeric_dtype(target_dtype):
+            # Boolean labels can arrive as "True"/"False" strings from the SDK.
+            if pd.api.types.is_numeric_dtype(target_dtype) and not pd.api.types.is_bool_dtype(
+                target_dtype
+            ):
                 series = pd.to_numeric(series, errors="coerce").astype(target_dtype)
             else:
                 series = series.astype(object)
