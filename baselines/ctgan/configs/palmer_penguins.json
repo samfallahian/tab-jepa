@@ -1,0 +1,57 @@
+{
+  "dataset": "palmer_penguins",
+  "rows_to_generate": 5000,
+  "seed": 17,
+  "discrete_columns": [
+    "species",
+    "island",
+    "sex",
+    "clutch_completion",
+    "bill_length_mm__isnull",
+    "bill_depth_mm__isnull",
+    "flipper_length_mm__isnull",
+    "delta_15_n__isnull",
+    "delta_13_c__isnull",
+    "body_mass_g__isnull"
+  ],
+  "numeric_columns": [
+    "date_egg",
+    "bill_length_mm",
+    "bill_depth_mm",
+    "flipper_length_mm",
+    "delta_15_n",
+    "delta_13_c",
+    "body_mass_g"
+  ],
+  "null_encoded_columns": [
+    "bill_length_mm",
+    "bill_depth_mm",
+    "flipper_length_mm",
+    "delta_15_n",
+    "delta_13_c",
+    "body_mass_g"
+  ],
+  "null_encoding_reason": "CTGAN raises InvalidDataError on any null in a non-discrete column; these are re-expressed as <column> + <column>__isnull and inverted after sampling",
+  "ctgan": {
+    "embedding_dim": 128,
+    "generator_dim": [
+      256,
+      256
+    ],
+    "discriminator_dim": [
+      256,
+      256
+    ],
+    "generator_lr": 0.0002,
+    "generator_decay": 1e-06,
+    "discriminator_lr": 0.0002,
+    "discriminator_decay": 1e-06,
+    "batch_size": 100,
+    "discriminator_steps": 1,
+    "log_frequency": true,
+    "verbose": true,
+    "epochs": 300,
+    "pac": 10,
+    "enable_gpu": true
+  }
+}

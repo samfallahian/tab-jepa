@@ -91,7 +91,7 @@ def summarize(run, results):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--datasets", help="Comma-separated subset (default all eight)")
+    parser.add_argument("--datasets", help="Comma-separated subset (default all registered datasets)")
     parser.add_argument("--smoke", action="store_true", help="Capped one-epoch pipeline checks")
     parser.add_argument(
         "--stage", choices=("all", "train", "sample", "postprocess", "evaluate"), default="all"

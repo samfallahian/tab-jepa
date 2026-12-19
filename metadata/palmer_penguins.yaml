@@ -1,0 +1,91 @@
+metadata_version: 1
+dataset:
+  name: palmer_penguins
+  grain: one row per penguin observation
+  description: Palmer Station LTER penguin nesting, body measurements and blood isotope observations from 2007–2009.
+  source: https://allisonhorst.github.io/palmerpenguins/reference/penguins_raw.html
+csv:
+  null_values: [""]
+  allow_extra_columns: false
+columns:
+  - name: species
+    type: categorical
+    nullable: false
+    categories:
+      - Adelie Penguin (Pygoscelis adeliae)
+      - Chinstrap penguin (Pygoscelis antarctica)
+      - Gentoo penguin (Pygoscelis papua)
+    relationship_groups: [colony, morphology, isotopes]
+  - name: island
+    type: categorical
+    nullable: false
+    categories: [Biscoe, Dream, Torgersen]
+    relationship_groups: [colony, nesting, isotopes]
+  - name: sex
+    type: categorical
+    nullable: true
+    missing_semantics: unknown
+    categories: [FEMALE, MALE]
+    relationship_groups: [morphology]
+  - name: date_egg
+    type: date
+    nullable: false
+    date_format: "%Y-%m-%d"
+    bounds: {lower: "2007-01-01", upper: "2009-12-31"}
+    relationship_groups: [nesting, colony]
+  - name: clutch_completion
+    type: boolean
+    nullable: false
+    categories: ["No", "Yes"]
+    relationship_groups: [nesting]
+  - name: bill_length_mm
+    type: continuous
+    nullable: true
+    missing_semantics: unknown
+    bounds: {lower: 0.1}
+    decimal_places: 1
+    relationship_groups: [morphology]
+  - name: bill_depth_mm
+    type: continuous
+    nullable: true
+    missing_semantics: unknown
+    bounds: {lower: 0.1}
+    decimal_places: 1
+    relationship_groups: [morphology]
+  - name: flipper_length_mm
+    type: count
+    nullable: true
+    missing_semantics: unknown
+    bounds: {lower: 1}
+    relationship_groups: [morphology]
+  - name: delta_15_n
+    type: continuous
+    nullable: true
+    missing_semantics: unknown
+    decimal_places: 5
+    relationship_groups: [isotopes]
+  - name: delta_13_c
+    type: continuous
+    nullable: true
+    missing_semantics: unknown
+    decimal_places: 5
+    relationship_groups: [isotopes]
+  - name: body_mass_g
+    type: continuous
+    role: target
+    nullable: true
+    missing_semantics: unknown
+    bounds: {lower: 1}
+    decimal_places: 0
+    relationship_groups: [morphology]
+constraints:
+  # Sampling locations in this study. Adelie spans all three islands.
+  - name: species_matches_sampling_island
+    type: derived_mapping
+    severity: hard
+    enforcement: validate
+    source: species
+    target: island
+    mapping:
+      Chinstrap penguin (Pygoscelis antarctica): Dream
+      Gentoo penguin (Pygoscelis papua): Biscoe

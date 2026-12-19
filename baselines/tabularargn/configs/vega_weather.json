@@ -1,0 +1,49 @@
+{
+  "dataset": "vega_weather",
+  "rows_to_generate": 5000,
+  "seed": 17,
+  "null_encoded_columns": [],
+  "generator_config": {
+    "name": "tabjepa-baseline-vega_weather",
+    "random_state": 17,
+    "tables": [
+      {
+        "name": "data",
+        "columns": [
+          {
+            "name": "location",
+            "model_encoding_type": "TABULAR_CATEGORICAL"
+          },
+          {
+            "name": "date",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "temp_min",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "temp_max",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "wind",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "precipitation",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          }
+        ],
+        "tabular_model_configuration": {
+          "model": "MOSTLY_AI/Medium",
+          "max_epochs": 100,
+          "max_training_time": 180,
+          "value_protection": false,
+          "enable_flexible_generation": true,
+          "enable_model_report": false
+        }
+      }
+    ]
+  }
+}

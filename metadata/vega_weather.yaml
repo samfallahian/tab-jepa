@@ -1,0 +1,52 @@
+metadata_version: 1
+dataset:
+  name: vega_weather
+  grain: one row per city and calendar day
+  description: Daily NOAA observations for Seattle and New York in 2012–2015, as published by Vega.
+  source: https://vega.github.io/vega-datasets/datasets/weather/
+csv:
+  null_values: [""]
+  allow_extra_columns: false
+columns:
+  - name: location
+    type: categorical
+    nullable: false
+    categories: [Seattle, New York]
+    relationship_groups: [climate]
+  - name: date
+    type: date
+    nullable: false
+    date_format: "%Y-%m-%d"
+    bounds: {lower: "2012-01-01", upper: "2015-12-31"}
+    relationship_groups: [season, climate]
+  - name: temp_min
+    type: continuous
+    nullable: false
+    decimal_places: 1
+    relationship_groups: [temperature, season]
+  - name: temp_max
+    type: continuous
+    nullable: false
+    decimal_places: 1
+    relationship_groups: [temperature, season]
+  - name: wind
+    type: continuous
+    nullable: false
+    decimal_places: 1
+    bounds: {lower: 0}
+    relationship_groups: [conditions]
+  - name: precipitation
+    type: continuous
+    role: target
+    nullable: false
+    transform: log1p_quantile
+    decoder: zero_inflated_mixture_logistic
+    decimal_places: 1
+    bounds: {lower: 0}
+    relationship_groups: [conditions, climate, season]
+constraints:
+  - name: daily_minimum_at_most_maximum
+    type: ordering
+    severity: hard
+    enforcement: validate
+    columns: [temp_min, temp_max]

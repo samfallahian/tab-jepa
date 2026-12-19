@@ -1,0 +1,40 @@
+{
+  "dataset": "vega_weather",
+  "rows_to_generate": 5000,
+  "seed": 17,
+  "target": "precipitation",
+  "task_type": "regression",
+  "csv_columns": [
+    "location",
+    "date",
+    "temp_min",
+    "temp_max",
+    "wind",
+    "precipitation"
+  ],
+  "null_encoded_columns": [],
+  "null_encoding_reason": "no nullable numeric columns",
+  "categorical_missing_token": "?",
+  "categorical_missing_note": "process_dataset.py maps the literal token '?' to the string 'nan' for categorical columns, which TabSyn then models as an ordinary category and can generate back. A blank cell becomes a real np.nan and reaches OrdinalEncoder(dtype='int64'), which fails -- so never write blanks.",
+  "info_json": {
+    "name": "vega_weather",
+    "task_type": "regression",
+    "header": "infer",
+    "column_names": null,
+    "num_col_idx": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "cat_col_idx": [
+      0
+    ],
+    "target_col_idx": [
+      5
+    ],
+    "file_type": "csv",
+    "data_path": "data/vega_weather/vega_weather.csv",
+    "test_path": null
+  }
+}

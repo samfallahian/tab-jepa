@@ -1,0 +1,69 @@
+{
+  "dataset": "palmer_penguins",
+  "rows_to_generate": 5000,
+  "seed": 17,
+  "null_encoded_columns": [],
+  "generator_config": {
+    "name": "tabjepa-baseline-palmer_penguins",
+    "random_state": 17,
+    "tables": [
+      {
+        "name": "data",
+        "columns": [
+          {
+            "name": "species",
+            "model_encoding_type": "TABULAR_CATEGORICAL"
+          },
+          {
+            "name": "island",
+            "model_encoding_type": "TABULAR_CATEGORICAL"
+          },
+          {
+            "name": "sex",
+            "model_encoding_type": "TABULAR_CATEGORICAL"
+          },
+          {
+            "name": "date_egg",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "clutch_completion",
+            "model_encoding_type": "TABULAR_CATEGORICAL"
+          },
+          {
+            "name": "bill_length_mm",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "bill_depth_mm",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "flipper_length_mm",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "delta_15_n",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "delta_13_c",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          },
+          {
+            "name": "body_mass_g",
+            "model_encoding_type": "TABULAR_NUMERIC_AUTO"
+          }
+        ],
+        "tabular_model_configuration": {
+          "model": "MOSTLY_AI/Medium",
+          "max_epochs": 100,
+          "max_training_time": 180,
+          "value_protection": false,
+          "enable_flexible_generation": true,
+          "enable_model_report": false
+        }
+      }
+    ]
+  }
+}

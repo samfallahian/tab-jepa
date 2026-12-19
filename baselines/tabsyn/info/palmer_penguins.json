@@ -1,0 +1,32 @@
+{
+  "name": "palmer_penguins",
+  "task_type": "regression",
+  "header": "infer",
+  "column_names": null,
+  "num_col_idx": [
+    3,
+    5,
+    6,
+    7,
+    8,
+    9
+  ],
+  "cat_col_idx": [
+    0,
+    1,
+    2,
+    4,
+    11,
+    12,
+    13,
+    14,
+    15,
+    16
+  ],
+  "target_col_idx": [
+    10
+  ],
+  "file_type": "csv",
+  "data_path": "data/palmer_penguins/palmer_penguins.csv",
+  "test_path": null
+}

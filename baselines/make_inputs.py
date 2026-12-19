@@ -38,6 +38,9 @@ CTGAN_OVERRIDES: dict[str, dict] = {
     # 300 epochs is 300 steps. Smaller batches and far more epochs bring the step count
     # into the same range as the other datasets.
     "heart_disease": {"batch_size": 100, "epochs": 2000},
+    # Keep multiple optimizer steps per epoch on the two small public tables.
+    "forest_fires": {"batch_size": 100},
+    "palmer_penguins": {"batch_size": 100},
     # 227,847 training rows is 455 steps/epoch at batch 500; 300 epochs would be 136k
     # steps and days of wall clock. 1000/100 gives ~22.7k steps, comparable to Adult's
     # ~15.6k at the defaults.

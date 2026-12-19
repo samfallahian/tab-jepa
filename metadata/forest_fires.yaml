@@ -1,0 +1,86 @@
+metadata_version: 1
+dataset:
+  name: forest_fires
+  grain: one row per recorded forest fire
+  description: Forest Fires dataset from Cortez and Morais (2007), UCI Machine Learning Repository.
+  source: https://doi.org/10.24432/C5D88D
+csv:
+  null_values: [""]
+  allow_extra_columns: false
+columns:
+  - name: X
+    type: count
+    nullable: false
+    bounds: {lower: 1, upper: 9}
+    relationship_groups: [park_grid]
+  - name: Y
+    type: count
+    nullable: false
+    bounds: {lower: 2, upper: 9}
+    relationship_groups: [park_grid]
+  - name: month
+    type: categorical
+    nullable: false
+    categories: [jan, feb, mar, apr, may, jun, jul, aug, sep, oct, nov, dec]
+    relationship_groups: [season, calendar]
+  - name: day
+    type: categorical
+    nullable: false
+    categories: [mon, tue, wed, thu, fri, sat, sun]
+    relationship_groups: [calendar]
+  - name: FFMC
+    type: continuous
+    nullable: false
+    bounds: {lower: 0}
+    decimal_places: 1
+    relationship_groups: [fire_weather, conditions]
+  - name: DMC
+    type: continuous
+    nullable: false
+    bounds: {lower: 0}
+    decimal_places: 1
+    relationship_groups: [fire_weather, season]
+  - name: DC
+    type: continuous
+    nullable: false
+    bounds: {lower: 0}
+    decimal_places: 1
+    relationship_groups: [fire_weather, season]
+  - name: ISI
+    type: continuous
+    nullable: false
+    bounds: {lower: 0}
+    decimal_places: 1
+    relationship_groups: [fire_weather, conditions]
+  - name: temp
+    type: continuous
+    nullable: false
+    decimal_places: 1
+    relationship_groups: [conditions, season]
+  - name: RH
+    type: count
+    nullable: false
+    bounds: {lower: 0, upper: 100}
+    relationship_groups: [conditions, season]
+  - name: wind
+    type: continuous
+    nullable: false
+    bounds: {lower: 0}
+    decimal_places: 1
+    relationship_groups: [conditions]
+  - name: rain
+    type: continuous
+    nullable: false
+    bounds: {lower: 0}
+    decimal_places: 1
+    decoder: zero_inflated_mixture_logistic
+    relationship_groups: [conditions, fire_weather]
+  - name: area
+    type: continuous
+    role: target
+    nullable: false
+    transform: log1p_quantile
+    decoder: zero_inflated_mixture_logistic
+    bounds: {lower: 0}
+    decimal_places: 2
+    relationship_groups: [fire_weather]

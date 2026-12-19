@@ -1,0 +1,21 @@
+{
+  "name": "vega_weather",
+  "task_type": "regression",
+  "header": "infer",
+  "column_names": null,
+  "num_col_idx": [
+    1,
+    2,
+    3,
+    4
+  ],
+  "cat_col_idx": [
+    0
+  ],
+  "target_col_idx": [
+    5
+  ],
+  "file_type": "csv",
+  "data_path": "data/vega_weather/vega_weather.csv",
+  "test_path": null
+}

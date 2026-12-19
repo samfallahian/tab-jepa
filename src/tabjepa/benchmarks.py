@@ -8,4 +8,7 @@ ROWS = {
     "magic_gamma": 5_000,
     "heart_disease": 5_000,
     "creditcard_fraud": 50_000,
+    "vega_weather": 5_000,
+    "forest_fires": 5_000,
+    "palmer_penguins": 5_000,
 }
