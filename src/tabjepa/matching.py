@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 import torch
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics.pairwise import euclidean_distances
 
 from tabjepa.canonical import canonical_key
@@ -272,7 +273,25 @@ class PredictiveMatcher:
             self.cache_bytes += array.nbytes
         return array
 
-    def _batch(self, rng):
+    def _fit_target_projection(self):
+        """Fit once per generation call, using only masked keys and training labels."""
+        targets = [i for i, f in enumerate(self.schema.features) if f.role == FeatureRole.TARGET]
+        if len(targets) != 1 or self.blocks[-1] != targets or len(self.blocks) < 2:
+            raise ValueError("Logistic matching requires one standalone target as the final block")
+        target = targets[0]
+        labels = self.train.values[:, target]
+        if (
+            not self.schema.features[target].is_discrete
+            or not np.all(self.train.states[:, target] == ValueState.OBSERVED)
+            or len(np.unique(labels)) != 2
+        ):
+            raise ValueError("Logistic matching requires a fully observed binary training target")
+        visible = [i for i in range(len(self.train.columns)) if i != target]
+        keys = self._keys(visible, target)
+        model = LogisticRegression(class_weight="balanced", max_iter=1000).fit(keys, labels)
+        return model, model.decision_function(keys)[:, None]
+
+    def _batch(self, rng, projection=None):
         """One permutation per block, prior to screening or truncation."""
         train = self.train
         sample = EncodedTable(
@@ -288,7 +307,11 @@ class PredictiveMatcher:
             name = train.columns[target]
             if visible:
                 query = _predictions(self.jepa, sample, visible, target)
-                keys = self._keys(visible, target)
+                if projection is not None and block == self.blocks[-1]:
+                    model, keys = projection
+                    query = model.decision_function(query)[:, None]
+                else:
+                    keys = self._keys(visible, target)
                 donors = self._permutation(name, query, keys, fixed, rng)
                 upper = self._count_limit(name, fixed)
                 if upper is not None:
@@ -537,7 +560,7 @@ class PredictiveMatcher:
                 visible.append(i)
         return frame[self.schema.column_names], assignments
 
-    def generate(self, batch, seed, *, imputation=False, source_ids=None):
+    def generate(self, batch, seed, *, imputation=False, source_ids=None, target_matching="vector"):
         """The sole export path. Screen after all repairs and retry only pending rows."""
         rows = len(batch.mask)
         unconditional = not imputation and not batch.mask.any()
@@ -546,6 +569,14 @@ class PredictiveMatcher:
         report = GenerationReport(
             mode, seed, rows, self.size, self.plan, provenance=self.provenance
         )
+        projection = None
+        if target_matching == "logistic":
+            if not unconditional:
+                raise ValueError("Logistic matching requires unconditional generation")
+            projection = self._fit_target_projection()
+            report.plan = {**self.plan, "target_matching": target_matching}
+        elif target_matching != "vector":
+            raise ValueError(f"Unknown target matching mode: {target_matching!r}")
         # Observed open-vocabulary cells may be novel. Generated values still
         # come from the fitted training vocabulary.
         engine = ConstraintEngine(self.schema) if imputation else self.engine
@@ -563,7 +594,7 @@ class PredictiveMatcher:
             attempts = (len(pending) + self.size - 1) // self.size if unconditional else 1
             for _ in range(attempts + self.plan["max_extra_batches"]):
                 frame, chosen = (
-                    self._batch(rng)
+                    self._batch(rng, projection)
                     if unconditional
                     else self._conditional(
                         batch, pending, mask, excluded[pending], rng, imputation, report

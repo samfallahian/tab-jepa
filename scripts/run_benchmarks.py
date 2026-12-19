@@ -20,6 +20,7 @@ import yaml
 
 from tabjepa.benchmarks import ROWS
 from tabjepa.config import run_input_path
+from tabjepa.evaluation import zero_rate_mae
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -28,9 +29,14 @@ def summarize(run, results):
     columns = [
         "dataset",
         "status",
+        "target_matching",
+        "generation_seed",
         "rows",
         "overall",
         "retention",
+        "corrected_retention",
+        "zero_rate_mae",
+        "target_assoc_mae",
         "detection_auc",
         "boosted_auc",
         "utility_metric",
@@ -55,6 +61,8 @@ def summarize(run, results):
             generation = directory / "synthetic.generation.json"
             if generation.exists():
                 stats = json.loads(generation.read_text())
+                row["target_matching"] = stats["plan"].get("target_matching", "vector")
+                row["generation_seed"] = stats["seed"]
                 row.update({k: stats[k] for k in ("rows", "rejected_copies", "rejected_hard")})
             evaluation = directory / "synthetic.eval.json"
             if status == "ok" and evaluation.exists():
@@ -62,11 +70,15 @@ def summarize(run, results):
                 aggregate = report["aggregate"]
                 utility = report["utility"] or {}
                 detection = report["detection"]
+                associations = report["associations"]
                 row.update(
                     overall=aggregate.get(
                         "overall_quality_resampled", aggregate["overall_quality"]
                     ),
-                    retention=report["associations"]["structured"]["retention"],
+                    retention=associations["structured"]["retention"],
+                    corrected_retention=associations["bias_corrected"]["retention"],
+                    zero_rate_mae=zero_rate_mae(report["columns"]),
+                    target_assoc_mae=associations.get("target", {}).get("mean_absolute_error"),
                     detection_auc=detection.get("resampled", {}).get(
                         "roc_auc_mean", detection.get("roc_auc")
                     ),
@@ -104,6 +116,11 @@ def main():
     parser.add_argument("--gpus", help="Comma-separated CUDA indices or auto, one dataset per GPU")
     parser.add_argument("--rows", type=int)
     parser.add_argument("--seed", type=int, default=17)
+    parser.add_argument(
+        "--target-matching",
+        choices=("vector", "logistic"),
+        help="Generate with vector matching (default) or logistic scores for binary targets",
+    )
     parser.add_argument("--training-seed", type=int)
     parser.add_argument("--detection-repeats", type=int, default=20)
     parser.add_argument("--fail-fast", action="store_true")
@@ -112,6 +129,8 @@ def main():
     training = args.stage in ("all", "train")
     sampling = args.stage in ("all", "sample", "postprocess")
     scoring = args.stage in ("all", "postprocess", "evaluate")
+    if args.target_matching and not sampling:
+        parser.error("--target-matching requires a sampling stage")
     if training == bool(args.from_run):
         parser.error("--from-run is required only for sample, postprocess and evaluate")
     if args.stage == "evaluate" and args.rows is not None:
@@ -137,6 +156,9 @@ def main():
     if parent and not (parent / "run.json").is_file():
         parser.error("--from-run must identify a benchmark with run.json")
     previous = json.loads((parent / "run.json").read_text()) if parent else {}
+    target_matching = args.target_matching or "vector"
+    if args.stage == "evaluate":
+        target_matching = previous.get("target_matching", "vector")
     names = (
         args.datasets.split(",") if args.datasets is not None else list(previous.get("rows", ROWS))
     )
@@ -219,6 +241,8 @@ def main():
                     args.device,
                     "--output",
                     output,
+                    "--target-matching",
+                    target_matching,
                 ]
             )
         if scoring:
@@ -247,6 +271,7 @@ def main():
     home.mkdir(parents=True, exist_ok=True)
     manifest = {
         **vars(args),
+        "target_matching": target_matching,
         "smoke": smoke,
         "rows": budgets,
         "from_run": parent,

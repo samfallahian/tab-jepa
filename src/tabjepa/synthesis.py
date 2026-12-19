@@ -100,10 +100,11 @@ def synthesize(
     rows: int | None = None,
     conditions: Mapping[str, Any] | pd.DataFrame | None = None,
     seed: int = 17,
+    target_matching: str = "vector",
 ):
     """Generate rows, locking all supplied cells including explicit nulls."""
     batch = encode_conditions(matcher.preprocessor, conditions, rows)
-    return matcher.generate(batch, seed)
+    return matcher.generate(batch, seed, target_matching=target_matching)
 
 
 def encode_imputation(

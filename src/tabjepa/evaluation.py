@@ -118,6 +118,8 @@ def evaluate_data(
     associations = _evaluate_associations(
         real, candidate, schema, seed=seed, threshold=association_threshold
     )
+    if selected_target is not None:
+        associations["target"] = target_associations(associations, selected_target)
     constraints = _evaluate_constraints(candidate, candidate_source, schema)
     privacy = _evaluate_exact_matches(real, candidate)
     if train is not None:
@@ -451,6 +453,42 @@ def _evaluate_associations(
         "real_matrix": real_matrix.tolist(),
         "candidate_matrix": candidate_matrix.tolist(),
     }
+
+
+def target_associations(associations: dict[str, Any], target: str) -> dict[str, Any]:
+    """Summarize the target row of the saved matrices, excluding the diagonal."""
+    names = associations["column_order"]
+    index = names.index(target)
+    real = associations["real_matrix"][index]
+    synthetic = associations["candidate_matrix"][index]
+    pairs = [
+        {
+            "predictor": name,
+            "real": real[j],
+            "synthetic": synthetic[j],
+            "absolute_error": abs(real[j] - synthetic[j]),
+        }
+        for j, name in enumerate(names)
+        if j != index
+    ]
+    pairs.sort(key=lambda pair: pair["absolute_error"], reverse=True)
+    return {
+        "column": target,
+        "mean_absolute_error": (
+            float(np.mean([p["absolute_error"] for p in pairs])) if pairs else None
+        ),
+        "largest_errors": pairs[:5],
+    }
+
+
+def zero_rate_mae(columns: list[dict[str, Any]]) -> float | None:
+    """Average exact-zero frequency error for measurements and counts, excluding dates."""
+    errors = [
+        abs(column["real_zero_rate"] - column["candidate_zero_rate"])
+        for column in columns
+        if column["kind"] in {"continuous", "count"}
+    ]
+    return float(np.mean(errors)) if errors else None
 
 
 def _structured_report(real, candidate, schema, threshold):

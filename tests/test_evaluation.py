@@ -4,8 +4,52 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from tabjepa.evaluation import evaluate_data
+from tabjepa.evaluation import evaluate_data, target_associations, zero_rate_mae
 from tabjepa.schema import DatasetSchema, FeatureKind, FeatureRole, FeatureSpec
+
+
+def test_target_errors_expose_lost_signal_with_identical_marginals(evaluation_schema):
+    real = pd.DataFrame(
+        {
+            "value": [0, 0, 1, 1] * 10,
+            "group": ["a", "b", "a", "b"] * 10,
+            "outcome": ["no", "no", "yes", "yes"] * 10,
+        }
+    )
+    candidate = real.assign(outcome=["no", "yes", "yes", "no"] * 10)
+    report = evaluate_data(real, candidate, evaluation_schema, detection_repeats=1)
+    assert report.aggregate["univariate_fidelity"] == 1
+    target = report.associations["target"]
+    assert target["mean_absolute_error"] == pytest.approx(0.5)
+    assert target["largest_errors"][0] == {
+        "predictor": "value",
+        "real": 1.0,
+        "synthetic": 0.0,
+        "absolute_error": 1.0,
+    }
+    override = evaluate_data(
+        real, candidate, evaluation_schema, target="group", detection_repeats=1
+    )
+    assert override.associations["target"]["mean_absolute_error"] == 0
+    assert override.aggregate == report.aggregate
+
+
+def test_diagnostics_handle_empty_predictor_sets_and_exclude_dates():
+    single = {"column_order": ["y"], "real_matrix": [[1]], "candidate_matrix": [[1]]}
+    assert target_associations(single, "y") == {
+        "column": "y",
+        "mean_absolute_error": None,
+        "largest_errors": [],
+    }
+    columns = [{"kind": "date"}, {"kind": "boolean"}]
+    assert zero_rate_mae(columns) is None
+    columns.extend(
+        [
+            {"kind": "count", "real_zero_rate": 0.25, "candidate_zero_rate": 0.75},
+            {"kind": "continuous", "real_zero_rate": 0.25, "candidate_zero_rate": 0.0},
+        ]
+    )
+    assert zero_rate_mae(columns) == 0.375
 
 
 def test_numeric_report_exposes_exact_zeros_and_tails_without_counting_missing():

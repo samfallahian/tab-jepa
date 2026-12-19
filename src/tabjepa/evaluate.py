@@ -17,7 +17,7 @@ from tabjepa.data.csv_loader import load_csv_dataset
 from tabjepa.data.dates import date_csv_dtypes
 from tabjepa.data.metadata import CsvOptions, DatasetMetadata, load_metadata
 from tabjepa.data.preprocessing import TabularPreprocessor
-from tabjepa.evaluation import _match_keys, _normalize_frame, evaluate_data
+from tabjepa.evaluation import _match_keys, _normalize_frame, evaluate_data, zero_rate_mae
 
 # Row-level overlap below this is duplicate records, not leakage. Real datasets repeat
 # themselves: 47 of Adult's 32,561 rows share their exact values with another row
@@ -195,7 +195,12 @@ def main(argv: list[str] | None = None) -> None:
                 ),
             ),
             ("univariate", _format(aggregate.get("univariate_fidelity"))),
+            ("zero rate MAE", _format(zero_rate_mae(report.columns))),
             ("associations", _format(aggregate.get("association_fidelity"))),
+            (
+                "target association MAE",
+                _format(report.associations.get("target", {}).get("mean_absolute_error")),
+            ),
             (
                 "detection",
                 _format(

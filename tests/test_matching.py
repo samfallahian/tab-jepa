@@ -9,7 +9,7 @@ from tabjepa import synthesize
 from tabjepa.data.preprocessing import TabularPreprocessor
 from tabjepa.matching import PredictiveMatcher, _pair, _predictions, _smooth_continuous
 from tabjepa.models.jepa import TabJEPA
-from tabjepa.schema import DatasetSchema, FeatureKind, FeatureSpec, ValueState
+from tabjepa.schema import DatasetSchema, FeatureKind, FeatureRole, FeatureSpec, ValueState
 
 
 @pytest.fixture
@@ -95,6 +95,62 @@ def test_smoothing_preserves_sign_zeros_and_missing():
     _smooth_continuous(values, states, 0, np.random.default_rng(17))
     np.testing.assert_array_equal(np.sign(values), signs)
     assert values[-1] == 0.6
+
+
+def test_logistic_projection_changes_only_the_final_permutation(example, monkeypatch):
+    from dataclasses import replace
+
+    train, pre, jepa = example
+    # Put the target first in the schema but last in the generation plan.
+    target = replace(pre.schema.features[0], role=FeatureRole.TARGET)
+    schema = replace(pre.schema, features=(target, *pre.schema.features[1:]))
+    pre = TabularPreprocessor(schema, atom_runs=True).fit(train)
+    matcher = PredictiveMatcher(jepa, pre, train, minimum_group_size=4)
+    first, _ = matcher._batch(np.random.default_rng(17))
+    model, scores = matcher._fit_target_projection()
+    assert scores.shape == (len(train), 1)
+    assert ((1, 2, 3), 0) in matcher.cache
+    expected = _predictions(jepa, matcher.train, [1, 2, 3], 0)
+    np.testing.assert_allclose(scores[:, 0], model.decision_function(expected))
+    projected, assignments = matcher._batch(np.random.default_rng(17), (model, scores))
+    pd.testing.assert_frame_equal(first.drop(columns="region"), projected.drop(columns="region"))
+    assert sorted(assignments["region"]) == list(range(len(train)))
+    assert projected.region.value_counts().to_dict() == train.region.value_counts().to_dict()
+
+    fits = []
+
+    def fit():
+        fits.append(1)
+        return model, scores
+
+    monkeypatch.setattr(matcher, "_fit_target_projection", fit)
+    result, report = synthesize(matcher, rows=80, seed=17, target_matching="logistic")
+    assert len(fits) == 1 and report.batches >= 2
+    assert report.plan["target_matching"] == "logistic"
+    assert "target_matching" not in matcher.plan
+    assert report.training_matches == 0
+    repeated, _ = synthesize(matcher, rows=80, seed=17, target_matching="logistic")
+    pd.testing.assert_frame_equal(result, repeated)
+
+
+def test_logistic_matching_rejects_incompatible_requests(example):
+    from dataclasses import replace
+
+    train, pre, jepa = example
+    matcher = PredictiveMatcher(jepa, pre, train)
+    with pytest.raises(ValueError, match="standalone target"):
+        synthesize(matcher, rows=1, target_matching="logistic")
+    with pytest.raises(ValueError, match="unconditional"):
+        synthesize(matcher, conditions={"label": "low"}, target_matching="logistic")
+    with pytest.raises(ValueError, match="Unknown target"):
+        synthesize(matcher, rows=1, target_matching="invalid")
+    for index in (2, 3):
+        features = list(pre.schema.features)
+        features[index] = replace(features[index], role=FeatureRole.TARGET)
+        schema = replace(pre.schema, features=tuple(features))
+        fitted = TabularPreprocessor(schema, atom_runs=True).fit(train)
+        with pytest.raises(ValueError, match="fully observed binary"):
+            synthesize(PredictiveMatcher(jepa, fitted, train), rows=1, target_matching="logistic")
 
 
 def test_matcher_rejects_invalid_blocks_and_dropout(example):
@@ -222,7 +278,7 @@ def test_copy_screen_before_truncation_with_rejections(example, monkeypatch):
     matcher = PredictiveMatcher(jepa, pre, frame)
     proposal = frame.copy()
     proposal.loc[3:, "amount"] = 42.75
-    monkeypatch.setattr(matcher, "_batch", lambda rng: (proposal, {}))
+    monkeypatch.setattr(matcher, "_batch", lambda rng, projection=None: (proposal, {}))
     result, report = synthesize(matcher, rows=4)
     assert result.index.tolist() == list(range(4))
     assert result.amount.eq(42.75).all() and report.rejected_copies == 3

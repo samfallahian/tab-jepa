@@ -1,5 +1,6 @@
 """Run isolation, CLI dispatch and replay with a private, temporary dataset."""
 
+import csv
 import json
 import sys
 from pathlib import Path
@@ -10,6 +11,33 @@ import yaml
 from scripts import run_benchmarks as runner
 from tabjepa.benchmarks import ROWS
 from tabjepa.data.metadata import load_metadata
+
+
+@pytest.mark.parametrize(
+    "name,rows,target,missing",
+    [
+        ("forest_fires", 517, "area", 0),
+        ("palmer_penguins", 344, "body_mass_g", 2),
+        ("vega_weather", 2922, "precipitation", 0),
+    ],
+)
+def test_public_benchmark_metadata(name, rows, target, missing):
+    from tabjepa.constraints import ConstraintEngine
+    from tabjepa.data.csv_loader import load_csv_dataset
+    from tabjepa.schema import FeatureRole
+
+    metadata = load_metadata(f"metadata/{name}.yaml")
+    schema = metadata.schema
+    assert [f.name for f in schema.features if f.role == FeatureRole.TARGET] == [target]
+    assert schema.feature(target).is_numeric
+    path = Path(f"data/{name}.csv")
+    if not path.exists():
+        pytest.skip("Run scripts/download_public_benchmarks.py to check the public source rows")
+    frame = load_csv_dataset(path, metadata)
+    assert len(frame) == rows
+    assert frame[target].isna().sum() == missing
+    masks = ConstraintEngine(schema).violation_masks(frame)
+    assert not any(mask.any() for mask in masks.values())
 
 
 @pytest.mark.parametrize("name", ROWS)
@@ -73,6 +101,7 @@ def test_dry_run_and_invalid_plans_have_no_side_effects(benchmark, tmp_path, cap
     assert "tabjepa-sample" in calls and "tabjepa-evaluate" in calls
     for args in [
         ("--stage", "evaluate"),
+        ("--stage", "train", "--target-matching", "logistic"),
         ("--datasets", "adult,adult"),
         ("--datasets", "bogus"),
         ("--rows", 0),
@@ -102,6 +131,12 @@ def test_fresh_run_rescore_and_fingerprint_checks(benchmark, tmp_path):
     assert original_report["overview"]["reference"]["status"] == "checkpoint_test"
     assert generation["training_matches"] == 0
     assert (run / "summary.md").exists() and (run / "summary.csv").exists()
+    with (run / "summary.csv").open() as handle:
+        row = next(csv.DictReader(handle))
+    assert (row["target_matching"], row["generation_seed"]) == ("vector", "23")
+    target = original_report["associations"]["target"]
+    assert float(row["target_assoc_mae"]) == target["mean_absolute_error"]
+    assert 0 <= float(row["zero_rate_mae"]) <= 1
     with pytest.raises(SystemExit):
         benchmark("--smoke", "--out", run)
     retry = tmp_path / "retry"
@@ -112,6 +147,24 @@ def test_fresh_run_rescore_and_fingerprint_checks(benchmark, tmp_path):
     assert (original / "synthetic.csv").read_bytes() == (
         retry / "adult/synthetic.csv"
     ).read_bytes()
+    trial = tmp_path / "logistic"
+    benchmark(
+        "--from-run", run, "--out", trial, "--stage", "postprocess",
+        "--target-matching", "logistic",
+    )
+    with (trial / "summary.csv").open() as handle:
+        row = next(csv.DictReader(handle))
+    assert (row["target_matching"], row["generation_seed"]) == ("logistic", "17")
+    assert json.loads((trial / "run.json").read_text())["target_matching"] == "logistic"
+    trial_report = json.loads((trial / "adult/synthetic.eval.json").read_text())
+    trial_generation = trial_report["overview"]["generation"]
+    assert trial_generation["plan"]["target_matching"] == "logistic"
+    assert trial_generation["rows"] == 17
+    assert trial_generation["provenance"] == generation["provenance"]
+    assert (
+        trial_report["utility"]["real_train_score"]
+        == original_report["utility"]["real_train_score"]
+    )
     (original / "holdout.csv").unlink()
     matcher = load_matcher(checkpoint, "cpu")
     assert len(synthesize(matcher, rows=5)[0]) == 5

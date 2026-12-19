@@ -13,7 +13,7 @@ from ._paths import ensure_tabjepa_importable
 ensure_tabjepa_importable()
 
 from tabjepa.evaluate import read_modeled_csv
-from tabjepa.evaluation import _normalize_frame, evaluate_data
+from tabjepa.evaluation import _normalize_frame, evaluate_data, zero_rate_mae
 
 from .datasets import load_dataset
 
@@ -100,6 +100,7 @@ def main() -> None:
     utility = payload.get("utility") or {}
     detection = payload.get("detection") or {}
     over = payload["associations_over_threshold"]
+    associations = payload["associations"]
     auc = detection.get("resampled", {}).get("roc_auc_mean", detection.get("roc_auc"))
 
     def fmt(value):
@@ -109,7 +110,10 @@ def main() -> None:
         f"dataset={dataset.name} real_rows={len(real):,} candidate_rows={len(generated):,} "
         f"overall={fmt(aggregate.get('overall_quality_resampled', aggregate.get('overall_quality')))} "
         f"univariate={fmt(aggregate.get('univariate_fidelity'))} "
+        f"zero_rate_mae={fmt(zero_rate_mae(payload['columns']))} "
         f"associations={fmt(aggregate.get('association_fidelity'))} "
+        f"target_assoc_mae={fmt(associations.get('target', {}).get('mean_absolute_error'))} "
+        f"corrected_retention={fmt(associations['bias_corrected']['retention'])} "
         f"roc_auc={fmt(auc)} "
         f"utility={fmt(utility.get('relative_score'))} "
         f"constraints={fmt(aggregate.get('constraint_validity'))} "

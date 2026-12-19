@@ -69,6 +69,12 @@ def export(frame, report, output, *, index=False):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     matching_arguments(parser)
+    parser.add_argument(
+        "--target-matching",
+        choices=("vector", "logistic"),
+        default="vector",
+        help="Choose vector matching or logistic scores for a final binary target",
+    )
     parser.add_argument("--rows", type=int, help="Default 100 or the number of CSV rows")
     parser.add_argument(
         "--evaluate", action="store_true", help="Score unconditional output against holdout.csv"
@@ -85,6 +91,8 @@ def main(argv=None):
     conditional = args.conditions is not None or args.conditions_csv is not None
     if evaluate and conditional:
         parser.error("Automatic holdout scoring requires unconditional samples")
+    if conditional and args.target_matching != "vector":
+        parser.error("Logistic matching requires unconditional samples")
     if args.detection_repeats < 1 or (args.rows is not None and args.rows < 1):
         parser.error("Rows and detector repeats must be positive")
     matcher, checkpoint, output = prepare(
@@ -108,7 +116,13 @@ def main(argv=None):
             parser.error("--conditions must be a JSON object")
     elif args.conditions_csv:
         conditions = pd.read_csv(args.conditions_csv, dtype=date_csv_dtypes(matcher.schema))
-    frame, report = synthesize(matcher, rows=args.rows, conditions=conditions, seed=args.seed)
+    frame, report = synthesize(
+        matcher,
+        rows=args.rows,
+        conditions=conditions,
+        seed=args.seed,
+        target_matching=args.target_matching,
+    )
     export(frame, report, output)
     if evaluate:
         evaluate_main(
