@@ -273,19 +273,26 @@ class PredictiveMatcher:
             self.cache_bytes += array.nbytes
         return array
 
-    def _fit_target_projection(self):
-        """Fit once per generation call, using only masked keys and training labels."""
+    def _logistic_ineligibility(self, unconditional):
+        """Use the same eligibility checks for automatic and explicit matching."""
+        if not unconditional:
+            return "Logistic matching requires unconditional generation"
         targets = [i for i, f in enumerate(self.schema.features) if f.role == FeatureRole.TARGET]
         if len(targets) != 1 or self.blocks[-1] != targets or len(self.blocks) < 2:
-            raise ValueError("Logistic matching requires one standalone target as the final block")
+            return "Logistic matching requires one standalone target as the final block"
         target = targets[0]
-        labels = self.train.values[:, target]
         if (
             not self.schema.features[target].is_discrete
             or not np.all(self.train.states[:, target] == ValueState.OBSERVED)
-            or len(np.unique(labels)) != 2
+            or len(np.unique(self.train.values[:, target])) != 2
         ):
-            raise ValueError("Logistic matching requires a fully observed binary training target")
+            return "Logistic matching requires a fully observed binary training target"
+        return None
+
+    def _fit_target_projection(self):
+        """Fit once per generation call, using only masked keys and training labels."""
+        target = self.blocks[-1][0]
+        labels = self.train.values[:, target]
         visible = [i for i in range(len(self.train.columns)) if i != target]
         keys = self._keys(visible, target)
         model = LogisticRegression(class_weight="balanced", max_iter=1000).fit(keys, labels)
@@ -560,23 +567,22 @@ class PredictiveMatcher:
                 visible.append(i)
         return frame[self.schema.column_names], assignments
 
-    def generate(self, batch, seed, *, imputation=False, source_ids=None, target_matching="vector"):
+    def generate(self, batch, seed, *, imputation=False, source_ids=None, target_matching="auto"):
         """The sole export path. Screen after all repairs and retry only pending rows."""
         rows = len(batch.mask)
         unconditional = not imputation and not batch.mask.any()
         mode = "imputation" if imputation else "unconditional" if unconditional else "conditional"
         rng = np.random.default_rng(seed)
-        report = GenerationReport(
-            mode, seed, rows, self.size, self.plan, provenance=self.provenance
-        )
-        projection = None
-        if target_matching == "logistic":
-            if not unconditional:
-                raise ValueError("Logistic matching requires unconditional generation")
-            projection = self._fit_target_projection()
-            report.plan = {**self.plan, "target_matching": target_matching}
+        if target_matching in ("auto", "logistic"):
+            reason = self._logistic_ineligibility(unconditional)
+            if reason and target_matching == "logistic":
+                raise ValueError(reason)
+            target_matching = "vector" if reason else "logistic"
         elif target_matching != "vector":
             raise ValueError(f"Unknown target matching mode: {target_matching!r}")
+        plan = {**self.plan, "target_matching": target_matching}
+        report = GenerationReport(mode, seed, rows, self.size, plan, provenance=self.provenance)
+        projection = self._fit_target_projection() if target_matching == "logistic" else None
         # Observed open-vocabulary cells may be novel. Generated values still
         # come from the fitted training vocabulary.
         engine = ConstraintEngine(self.schema) if imputation else self.engine

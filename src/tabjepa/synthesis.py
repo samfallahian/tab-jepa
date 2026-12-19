@@ -100,9 +100,12 @@ def synthesize(
     rows: int | None = None,
     conditions: Mapping[str, Any] | pd.DataFrame | None = None,
     seed: int = 17,
-    target_matching: str = "vector",
+    target_matching: str = "auto",
 ):
-    """Generate rows, locking all supplied cells including explicit nulls."""
+    """Lock supplied cells, including nulls. Auto uses logistic matching for
+    unconditional generation with a fully observed binary target alone in the
+    last block, and vector matching otherwise.
+    """
     batch = encode_conditions(matcher.preprocessor, conditions, rows)
     return matcher.generate(batch, seed, target_matching=target_matching)
 

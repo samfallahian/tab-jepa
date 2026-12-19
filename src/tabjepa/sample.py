@@ -71,9 +71,9 @@ def main(argv=None):
     matching_arguments(parser)
     parser.add_argument(
         "--target-matching",
-        choices=("vector", "logistic"),
-        default="vector",
-        help="Choose vector matching or logistic scores for a final binary target",
+        choices=("auto", "vector", "logistic"),
+        default="auto",
+        help="Auto uses logistic scores for eligible final binary targets and vectors otherwise",
     )
     parser.add_argument("--rows", type=int, help="Default 100 or the number of CSV rows")
     parser.add_argument(
@@ -91,7 +91,7 @@ def main(argv=None):
     conditional = args.conditions is not None or args.conditions_csv is not None
     if evaluate and conditional:
         parser.error("Automatic holdout scoring requires unconditional samples")
-    if conditional and args.target_matching != "vector":
+    if conditional and args.target_matching == "logistic":
         parser.error("Logistic matching requires unconditional samples")
     if args.detection_repeats < 1 or (args.rows is not None and args.rows < 1):
         parser.error("Rows and detector repeats must be positive")

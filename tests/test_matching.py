@@ -124,13 +124,46 @@ def test_logistic_projection_changes_only_the_final_permutation(example, monkeyp
         return model, scores
 
     monkeypatch.setattr(matcher, "_fit_target_projection", fit)
-    result, report = synthesize(matcher, rows=80, seed=17, target_matching="logistic")
+    result, report = synthesize(matcher, rows=80, seed=17)
     assert len(fits) == 1 and report.batches >= 2
     assert report.plan["target_matching"] == "logistic"
     assert "target_matching" not in matcher.plan
     assert report.training_matches == 0
     repeated, _ = synthesize(matcher, rows=80, seed=17, target_matching="logistic")
     pd.testing.assert_frame_equal(result, repeated)
+    _, vector = synthesize(matcher, rows=5, target_matching="vector")
+    _, conditional = synthesize(matcher, rows=5, conditions={"code": "a"})
+    assert vector.plan["target_matching"] == conditional.plan["target_matching"] == "vector"
+    assert len(fits) == 2
+
+
+@pytest.mark.parametrize(
+    "case", ["no_target", "not_last", "missing", "one_class", "multiclass", "numeric"]
+)
+def test_auto_matches_vector_for_ineligible_targets(example, case):
+    from dataclasses import replace
+
+    train, pre, jepa = example
+    features = list(pre.schema.features)
+    if case != "no_target":
+        index = 3 if case == "numeric" else 2
+        features[index] = replace(features[index], role=FeatureRole.TARGET)
+    if case == "missing":
+        train["label"] = train.label.replace("middle", "low")
+    elif case == "one_class":
+        train["label"] = "low"
+    elif case == "multiclass":
+        train["label"] = train.label.fillna("low")
+    elif case == "not_last":
+        train["label"] = ["low", "high"] * 20
+    schema = replace(pre.schema, features=tuple(features))
+    fitted = TabularPreprocessor(schema, atom_runs=True).fit(train)
+    blocks = [[name] for name in train.columns] if case == "not_last" else None
+    matcher = PredictiveMatcher(jepa, fitted, train, blocks)
+    automatic, report = synthesize(matcher, rows=5)
+    vector, _ = synthesize(matcher, rows=5, target_matching="vector")
+    assert report.plan["target_matching"] == "vector"
+    pd.testing.assert_frame_equal(automatic, vector)
 
 
 def test_logistic_matching_rejects_incompatible_requests(example):

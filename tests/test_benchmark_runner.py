@@ -98,6 +98,7 @@ def test_dry_run_and_invalid_plans_have_no_side_effects(benchmark, tmp_path, cap
     benchmark("--smoke", "--dry-run", "--training-seed", 51)
     calls = capsys.readouterr().out
     assert "--training-seed 51" in calls
+    assert "--target-matching auto" in calls
     assert "tabjepa-sample" in calls and "tabjepa-evaluate" in calls
     for args in [
         ("--stage", "evaluate"),
@@ -133,7 +134,8 @@ def test_fresh_run_rescore_and_fingerprint_checks(benchmark, tmp_path):
     assert (run / "summary.md").exists() and (run / "summary.csv").exists()
     with (run / "summary.csv").open() as handle:
         row = next(csv.DictReader(handle))
-    assert (row["target_matching"], row["generation_seed"]) == ("vector", "23")
+    assert (row["target_matching"], row["generation_seed"]) == ("logistic", "23")
+    assert json.loads((run / "run.json").read_text())["target_matching"] == "auto"
     target = original_report["associations"]["target"]
     assert float(row["target_assoc_mae"]) == target["mean_absolute_error"]
     assert 0 <= float(row["zero_rate_mae"]) <= 1
@@ -147,18 +149,18 @@ def test_fresh_run_rescore_and_fingerprint_checks(benchmark, tmp_path):
     assert (original / "synthetic.csv").read_bytes() == (
         retry / "adult/synthetic.csv"
     ).read_bytes()
-    trial = tmp_path / "logistic"
+    trial = tmp_path / "vector"
     benchmark(
         "--from-run", run, "--out", trial, "--stage", "postprocess",
-        "--target-matching", "logistic",
+        "--target-matching", "vector",
     )
     with (trial / "summary.csv").open() as handle:
         row = next(csv.DictReader(handle))
-    assert (row["target_matching"], row["generation_seed"]) == ("logistic", "17")
-    assert json.loads((trial / "run.json").read_text())["target_matching"] == "logistic"
+    assert (row["target_matching"], row["generation_seed"]) == ("vector", "17")
+    assert json.loads((trial / "run.json").read_text())["target_matching"] == "vector"
     trial_report = json.loads((trial / "adult/synthetic.eval.json").read_text())
     trial_generation = trial_report["overview"]["generation"]
-    assert trial_generation["plan"]["target_matching"] == "logistic"
+    assert trial_generation["plan"]["target_matching"] == "vector"
     assert trial_generation["rows"] == 17
     assert trial_generation["provenance"] == generation["provenance"]
     assert (

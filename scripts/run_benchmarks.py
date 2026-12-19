@@ -118,8 +118,8 @@ def main():
     parser.add_argument("--seed", type=int, default=17)
     parser.add_argument(
         "--target-matching",
-        choices=("vector", "logistic"),
-        help="Generate with vector matching (default) or logistic scores for binary targets",
+        choices=("auto", "vector", "logistic"),
+        help="Auto (default) uses logistic scores for eligible binary targets, vectors otherwise",
     )
     parser.add_argument("--training-seed", type=int)
     parser.add_argument("--detection-repeats", type=int, default=20)
@@ -156,7 +156,7 @@ def main():
     if parent and not (parent / "run.json").is_file():
         parser.error("--from-run must identify a benchmark with run.json")
     previous = json.loads((parent / "run.json").read_text()) if parent else {}
-    target_matching = args.target_matching or "vector"
+    target_matching = args.target_matching or "auto"
     if args.stage == "evaluate":
         target_matching = previous.get("target_matching", "vector")
     names = (
