@@ -1,257 +1,84 @@
-# Synthetic and Imputed Data Evaluation
+# Evaluation protocol
 
-`tabjepa-evaluate` compares a candidate CSV with real reference data using the
-dataset metadata schema. The candidate may be fully synthetic data or the output
-of `tabjepa-impute`.
+Run `scripts/run_benchmarks.sh --datasets adult` for the complete protocol on Adult. The default uses 5,000 synthetic rows per dataset and 50,000 for Credit Card Fraud to include more rare events. `--rows` overrides every selected budget. The split comes from the training config. The benchmark generation and evaluation seed defaults to 17.
 
-Evaluation is intentionally multi-dimensional. A high marginal-distribution score
-does not imply that relationships, predictive usefulness, constraints, or privacy
-are acceptable, so the JSON report preserves each result separately.
+## Reference and provenance
 
-## Choosing the reference file
+Use one untouched test split for reporting. The default split seed is 17, with 80% training, 10% validation and 10% test. Heart Disease, Forest Fires and Palmer Penguins use 70%, 15% and 15%. The split is row-level, including for datasets with dates. Smoke runs cap these splits. Only training rows furnish donors. Validation chooses the checkpoint.
 
-Use held-out rows. `tabjepa-train` writes `holdout.csv` alongside the checkpoint
-containing exactly the **test** split — rows that training never saw and that model
-selection never steered toward — and records all three index sets in the checkpoint
-under `split`. Passing the full source CSV as `--real` scores the candidate against
-rows the generator was trained on, which inflates univariate and association
-fidelity, distorts the real-vs-generated detector, and measures target utility on
-memorized data. None of the numbers below are comparable with published baselines
-unless the reference is held out.
-
-The command enforces this. It looks for `checkpoint.pt` beside the reference file,
-or takes one from `--checkpoint`, and reconstructs the training rows from the
-recorded indices. If more than 1% of the reference rows are training rows it exits
-with an error naming the correct file; `--allow-training-overlap` overrides. The
-tolerance exists because real datasets contain duplicate records — 47 of Adult's
-32,561 rows repeat another row exactly, so a clean holdout collides with training on
-roughly 0.15% of its rows. An actual training-split reference collides on 100%.
-
-Evaluating against an unrelated real dataset is unaffected: the check looks for rows
-that *are* training rows, not for rows that are missing from the holdout.
-
-Where that file is depends on how the model was trained. `tabjepa-train --config
-configs/adult.yaml` writes it to the config's `output.directory`
-(`artifacts/adult/holdout.csv`, used in the examples here). `scripts/run_benchmarks.sh
---isolate-checkpoints` writes it to
-`artifacts/runs/<timestamp>/checkpoints/<dataset>/holdout.csv` alongside that run's
-checkpoint, so a benchmark run's reference lives with the run rather than in a shared
-directory.
-
-## Synthetic data
+Before scoring, the runner verifies source and metadata digests, split positions and test contents. The generation report binds the synthetic CSV and checkpoint by SHA-256. It records the generation seed, plan, donor count, use per block, repair and rejection counts. The evaluator retains this information on a rescore and records its own seed. Files without a checkpoint cannot establish training overlap or a verified reference.
 
 ```bash
-tabjepa-evaluate \
-  --real artifacts/adult/holdout.csv \
-  --generated outputs/adult-synthetic.csv \
-  --metadata metadata/adult.yaml \
-  --output outputs/adult-evaluation.json
+RUN=$(cd artifacts/runs/latest && pwd -P)
+scripts/run_benchmarks.sh --from-run "$RUN" --stage evaluate --datasets adult --detection-repeats 20
 ```
 
-When the metadata declares a `role: target` column, the command automatically runs
-a train-on-synthetic/test-on-real utility experiment. Override it or request a
-different modeled column with `--target COLUMN`.
-
-## Imputed data
-
-Distribution and utility evaluation only require the real and completed files. To
-measure reconstruction specifically at imputed cells, also provide the incomplete
-input whose null cells were filled:
+This writes a separate run. Use `--stage postprocess` to generate new samples first. To score the saved Adult CSV directly, use the evaluator.
 
 ```bash
-tabjepa-evaluate \
-  --real inputs/adult-ground-truth.csv \
-  --generated outputs/adult-imputed.csv \
-  --incomplete inputs/adult-with-null-cells.csv \
-  --metadata metadata/adult.yaml \
-  --output outputs/adult-imputation-evaluation.json
+D="$RUN/adult"
+.venv/bin/tabjepa-evaluate --checkpoint "$D/checkpoint.pt" --metadata "$D/metadata.yaml" \
+  --real "$D/holdout.csv" --generated "$D/synthetic.csv" \
+  --output artifacts/requests/adult.eval.json
 ```
 
-The three files must contain the same rows in the same order. The imputation section
-reports numeric RMSE/MAE, categorical accuracy, and whether any originally observed
-cells were altered. Ground truth that is itself null is not scored.
+## Compare final target matching
 
-## Report dimensions
-
-### Univariate fidelity
-
-Each numeric column reports:
-
-- the two-sample Kolmogorov-Smirnov statistic;
-- Wasserstein-style quantile distance normalized by the real data scale;
-- real and candidate mean, standard deviation, median, zero rate, p99, and missing rate;
-- `std_ratio` (candidate over real standard deviation) and `outer_bin_mass_ratio`, the
-  share of candidate values beyond the real 1/256 and 255/256 quantiles relative to the
-  real share. Both read 1.0 when faithful. They exist because the KS statistic lives in
-  quantile space and cannot see a tail that is ten times too long: on run 20260917 the
-  credit-card table scored 0.964 univariate fidelity with a 12.8x std ratio on V28 and
-  2-5x the real mass in the outer bins on almost every numeric column. The benchmark
-  summary carries the worst `std_ratio` per dataset for the same reason.
-
-Each categorical, boolean, or ordinal column reports:
-
-- total variation distance;
-- Jensen-Shannon distance;
-- distinct values, unknown-category rate, and missing rate.
-
-The per-column quality score is 80% distribution similarity and 20% missing-rate
-similarity. `univariate_fidelity` is the unweighted mean across modeled columns.
-
-### Multivariate fidelity
-
-The evaluator builds mixed-type association matrices for both datasets:
-
-- absolute Pearson correlation for numeric/numeric pairs;
-- bias-corrected Cramér's V for categorical/categorical pairs;
-- correlation ratio for categorical/numeric pairs.
-
-`association_fidelity` is one minus the mean absolute difference between the two
-matrices. The matrices and their column order are included in the JSON for diagnosis.
-
-**Read association retention instead of `association_fidelity`.** Most cells of the
-matrix carry no association in either dataset, so their mean is dominated by cells that
-are correctly near zero and cannot move: `association_fidelity` read 0.919 on two Adult
-runs whose individual pairs differed substantially. Retention is the mean share of each
-pair's real association that the candidate reproduces, over the pairs whose *real*
-association exceeds `0.2`, capped at one per pair so overshooting is not rewarded:
+To repeat the Bank Marketing and Online Shoppers experiment on a CUDA server, use the original run containing both checkpoints. Run this from the checkout with the original source CSVs available.
 
 ```bash
-python3 scripts/association_retention.py --real artifacts/<run>/holdout.csv \
-  --generated outputs/adult-synthetic.csv --metadata metadata/adult.yaml --bootstrap 60
+bash scripts/compare_target_matching.sh artifacts/runs/20261218-171918-976554 --gpus auto
 ```
 
-The script shares its measures with the evaluator (they agree to 3e-16) and bootstraps a
-band. At 20,000 generated rows, sampling noise is sd 0.5-0.6% and the 95% band is ±1.1%,
-so run-to-run retention differences above about 1.1 points are real *sampling* effects —
-but see the reproducibility caveat below before attributing them to a change.
-`scripts/run_benchmarks.sh` reports retention per dataset in `summary.md`.
+The script runs `--stage postprocess` for both matching modes with seeds 17, 18 and 19. Each pair uses the same frozen JEPA weights, training donors, sample budget and real holdout. Each seed also sets the evaluator's random draws. The script creates six new runs, advances `artifacts/runs/latest`, and prints the path to a combined 12-row `artifacts/target-matching-*/summary.csv`. It leaves the original runs intact. Use `--device cpu` in place of `--gpus auto` for a CPU run.
 
-Because the threshold and the denominator both come from the real reference, retention is
-**biased downward by a small reference**, and the bias is large. Measured on Heart
-Disease, whose holdout is 45 rows: that reference declares 48 of 91 column pairs
-structured where the full 302-row dataset has 33, so 19 are spurious and nothing can
-reproduce them. A *perfect* generator — 20,000 rows resampled from the dataset's own
-training split — scores **0.724** retention against it, against 0.954 with a
-well-estimated reference. Compare retention only between datasets with comparable
-reference sizes; `summary.md` prints a `Ref rows` column for exactly this reason.
+Compare `synthetic_train` (balanced accuracy) and `target_assoc_mae` within each dataset and seed. Check `overall`, `boosted_auc`, validity and training overlap as well. Three seeds measure generation variability for one checkpoint. They do not measure retraining variability. Keep this exploratory comparison separate from the original eleven-dataset ranking.
 
-### Detection
+The default `--target-matching auto` uses logistic matching for unconditional sampling with exactly one discrete target, fully observed with two classes in the training rows, in its own final block after the predictors. All other cases use vector matching. Use `--target-matching vector` to reproduce the original method or `--target-matching logistic` to require eligibility. The run manifest records the requested mode. Each generation report and summary row records the method used. Rescoring preserves that choice, including vector matching for older reports without the field.
 
-A cross-validated, regularized logistic classifier attempts to distinguish real rows
-from candidate rows after median imputation, scaling, and one-hot encoding. The data
-is balanced by sampling the same row count from each source.
+Logistic matching fits a balanced logistic regression on training donors' target-masked vectors and labels during sampling. It uses the decision score to pair the final block. Earlier blocks, donor permutation, repairs and screening are unchanged. It needs no JEPA retraining or baseline reruns. Rescoring an existing CSV alone cannot change the generated labels.
 
-- ROC AUC near `0.5` means this detector cannot distinguish the datasets.
-- `detection_quality` maps chance performance to `1.0` and perfect separability to
-  `0.0`, and is the term that enters `overall_quality`.
-- `roc_auc_boosted` is a gradient-boosted classifier fitted on the same folds and
-  features. It enters no aggregate and no selection score; it is reported because the
-  logistic detector is *linear* and therefore nearly blind to a lost interaction between
-  two columns or to an over-long tail. On run 20260918 california_housing read 0.5045 on
-  the logistic detector while its strongest correlations retained about 40%; the boosted
-  detector read 0.867. Treat the logistic number as the comparable one across model
-  versions and the boosted number as the honest one.
+The Bank Marketing and Online Shoppers comparison above includes seed 17. Generate and evaluate the other four classification datasets with the same seed and their original row budgets.
 
-This is a useful comparison between model versions, not proof that the distributions
-are identical. Use `--max-detection-rows` to control its runtime.
-
-Like retention, detection is biased by a small reference: the classifier is balanced to
-`min(real_rows, candidate_rows)` per class, and at 45 rows per class a perfect generator
-already scores about 0.53 with a spread of ±0.08 across subsamples. A single detection
-AUC on a small holdout carries an error bar wide enough to swamp most model differences.
-
-**`roc_auc` is one draw.** With 20,000 generated rows and a holdout of 1,100-3,300, the
-detector sees 6-16% of the generated file, sampled once. Scoring 30 draws per file (runs
-`20260923-171525` to `20261212-154708` and the TabSyn outputs) gave a standard deviation
-of 0.006-0.016 in AUC on the five benchmark datasets, which is the same amount again in
-`overall_quality` at two standard deviations. `--detection-repeats N` (20 in
-`scripts/run_benchmarks.sh`) repeats the logistic detector on N draws and writes
-`detection.resampled`: `roc_auc_mean`, `roc_auc_sd`, `roc_auc_min`, `roc_auc_max` and a
-`quality_score` taken from the mean. The first draw is the headline one, so `roc_auc` is
-unchanged. The real rows are the same in every draw, so a difference between two
-candidates scored against one holdout is a difference between candidates.
-
-A mean below 0.5 is not a better result than 0.5. A cross-validated detector on two
-samples it cannot separate tends to land slightly under 0.5 (the training rows resampled
-to 20,000 score 0.489-0.503 on the five holdouts), and `detection_quality` folds the
-distance from 0.5 in either direction into the same penalty.
-
-### Downstream utility
-
-The real data is split into train and held-out test partitions. A baseline model is
-trained on real training data, a second model is trained on all candidate data, and
-both are scored on the same held-out real rows.
-
-- discrete targets use balanced accuracy and macro F1;
-- numeric targets use RMSE and R²;
-- `relative_score` compares candidate-trained performance with the real-trained
-  baseline; values near `1.0` indicate similar utility for this model and split.
-
-One target and one simple model are not enough for a final production decision. Add
-domain-specific models and metrics when deployment utility is important.
-
-### Constraints and privacy screening
-
-All metadata bounds, category supports, nullability requirements, and declared row
-constraints are checked without repair. The report includes counts and rates for
-each violation.
-
-The privacy section reports candidate duplicate rows and exact candidate-to-real
-matches. These are screening signals only. A low exact-match rate does not establish
-differential privacy or rule out membership inference.
-
-### Aggregate score
-
-`overall_quality` is the simple mean of univariate fidelity, association fidelity,
-detection quality, and constraint validity. It is a convenient regression signal,
-not a universal acceptance criterion. Review the component metrics and set thresholds
-based on the intended use, important subgroups, and risk level.
-
-With `--detection-repeats` above 1 the report also carries `overall_quality_resampled`:
-the same four terms with the detection term taken from the mean AUC of the repeated
-draws. Compare runs on that one. `overall_quality` stays as it was because every earlier
-run and every baseline was reported with it.
-
-## Python API
-
-```python
-import pandas as pd
-
-from tabjepa import evaluate_data
-from tabjepa.data.metadata import load_metadata
-
-metadata = load_metadata("metadata/adult.yaml")
-real = pd.read_csv("data/adults.csv")
-synthetic = pd.read_csv("outputs/adult-synthetic.csv")
-
-report = evaluate_data(real, synthetic, metadata.schema, seed=17)
-payload = report.to_dict()
-print(payload["aggregate"])
+```bash
+scripts/run_benchmarks.sh --stage postprocess --from-run artifacts/runs/20261218-171918-976554 \
+  --datasets adult,creditcard_fraud,heart_disease,magic_gamma --seed 17 --gpus auto
 ```
 
-For stable comparisons between model versions, keep the real holdout, random seed,
-row budget, and metadata fixed. Avoid evaluating against rows used to tune acceptance
-thresholds, and inspect important subgroups separately when aggregate scores can hide
-localized failures.
+## Read the report
 
-## How much of a difference is real
+Start with `summary.md` or `summary.csv` and inspect each `synthetic.eval.json`. **Overall** averages the available values of four equally weighted components.
 
-Evaluation noise and training noise are separate, and both matter:
+| Component | Calculation |
+| --- | --- |
+| Univariate fidelity | Average column quality. Each column combines 80% distribution similarity and 20% missing-rate similarity. Numeric similarity uses one minus KS distance. Categorical similarity uses one minus total variation. |
+| Association fidelity | One minus mean absolute difference across pairwise association strengths. The measures are absolute Pearson correlation, Cramér’s V and correlation ratio according to column type. |
+| Detection quality | `1 − abs(2 × AUC − 1)` using mean logistic detector AUC when repeated. |
+| Constraint validity | Fraction of rows with no reported rule or domain violation, including soft rules. |
 
-- **Sampling noise**, from drawing a finite candidate set: sd 0.5-0.6% on retention at
-  20,000 rows, bounded by `scripts/association_retention.py --bootstrap`.
-- **Detector draw noise**, from scoring the detector on one subsample of that candidate
-  set: sd 0.006-0.016 on `roc_auc`, bounded by `--detection-repeats` (see Detection).
-  On Online Shoppers, runs `20261212-021114` and `20261212-154708` differ by 0.028 in
-  `overall_quality` and by 0.010 in `overall_quality_resampled`.
-- **Training noise**, from a training run that is not bit-reproducible: measured on two
-  runs of identical source and configuration at the same seed, association retention
-  differed by 0.0 points on `magic_gamma` and `california_housing` (one discrete column
-  each, reproduced exactly epoch for epoch), 0.6 on `adult`, 5.6 on `online_shoppers`
-  and **9.1** on `bank_marketing` (9-10 discrete columns). Overall quality moved up to
-  0.023 and detection AUC up to 0.037 over the same pairs.
+The default uses 20 draws for the cross-validated linear detector, with equal class counts and at most 20,000 combined rows per draw. The summary prefers `overall_quality_resampled`. `overall_quality` uses the first draw. AUC near 0.5 means little distinguishability for that detector. Inspect the boosted detector separately for nonlinear differences. The spread across detector draws describes sampling and fold variability within one saved table.
 
-The second is the larger effect on categorical-heavy datasets and it is not reduced by
-fixing the seed — see the reproducibility section of the README. Before attributing a
-change on those datasets to a configuration difference, reproduce it with two or three
-`--training-seed` replicates.
+**Retention** averages the share of each real association retained for pairs above 0.2 on the reference. Each share is capped at one. Check the bias-corrected report for small tables, plus per-column tail statistics and class prevalence. A near-perfect aggregate can hide a missing rare class.
+
+**Utility** fits the same predictor on real training rows and on generated rows, then tests each on the saved real holdout. Balanced logistic regression reports balanced accuracy for classification and ridge regression reports RMSE for regression. Skipped tasks include a reason in the JSON. Fraud smoke runs may lack a positive example.
+
+Keep this train-on-synthetic, test-on-real comparison separate from overall quality. It measures how well a particular task transfers to real data. A single predictor cannot establish usefulness for other targets or learners. The real reference uses all labeled training rows, so its sample size can differ from the synthetic budget. Compare synthetic methods at the same budget. For imbalanced classes, check per-class precision and recall alongside balanced accuracy. For regression, compare RMSE within datasets and use R² to put errors in context. See [NeurIPS 2023 on synthetic data utility](https://proceedings.neurips.cc/paper_files/paper/2023/file/6aa9a05b929fb08ff46a58cab6cf860d-Paper-Datasets_and_Benchmarks.pdf).
+
+Three additional diagnostics in the benchmark summary help explain a gap between overall quality and utility. None changes the composite.
+
+| Field | Interpretation |
+| --- | --- |
+| `target_assoc_mae` ↓ | Mean absolute error in association strength between the selected target and each predictor. Uses the same sampled matrices as association fidelity, with no threshold or diagonal. Inspect `associations.target.largest_errors` for up to five predictors. Strengths can miss sign reversals and interactions. |
+| `zero_rate_mae` ↓ | Mean absolute difference in exact-zero frequency across count and continuous fields. Rates use all rows, including missing rows in the denominator. Dates are excluded. Tables without zero values can score perfectly on this diagnostic. |
+| `corrected_retention` ↑ | Retention after small-sample correction of numeric and mixed-type associations. The threshold is applied to the corrected real matrix, so the set of pairs can change. |
+
+Missing comparisons are blank. A target with no predictors has no target association error. A table without count or continuous fields has no zero-rate error.
+
+**Disclosure checks** include training matches across full rows and across predictors, with real test matches for context. Investigate unique records and donor reuse before any release. Neither utility nor disclosure is included in overall quality.
+
+## Choose an appropriate test
+
+- Use the unconditional protocol for the main benchmark and [baseline runs](baselines/README.md).
+- For conditional generation, verify fixed fields and evaluate the remaining fields against a holdout cohort satisfying those same conditions. Report the cohort size and support. The CLI rejects automatic whole-holdout scoring with conditions.
+- For [imputation](IMPUTATION.md), measure recovery only where deliberately hidden truth was observed.
+- For variability across fitted models, repeat complete runs with distinct `--training-seed` values. For generation variability, change `--seed` on `postprocess`. Rows from a permutation batch are dependent, so independent-row bootstrap intervals can misstate uncertainty.
