@@ -2,6 +2,8 @@
 
 TabJEPA learns how visible fields predict a hidden field, then matches rows in that prediction space to assemble synthetic tables. One fitted model supports unconditional generation, fixed conditions and imputation.
 
+[Read the paper on arXiv](https://arxiv.org/abs/2612.44082) · [Citation](#citation)
+
 **Keep the source CSV available and private.** Sampling reads verified training rows. Checkpoints contain learned information about those rows. Generated data can disclose unusual combinations even after the exact-copy screen.
 
 ## Train, generate and evaluate
@@ -106,3 +108,19 @@ For different conditions per row use `--conditions-csv requests.csv`. For cells 
 - [Contributing](CONTRIBUTING.md) covers the development setup and bug reports.
 
 Run `uv sync --extra dev` to install the test dependencies, then run `.venv/bin/python -m pytest`.
+
+## Citation
+
+If you use TabJEPA in your research, please cite the paper.
+
+```bibtex
+@misc{fallahian2026tabjepa,
+  author        = {Hesam Fallahian},
+  title         = {{TabJEPA}: Learning Whom to Match for Synthetic Tabular Generation},
+  year          = {2026},
+  eprint        = {2612.44082},
+  archivePrefix = {arXiv},
+  primaryClass  = {cs.LG},
+  url           = {https://arxiv.org/abs/2612.44082}
+}
+```
