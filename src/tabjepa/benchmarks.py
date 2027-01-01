@@ -1,5 +1,8 @@
 """Shared benchmark names and unconditional sample budgets."""
 
+import json
+from pathlib import Path
+
 ROWS = {
     "adult": 5_000,
     "california_housing": 5_000,
@@ -12,3 +15,8 @@ ROWS = {
     "forest_fires": 5_000,
     "palmer_penguins": 5_000,
 }
+
+# Local datasets use the same recipes and sample budgets in both runners.
+_local = Path(__file__).resolve().parents[2] / "configs" / "benchmarks.local.json"
+if _local.is_file():
+    ROWS.update(json.loads(_local.read_text(encoding="utf-8")))

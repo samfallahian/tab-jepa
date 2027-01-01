@@ -47,7 +47,7 @@ Use stable column names, a clear row grain and a consistent null convention. Con
 - Use `role: target` for the outcome used by the utility and imputation benchmarks. Use `role: derived` plus `derived_from` for a deterministic companion. Place both in one block with the source first. A partial implication such as zero visits implying zero duration belongs in a rule.
 - Set `nullable` and document `missing_semantics`. An observed absence carries information. A deliberately hidden value carries none. Relationship groups influence masks and attention. They can include correlated fields that vary independently.
 
-## Rules used by the suite
+## Supported rules
 
 | Rule | Meaning | Example |
 | --- | --- | --- |

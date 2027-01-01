@@ -974,6 +974,8 @@ def _evaluate_imputation(
                 )
                 numeric_scores.append(normalized_rmse)
         elif mask.any():
+            # A null can upcast an integer-coded column to float. Compare canonical
+            # keys so labels such as "1" and "1.0" still match after a CSV round trip.
             truth = _discrete_keys(real.loc[mask, feature.name])
             candidate_values = candidate.loc[mask, feature.name]
             missing_predictions = int(candidate_values.isna().sum())

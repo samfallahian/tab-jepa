@@ -125,7 +125,12 @@ def test_the_shared_matrix_is_what_the_report_publishes(
 
 
 def test_bias_correction_removes_the_chance_association_of_many_groups() -> None:
-    """ """
+    """Many small groups can look correlated with independent noise.
+
+    Under independence the uncorrected correlation ratio is ~sqrt((k-1)/(n-1)), so it
+    reads ~0.58 here for a column that carries no information at all; the corrected
+    measure reads ~0 at every sample size.
+    """
 
     generator = np.random.default_rng(11)
     rows = 267

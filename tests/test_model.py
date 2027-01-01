@@ -125,7 +125,7 @@ def _rejection_schema() -> DatasetSchema:
 
 
 def test_partial_mapping_accepts_an_observed_unmapped_source_for_imputation() -> None:
-    """ """
+    """An unmapped flag permits any amount outside the reserved set."""
 
     from tabjepa.synthesis import _validate_observed_constraints
 

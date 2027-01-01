@@ -391,3 +391,13 @@ def test_locked_companions_must_agree(example):
         synthesize(matcher, rows=1, conditions={"region": "alpha", "code": "b"})
 
 
+def test_integer_code_condition_checks_textual_mapping():
+    from tabjepa.constraints import derived_mapping_mismatch
+
+    rule = {"mapping": {"10": "a", "20": "b"}}
+    codes = pd.Series([10, 20, None])
+    assert derived_mapping_mismatch(rule, codes, pd.Series(["b", "b", "a"])).tolist() == [
+        True,
+        False,
+        False,
+    ]

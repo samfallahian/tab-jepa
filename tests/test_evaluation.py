@@ -280,21 +280,21 @@ def test_prevalence_survives_class_collapse_and_handles_absent_reference_class(
 
 
 def test_imputation_scoring_compares_int_coded_discrete_values_canonically() -> None:
-    """ """
+    """An imputed ordinal label read back as 500.0 must match the integer 500."""
 
     from tabjepa.evaluation import _evaluate_imputation, _normalize_frame
 
     schema = DatasetSchema(
         name="toy",
         features=(
-            FeatureSpec(name="ded", kind=FeatureKind.ORDINAL, categories=("500", "1000")),
+            FeatureSpec(name="level", kind=FeatureKind.ORDINAL, categories=("500", "1000")),
             FeatureSpec(name="x", kind=FeatureKind.CONTINUOUS),
         ),
         constraints=(),
     )
-    real = pd.DataFrame({"ded": [1000, 500, 1000], "x": [1.0, 2.0, 3.0]})
-    incomplete = pd.DataFrame({"ded": [1000.0, np.nan, 1000.0], "x": [1.0, 2.0, np.nan]})
-    candidate = pd.DataFrame({"ded": [1000.0, 500.0, 1000.0], "x": [1.0, 2.0, 2.5]})
+    real = pd.DataFrame({"level": [1000, 500, 1000], "x": [1.0, 2.0, 3.0]})
+    incomplete = pd.DataFrame({"level": [1000.0, np.nan, 1000.0], "x": [1.0, 2.0, np.nan]})
+    candidate = pd.DataFrame({"level": [1000.0, 500.0, 1000.0], "x": [1.0, 2.0, 2.5]})
 
     def normalized(frame: pd.DataFrame) -> pd.DataFrame:
         return _normalize_frame(frame, schema, "frame")
@@ -394,6 +394,42 @@ def test_imputation_cannot_train_on_its_own_test_rows(evaluation_frame, evaluati
     result = evaluate_data(evaluation_frame, evaluation_frame, evaluation_schema,
                            incomplete=evaluation_frame, detection_repeats=1)
     assert result.utility["status"] == "skipped"
+
+
+def test_year_limits_are_checked_only_when_observed(tmp_path):
+    from tabjepa.constraints import ConstraintEngine
+    from tabjepa.data.metadata import load_metadata
+
+    path = tmp_path / "studies.yaml"
+    path.write_text(
+        """
+metadata_version: 1
+dataset: {name: studies}
+columns:
+  - {name: graduation, type: date, nullable: true}
+  - {name: enrolled, type: count, nullable: true}
+  - {name: years, type: count, nullable: true}
+constraints:
+  - name: start
+    type: year_sum_limit
+    enforcement: validate
+    columns: [enrolled]
+    date: graduation
+  - name: duration
+    type: year_sum_limit
+    enforcement: validate
+    columns: [enrolled, years]
+    date: graduation
+"""
+    )
+    frame = pd.DataFrame({
+        "graduation": ["2024-06-01"] * 4 + [None],
+        "enrolled": [2025, 2020, 2020, None, 2025],
+        "years": [None, 5, 4, 3, 2],
+    })
+    masks = ConstraintEngine(load_metadata(path).schema).violation_masks(frame)
+    assert masks["start"].tolist() == [True, False, False, False, False]
+    assert masks["duration"].tolist() == [False, True, False, False, False]
 
 
 def test_boolean_labels_retain_their_declared_support():

@@ -140,6 +140,12 @@ dmypy.json
 .ruff_cache/
 data/imputation/
 data/creditcard_fraud_detection.csv
+
+# Private datasets, recipes and generated files at any depth
+*[Cc][Ll][Aa][Ii][Mm][Ss]*
+*[Cc][Oo]_[Ll][Oo][Ss][Ss]*
+/configs/benchmarks.local.json
+
 /artifacts/
 /outputs/
 /out/

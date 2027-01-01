@@ -202,7 +202,7 @@ def test_violations_before_repair_are_measured_before_the_repair(
 
 
 def _paid_schema(exclusive: bool) -> DatasetSchema:
-    """ """
+    """Only a NO flag maps to a zero payment."""
 
     parameters: dict[str, object] = {
         "source": "paid_flag",

@@ -175,6 +175,19 @@ def test_fresh_run_rescore_and_fingerprint_checks(benchmark, tmp_path):
         load_matcher(checkpoint, "cpu")
 
 
+def test_baseline_column_plan_includes_date():
+    from baselines.make_inputs import ctgan_config, tabsyn_info, tabularargn_config
+
+    name = "palmer_penguins"
+    ctgan = ctgan_config(name)
+    assert "date_egg" in ctgan["numeric_columns"]
+    assert "bill_length_mm" in ctgan["null_encoded_columns"]
+    prep, info = tabsyn_info(name)
+    assert prep["csv_columns"].index("date_egg") in info["num_col_idx"]
+    table = tabularargn_config(name)["generator_config"]["tables"][0]
+    assert len(table["columns"]) == 11
+
+
 def test_baseline_postprocess_preserves_boolean_labels():
     import pandas as pd
 

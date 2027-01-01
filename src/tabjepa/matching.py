@@ -399,7 +399,7 @@ class PredictiveMatcher:
             if name in frame:
                 column = sample.columns.index(name)
                 if self.schema.feature(name).is_discrete:
-                    # Compare fitted IDs, so a ZIP read as an integer matches its string label.
+                    # Compare fitted IDs, so a code read as an integer matches its string label.
                     donor = pd.Series(self.train.values[:, column])
                     filters.append((sample.values[:, column], donor.eq))
                 else:
